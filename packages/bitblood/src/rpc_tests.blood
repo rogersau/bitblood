@@ -954,3 +954,708 @@ test "integration: RPC cumulative-stats, real eta/peers/trackerStats, tracker sy
         assert (cum_st.get("secondsActive")?.as_u64() ?? 0) >= 100
     }
 }
+
+priv layer TestEnv(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0..vars.len() {
+            if vars[i].0 == name {
+                return .Some(vars[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0..vars.len() {
+            if vars[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(vars[i].1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "bitblood-test" }
+}
+
+test "P1 config fields round-trip, legacy encryption parsing, and WEB_HOME env overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_cfg_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Verify defaults match P1 specification
+        let def = bitblood.config.DaemonConfig.default()
+        assert !def.alt_speed_enabled
+        assert def.alt_speed_down == 50
+        assert def.alt_speed_up == 50
+        assert !def.alt_speed_time_enabled
+        assert def.alt_speed_time_begin == 540
+        assert def.alt_speed_time_end == 1020
+        assert def.alt_speed_time_day == 127
+        assert def.seed_idle_limit == 30
+        assert !def.seed_idle_limited
+        assert !def.script_torrent_done_enabled
+        assert def.script_torrent_done_filename == ""
+        assert def.webhook_url == ""
+        assert def.web_home == ""
+        assert !def.lpd_enabled
+        assert !def.port_forwarding_enabled
+        assert def.encryption == "preferred"
+
+        // Persist custom P1 settings and round-trip via load_settings_json
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            alt_speed_enabled: true,
+            alt_speed_down: 120,
+            alt_speed_up: 80,
+            alt_speed_time_enabled: true,
+            alt_speed_time_begin: 480,
+            alt_speed_time_end: 1320,
+            alt_speed_time_day: 62,
+            seed_idle_limit: 45,
+            seed_idle_limited: true,
+            script_torrent_done_enabled: true,
+            script_torrent_done_filename: "/config/done.sh",
+            webhook_url: "https://hooks.example.org/bitblood",
+            web_home: "/opt/vuetorrent",
+            lpd_enabled: true,
+            port_forwarding_enabled: true,
+            encryption: "required",
+        }
+        bitblood.config.save_settings(cfg.clone())?
+
+        provide { TestEnv([]) } {
+            let loaded = bitblood.config.load_settings_json(tmp.path())
+            assert loaded.alt_speed_enabled
+            assert loaded.alt_speed_down == 120
+            assert loaded.alt_speed_up == 80
+            assert loaded.alt_speed_time_enabled
+            assert loaded.alt_speed_time_begin == 480
+            assert loaded.alt_speed_time_end == 1320
+            assert loaded.alt_speed_time_day == 62
+            assert loaded.seed_idle_limit == 45
+            assert loaded.seed_idle_limited
+            assert loaded.script_torrent_done_enabled
+            assert loaded.script_torrent_done_filename == "/config/done.sh"
+            assert loaded.webhook_url == "https://hooks.example.org/bitblood"
+            assert loaded.web_home == "/opt/vuetorrent"
+            assert loaded.lpd_enabled
+            assert loaded.port_forwarding_enabled
+            assert loaded.encryption == "required"
+        }
+
+        // Legacy numeric encryption (Transmission settings.json format: 0=tolerated, 1=preferred, 2=required)
+        let legacy_cfg = bitblood.config.DaemonConfig.default()
+        bitblood.config.apply_settings_json_str(mut legacy_cfg, "{\"encryption\":0}")
+        assert legacy_cfg.encryption == "tolerated"
+        bitblood.config.apply_settings_json_str(mut legacy_cfg, "{\"encryption\":2}")
+        assert legacy_cfg.encryption == "required"
+
+        // TRANSMISSION_WEB_HOME env override
+        provide { TestEnv([("TRANSMISSION_WEB_HOME", "/srv/transmission-ui")]) } {
+            let c1 = bitblood.config.load_settings_json(tmp.path())
+            assert c1.web_home == "/srv/transmission-ui"
+        }
+
+        // BITBLOOD_WEB_HOME takes precedence over TRANSMISSION_WEB_HOME + other P1 env overrides
+        provide {
+            TestEnv([
+                ("TRANSMISSION_WEB_HOME", "/srv/transmission-ui"),
+                ("BITBLOOD_WEB_HOME", "/srv/bitblood-ui"),
+                ("BITBLOOD_ALT_SPEED_ENABLED", "false"),
+                ("BITBLOOD_ALT_SPEED_DOWN", "25"),
+                ("BITBLOOD_ENCRYPTION", "tolerated"),
+                ("BITBLOOD_LPD_ENABLED", "false"),
+            ])
+        } {
+            let c2 = bitblood.config.load_settings_json(tmp.path())
+            assert c2.web_home == "/srv/bitblood-ui"
+            assert !c2.alt_speed_enabled
+            assert c2.alt_speed_down == 25
+            assert c2.encryption == "tolerated"
+            assert !c2.lpd_enabled
+        }
+    }
+}
+
+test "Pluggable Web UI static file server: MIME types, index fallback, path/symlink confinement, and auth" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_webhome_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let web_dir = tmp.join("web_home")?
+        let sub_dir = std.path.join(web_dir, "sub")
+        let sub_esc_dir = std.path.join(web_dir, "sub_escape")
+        let outside_dir = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(sub_esc_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        std.sys.Fs.write(std.path.join(web_dir, "index.html"), std.bytes.of_str("<html><body>Custom VueTorrent</body></html>"))?
+        std.sys.Fs.write(std.path.join(web_dir, "app.js"), std.bytes.of_str("console.log('custom');"))?
+        std.sys.Fs.write(std.path.join(web_dir, "styles.css"), std.bytes.of_str("body{color:red}"))?
+        std.sys.Fs.write(std.path.join(sub_dir, "index.html"), std.bytes.of_str("<html>Sub Index</html>"))?
+
+        let secret_path = std.path.join(outside_dir, "secret.txt")
+        std.sys.Fs.write(secret_path, std.bytes.of_str("TOP-SECRET"))?
+        std.sys.Fs.symlink(secret_path, std.path.join(web_dir, "escape.txt"))?
+        std.sys.Fs.symlink(secret_path, std.path.join(sub_esc_dir, "index.html"))?
+
+        // Verify MIME type table for all required P1 extensions
+        assert bitblood.rpc.content_type_for_path("index.html") == "text/html; charset=utf-8"
+        assert bitblood.rpc.content_type_for_path("app.js") == "application/javascript; charset=utf-8"
+        assert bitblood.rpc.content_type_for_path("mod.mjs") == "application/javascript; charset=utf-8"
+        assert bitblood.rpc.content_type_for_path("main.css") == "text/css; charset=utf-8"
+        assert bitblood.rpc.content_type_for_path("icon.svg") == "image/svg+xml"
+        assert bitblood.rpc.content_type_for_path("img.png") == "image/png"
+        assert bitblood.rpc.content_type_for_path("pic.jpg") == "image/jpeg"
+        assert bitblood.rpc.content_type_for_path("favicon.ico") == "image/x-icon"
+        assert bitblood.rpc.content_type_for_path("manifest.json") == "application/json; charset=utf-8"
+        assert bitblood.rpc.content_type_for_path("a.woff") == "font/woff"
+        assert bitblood.rpc.content_type_for_path("a.woff2") == "font/woff2"
+        assert bitblood.rpc.content_type_for_path("core.wasm") == "application/wasm"
+
+        // Direct confinement unit checks on serve_web_home_file
+        assert bitblood.rpc.serve_web_home_file(web_dir, "../outside/secret.txt").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "%2e%2e/outside/secret.txt").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "a%00b.html").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "a\\b.html").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "escape.txt").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "sub_escape").status == 403u16
+        assert bitblood.rpc.serve_web_home_file(web_dir, "missing.js").status == 404u16
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            web_home: web_dir.clone(),
+            rpc_authentication_required: true,
+            rpc_username: "webui",
+            rpc_password: "secret",
+            rpc_host_whitelist_enabled: true,
+            rpc_host_whitelist: "",
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, tmp.join("bitblood.db")?)
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // Unauthenticated requests to pluggable UI & assets must fail with 401
+            assert http.Client.get("http://127.0.0.1:${port}/")?.status == 401u16
+            assert http.Client.get("http://127.0.0.1:${port}/transmission/web/app.js")?.status == 401u16
+
+            let auth_b64 = std.enc.base64_str(std.bytes.of_str("webui:secret"), std.enc.Base64.Standard)
+            let auth_hdr = "Basic ${auth_b64}"
+
+            // Root, /transmission/web, and /transmission/web/ serve custom index.html
+            let r_root = http.Client.get("http://127.0.0.1:${port}/", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_root.status == 200u16
+            assert r_root.text()?.contains("Custom VueTorrent")
+            assert (r_root.header("Content-Type") ?? "").contains("text/html")
+
+            let r_web = http.Client.get("http://127.0.0.1:${port}/transmission/web/", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_web.status == 200u16
+            assert r_web.text()?.contains("Custom VueTorrent")
+
+            // JS, CSS, and subdirectory index fallback
+            let r_js = http.Client.get("http://127.0.0.1:${port}/transmission/web/app.js", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_js.status == 200u16
+            assert (r_js.header("Content-Type") ?? "").contains("application/javascript")
+            assert r_js.text()?.contains("console.log('custom')")
+
+            let r_css = http.Client.get("http://127.0.0.1:${port}/transmission/web/styles.css", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_css.status == 200u16
+            assert (r_css.header("Content-Type") ?? "").contains("text/css")
+
+            let r_sub = http.Client.get("http://127.0.0.1:${port}/transmission/web/sub", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_sub.status == 200u16
+            assert r_sub.text()?.contains("Sub Index")
+
+            // Symlink escapes and traversal rejected
+            let r_esc = http.Client.get("http://127.0.0.1:${port}/transmission/web/escape.txt", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_esc.status == 403u16
+            let r_esc2 = http.Client.get("http://127.0.0.1:${port}/transmission/web/sub_escape", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_esc2.status == 403u16
+            let r_trav = http.Client.get("http://127.0.0.1:${port}/transmission/web/%2e%2e/outside/secret.txt", http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] })?
+            assert r_trav.status == 403u16 || r_trav.status == 400u16 || r_trav.status == 404u16
+
+            // Host-whitelist enforcement on pluggable UI asset
+            let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+            defer std.sys.Net.close_quiet(move sock)
+            let raw_req = "GET /transmission/web/app.js HTTP/1.1\r\nHost: evil.attacker.example:9091\r\nAuthorization: ${auth_hdr}\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(sock, std.bytes.of_str(raw_req))?
+            let rx = std.bytes.Bytes.with_capacity(512)
+            let _ = std.sys.Net.recv_upto(sock, mut rx, 512)?
+            assert (rx.to_str() ?? "").starts_with("HTTP/1.1 421")
+        }
+    }
+}
+
+priv fn make_test_file_dict(fname: str, flen: u64) -> bitblood_proto.bencode.Value {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("length"),
+            value: bitblood_proto.bencode.Value.from_int(flen.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("path"),
+            value: bitblood_proto.bencode.Value.List([bitblood_proto.bencode.Value.from_str(fname)]),
+        },
+    ]
+    bitblood_proto.bencode.Value.Dict(move entries)
+}
+
+priv fn build_two_file_torrent(
+    name: str,
+    f1_name: str,
+    f1_data: Vec<u8>,
+    f2_name: str,
+    f2_data: Vec<u8>,
+    piece_length: u64,
+    announce: str,
+) -> Vec<u8> {
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(f1_data)
+    combined.push_bytes(f2_data)
+    let all = combined.view_of()
+    let pieces_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < all.len() {
+        let end = std.num.min(offset + piece_length, all.len())
+        let h = std.crypto.sha1(all[offset..end])
+        pieces_buf.push_bytes(h)
+        offset = end
+    }
+
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.List([
+                make_test_file_dict(f1_name, f1_data.len()),
+                make_test_file_dict(f2_name, f2_data.len()),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces_buf.into_vec()),
+        },
+    ]
+
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("announce"),
+            value: bitblood_proto.bencode.Value.from_str(announce),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.Dict(move info_entries),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.Dict(move root_entries))
+}
+
+test "Prometheus /metrics, live /events SSE+ETag, and Transmission RPC v17+ P1 extensions" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_rpc_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: true,
+            rpc_username: "ops",
+            rpc_password: "pw",
+            rpc_host_whitelist_enabled: true,
+            rpc_host_whitelist: "",
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, tmp.join("bitblood.db")?)
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Add 3 torrents (one multi-file with 2 files, plus 2 magnets) for queue/file/metrics tests.
+        let mf_raw = build_two_file_torrent(
+            "Bundle",
+            "a.bin",
+            Vec.filled(16384, 0x11u8),
+            "b.bin",
+            Vec.filled(16384, 0x22u8),
+            16384,
+            "http://tracker.example.org/announce",
+        )
+        let mf_b64 = std.enc.base64_str(mf_raw, std.enc.Base64.Standard)
+        let r1 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-add",
+                std.json.decode<std.json.Value>("{\"metainfo\":${std.json.encode(mf_b64)},\"paused\":false}")?,
+                .None,
+            ),
+        )?
+        let id1 = r1.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        let r2 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-add",
+                std.json.decode<std.json.Value>("{\"filename\":\"magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Two\",\"paused\":true}")?,
+                .None,
+            ),
+        )?
+        let id2 = r2.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        let r3 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-add",
+                std.json.decode<std.json.Value>("{\"filename\":\"magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=Three\",\"paused\":true}")?,
+                .None,
+            ),
+        )?
+        let id3 = r3.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        assert id1 > 0 && id2 > 0 && id3 > 0
+
+        // 1. session-set / session-get P1 fields + validation + settings.json persistence
+        let bad_enc = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>("{\"encryption\":\"bogus\"}")?,
+                .None,
+            ),
+        )?
+        assert bad_enc.get("result")?.as_str() != .Some("success")
+
+        let bad_script = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>("{\"script-torrent-done-filename\":\"relative/bad.sh\"}")?,
+                .None,
+            ),
+        )?
+        assert bad_script.get("result")?.as_str() != .Some("success")
+
+        let ss_set = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>(
+                    "{\"alt-speed-enabled\":true,\"alt-speed-down\":75,\"alt-speed-up\":40,\"alt-speed-time-enabled\":true,\"alt-speed-time-begin\":600,\"alt-speed-time-end\":1080,\"alt-speed-time-day\":62,\"idle-seeding-limit\":60,\"idle-seeding-limit-enabled\":true,\"script-torrent-done-enabled\":true,\"script-torrent-done-filename\":\"/config/hook.sh\",\"webhook-url\":\"https://hooks.example/done\",\"lpd-enabled\":true,\"port-forwarding-enabled\":true,\"encryption\":\"required\"}",
+                )?,
+                .None,
+            ),
+        )?
+        assert ss_set.get("result")?.as_str() == .Some("success")
+
+        let sg = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "session-get", std.json.Value.Null, .None),
+        )?
+        let sga = sg.get("arguments")?
+        assert sga.get("alt-speed-enabled")?.as_bool() == .Some(true)
+        assert sga.get("alt-speed-down")?.as_u64() == .Some(75)
+        assert sga.get("alt-speed-up")?.as_u64() == .Some(40)
+        assert sga.get("alt-speed-time-enabled")?.as_bool() == .Some(true)
+        assert sga.get("alt-speed-time-begin")?.as_u64() == .Some(600)
+        assert sga.get("alt-speed-time-end")?.as_u64() == .Some(1080)
+        assert sga.get("alt-speed-time-day")?.as_u64() == .Some(62)
+        assert sga.get("idle-seeding-limit")?.as_u64() == .Some(60)
+        assert sga.get("idle-seeding-limit-enabled")?.as_bool() == .Some(true)
+        assert sga.get("script-torrent-done-enabled")?.as_bool() == .Some(true)
+        assert sga.get("script-torrent-done-filename")?.as_str() == .Some("/config/hook.sh")
+        assert sga.get("lpd-enabled")?.as_bool() == .Some(true)
+        assert sga.get("port-forwarding-enabled")?.as_bool() == .Some(true)
+        assert sga.get("encryption")?.as_str() == .Some("required")
+
+        // 2. torrent-set P1 fields: files-wanted/unwanted, priority-high/low/normal, sequential-download, seedIdleLimit/Mode
+        let tset = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-set",
+                std.json.decode<std.json.Value>(
+                    "{\"ids\":[${id1}],\"files-unwanted\":[1],\"priority-high\":[0],\"priority-low\":[1],\"sequential-download\":true,\"seedIdleLimit\":90,\"seedIdleMode\":1}",
+                )?,
+                .None,
+            ),
+        )?
+        assert tset.get("result")?.as_str() == .Some("success")
+
+        let tget = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${id1}]}")?,
+                .None,
+            ),
+        )?
+        let tv0 = tget.get("arguments")?.get("torrents")?.at(0)?
+        assert tv0.get("sequential-download")?.as_bool() == .Some(true)
+        assert tv0.get("sequentialDownload")?.as_bool() == .Some(true)
+        assert tv0.get("seedIdleLimit")?.as_u64() == .Some(90)
+        assert tv0.get("seedIdleMode")?.as_i64() == .Some(1)
+        assert tv0.get("wanted")?.at(0)?.as_i64() == .Some(1)
+        assert tv0.get("wanted")?.at(1)?.as_i64() == .Some(0)
+        assert tv0.get("priorities")?.at(0)?.as_i64() == .Some(1)
+        assert tv0.get("priorities")?.at(1)?.as_i64() == .Some(-1)
+        assert tv0.get("fileStats")?.at(0)?.get("wanted")?.as_bool() == .Some(true)
+        assert tv0.get("fileStats")?.at(1)?.get("wanted")?.as_bool() == .Some(false)
+        assert tv0.get("fileStats")?.at(0)?.get("priority")?.as_i64() == .Some(1)
+        assert tv0.get("fileStats")?.at(1)?.get("priority")?.as_i64() == .Some(-1)
+
+        // Empty files-wanted & priority-normal shorthand resets all files
+        let _ = bitblood.rpc.dispatch_rpc(
+            shared,
+            "torrent-set",
+            std.json.decode<std.json.Value>("{\"ids\":[${id1}],\"files-wanted\":[],\"priority-normal\":[]}")?,
+            .None,
+        )
+        let tget2 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${id1}],\"fields\":[\"wanted\",\"priorities\"]}")?,
+                .None,
+            ),
+        )?
+        let tv2 = tget2.get("arguments")?.get("torrents")?.at(0)?
+        assert tv2.get("wanted")?.at(1)?.as_i64() == .Some(1)
+        assert tv2.get("priorities")?.at(0)?.as_i64() == .Some(0)
+        assert tv2.get("priorities")?.at(1)?.as_i64() == .Some(0)
+
+        // 3. queue-move-top / up / down / bottom reorder queuePosition
+        let _ = bitblood.rpc.dispatch_rpc(shared, "queue-move-top", std.json.decode<std.json.Value>("{\"ids\":[${id3}]}")?, .None)
+        let _ = bitblood.rpc.dispatch_rpc(shared, "queue-move-bottom", std.json.decode<std.json.Value>("{\"ids\":[${id1}]}")?, .None)
+        // Expected order now: id3 (0), id2 (1), id1 (2); move id1 up -> id3 (0), id1 (1), id2 (2)
+        let _ = bitblood.rpc.dispatch_rpc(shared, "queue-move-up", std.json.decode<std.json.Value>("{\"ids\":[${id1}]}")?, .None)
+        std.sync.Shared.with_mutex(shared) { eng =>
+            let p3 = eng.torrents[eng.find_by_id(id3) ?? 0].queue_position
+            let p1 = eng.torrents[eng.find_by_id(id1) ?? 0].queue_position
+            let p2 = eng.torrents[eng.find_by_id(id2) ?? 0].queue_position
+            assert p3 == 0 && p1 == 1 && p2 == 2
+        }
+
+        // 4. Live HTTP tests for /metrics and /transmission/events (auth, format, ETag/304)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // Auth required on /metrics and /transmission/events
+            assert http.Client.get("http://127.0.0.1:${port}/metrics")?.status == 401u16
+            assert http.Client.get("http://127.0.0.1:${port}/transmission/events")?.status == 401u16
+
+            let auth_b64 = std.enc.base64_str(std.bytes.of_str("ops:pw"), std.enc.Base64.Standard)
+            let auth_hdr = "Basic ${auth_b64}"
+
+            // GET /metrics returns Prometheus exposition format
+            let m_resp = http.Client.get(
+                "http://127.0.0.1:${port}/metrics",
+                http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] },
+            )?
+            assert m_resp.status == 200u16
+            assert (m_resp.header("Content-Type") ?? "").contains("text/plain; version=0.0.4")
+            let m_txt = m_resp.text()?
+            assert m_txt.contains("# HELP bitblood_torrents_total")
+            assert m_txt.contains("# TYPE bitblood_torrents_total gauge")
+            assert m_txt.contains("bitblood_torrents_total 3\n")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"stopped\"} 2\n")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"check_wait\"} ")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"check\"} ")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"download_wait\"} ")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"download\"} 1\n")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"seed_wait\"} ")
+            assert m_txt.contains("bitblood_torrents_by_status{status=\"seed\"} ")
+            assert m_txt.contains("bitblood_download_rate_bytes_per_sec ")
+            assert m_txt.contains("bitblood_upload_rate_bytes_per_sec ")
+            assert m_txt.contains("bitblood_downloaded_bytes_total ")
+            assert m_txt.contains("bitblood_uploaded_bytes_total ")
+            assert m_txt.contains("bitblood_peers_connected ")
+            assert m_txt.contains("bitblood_alt_speed_enabled 1\n")
+            assert m_txt.contains("bitblood_uptime_seconds ")
+
+            // GET /transmission/events returns SSE snapshot + ETag, then 304 when unchanged
+            let ev1 = http.Client.get(
+                "http://127.0.0.1:${port}/transmission/events",
+                http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] },
+            )?
+            assert ev1.status == 200u16
+            assert (ev1.header("Content-Type") ?? "").contains("text/event-stream")
+            assert (ev1.header("Cache-Control") ?? "").contains("no-cache")
+            let etag1 = ev1.header("ETag") ?? ""
+            assert etag1.len() > 2
+            let ev1_body = ev1.text()?
+            assert ev1_body.contains("retry: 2000\n")
+            assert ev1_body.contains("event: snapshot\n")
+            assert ev1_body.contains("data: {")
+            assert ev1_body.contains("\"alt-speed-enabled\":true")
+
+            let ev2 = http.Client.get(
+                "http://127.0.0.1:${port}/transmission/events",
+                http.RequestOptions {
+                    headers: [
+                        ("Authorization", auth_hdr.clone()),
+                        ("If-None-Match", etag1.clone()),
+                    ],
+                },
+            )?
+            assert ev2.status == 304u16
+
+            // Mutating alt-speed invalidates ETag and returns 200 with updated snapshot
+            let _ = bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>("{\"alt-speed-enabled\":false}")?,
+                .None,
+            )
+            let ev3 = http.Client.get(
+                "http://127.0.0.1:${port}/transmission/events",
+                http.RequestOptions {
+                    headers: [
+                        ("Authorization", auth_hdr),
+                        ("If-None-Match", etag1.clone()),
+                    ],
+                },
+            )?
+            assert ev3.status == 200u16
+            let etag3 = ev3.header("ETag") ?? ""
+            assert etag3 != etag1
+            assert ev3.text()?.contains("\"alt-speed-enabled\":false")
+        }
+    }
+}
+
+test "Web UI v2 HTML P1 feature assertions" {
+    let html = bitblood.webui.index_html()
+    // Top bar: turtle toggle, theme toggle, settings button, add button
+    assert html.contains("id=\"turtleBtn\"")
+    assert html.contains("toggleAltSpeed()")
+    assert html.contains("id=\"themeBtn\"")
+    assert html.contains("cycleTheme()")
+    assert html.contains("localStorage")
+    assert html.contains("id=\"settingsBtn\"")
+    assert html.contains("id=\"addBtn\"")
+
+    // Filter, sort, label pills, and bulk controls
+    assert html.contains("id=\"searchInput\"")
+    assert html.contains("id=\"statusTabs\"")
+    assert html.contains("id=\"labelPills\"")
+    assert html.contains("id=\"sortSelect\"")
+    assert html.contains("id=\"selectAllChk\"")
+    assert html.contains("id=\"bulkBar\"")
+    assert html.contains("bulkAction(")
+    assert html.contains("bulkRemove(")
+
+    // Drag-and-drop overlay and Add Modal
+    assert html.contains("id=\"dropOverlay\"")
+    assert html.contains("dragenter")
+    assert html.contains("id=\"addModal\"")
+    assert html.contains("id=\"addPaused\"")
+
+    // Torrent Inspector Drawer (Files, Peers, Trackers, Info & Controls)
+    assert html.contains("id=\"inspectorDrawer\"")
+    assert html.contains("files-wanted")
+    assert html.contains("files-unwanted")
+    assert html.contains("priority-high")
+    assert html.contains("priority-low")
+    assert html.contains("trackerAdd")
+    assert html.contains("trackerRemove")
+    assert html.contains("copyMagnet()")
+    assert html.contains("torrent-set-location")
+    assert html.contains("queue-move-top")
+    assert html.contains("sequential-download")
+
+    // Settings Modal
+    assert html.contains("id=\"settingsModal\"")
+    assert html.contains("alt-speed-time-begin")
+    assert html.contains("idle-seeding-limit")
+    assert html.contains("script-torrent-done-filename")
+
+    // Live updates via events endpoint + ETag
+    assert html.contains("resolveEventsUrl()")
+    assert html.contains("If-None-Match")
+    assert html.contains("/transmission/events")
+
+    let custom = bitblood.webui.index_html_for("/my-bt/")
+    assert custom.contains("/my-bt/rpc")
+    assert custom.contains("/my-bt/events")
+}

@@ -36,6 +36,22 @@ pub struct DaemonConfig {
     pub upload_slots_per_torrent: u64 = 14,
     pub seed_ratio_limit_x100: u64 = 200,
     pub seed_ratio_limited: bool = false,
+    pub alt_speed_enabled: bool = false,
+    pub alt_speed_down: u64 = 50,
+    pub alt_speed_up: u64 = 50,
+    pub alt_speed_time_enabled: bool = false,
+    pub alt_speed_time_begin: u64 = 540,
+    pub alt_speed_time_end: u64 = 1020,
+    pub alt_speed_time_day: u64 = 127,
+    pub seed_idle_limit: u64 = 30,
+    pub seed_idle_limited: bool = false,
+    pub script_torrent_done_enabled: bool = false,
+    pub script_torrent_done_filename: str = "",
+    pub webhook_url: str = "",
+    pub web_home: str = "",
+    pub lpd_enabled: bool = false,
+    pub port_forwarding_enabled: bool = false,
+    pub encryption: str = "preferred",
 }
 
 pub fn DaemonConfig.default() -> DaemonConfig {
@@ -104,6 +120,68 @@ pub fn apply_env_overrides(mut cfg: DaemonConfig) needs { std.sys.Env } {
             cfg.rpc_url = v
         }
     }
+    if std.sys.Env.var("BITBLOOD_WEB_HOME") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() {
+            cfg.web_home = trimmed
+        }
+    } else if std.sys.Env.var("TRANSMISSION_WEB_HOME") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() {
+            cfg.web_home = trimmed
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.alt_speed_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_DOWN") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) { cfg.alt_speed_down = n }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_UP") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) { cfg.alt_speed_up = n }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_TIME_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.alt_speed_time_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_TIME_BEGIN") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) {
+            if n < 1440 { cfg.alt_speed_time_begin = n }
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_TIME_END") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) {
+            if n < 1440 { cfg.alt_speed_time_end = n }
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_ALT_SPEED_TIME_DAY") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) {
+            if n <= 127 { cfg.alt_speed_time_day = n }
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_SEED_IDLE_LIMIT") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) { cfg.seed_idle_limit = n }
+    }
+    if std.sys.Env.var("BITBLOOD_SEED_IDLE_LIMITED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.seed_idle_limited = b }
+    }
+    if std.sys.Env.var("BITBLOOD_SCRIPT_TORRENT_DONE_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.script_torrent_done_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_SCRIPT_TORRENT_DONE_FILENAME") is .Some(v) {
+        cfg.script_torrent_done_filename = v
+    }
+    if std.sys.Env.var("BITBLOOD_WEBHOOK_URL") is .Some(v) {
+        cfg.webhook_url = v
+    }
+    if std.sys.Env.var("BITBLOOD_LPD_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.lpd_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_PORT_FORWARDING_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.port_forwarding_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_ENCRYPTION") is .Some(v) {
+        if normalize_encryption(v) is .Some(enc) { cfg.encryption = enc }
+    }
 }
 
 pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
@@ -158,6 +236,62 @@ pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
     } else if json_bool(root, "seedRatioLimited") is .Some(v) {
         cfg.seed_ratio_limited = v
     }
+    if json_bool(root, "alt-speed-enabled") is .Some(v) { cfg.alt_speed_enabled = v }
+    if json_u64(root, "alt-speed-down") is .Some(v) { cfg.alt_speed_down = v }
+    if json_u64(root, "alt-speed-up") is .Some(v) { cfg.alt_speed_up = v }
+    if json_bool(root, "alt-speed-time-enabled") is .Some(v) { cfg.alt_speed_time_enabled = v }
+    if json_u64(root, "alt-speed-time-begin") is .Some(v) {
+        if v < 1440 { cfg.alt_speed_time_begin = v }
+    }
+    if json_u64(root, "alt-speed-time-end") is .Some(v) {
+        if v < 1440 { cfg.alt_speed_time_end = v }
+    }
+    if json_u64(root, "alt-speed-time-day") is .Some(v) {
+        if v <= 127 { cfg.alt_speed_time_day = v }
+    }
+    if json_u64(root, "idle-seeding-limit") is .Some(v) {
+        cfg.seed_idle_limit = v
+    } else if json_u64(root, "seedIdleLimit") is .Some(v) {
+        cfg.seed_idle_limit = v
+    }
+    if json_bool(root, "idle-seeding-limit-enabled") is .Some(v) {
+        cfg.seed_idle_limited = v
+    } else if json_bool(root, "seedIdleLimited") is .Some(v) {
+        cfg.seed_idle_limited = v
+    }
+    if json_bool(root, "script-torrent-done-enabled") is .Some(v) { cfg.script_torrent_done_enabled = v }
+    if json_str(root, "script-torrent-done-filename") is .Some(v) { cfg.script_torrent_done_filename = v }
+    if json_str(root, "webhook-url") is .Some(v) { cfg.webhook_url = v }
+    if json_str(root, "web-home") is .Some(v) { cfg.web_home = v }
+    if json_bool(root, "lpd-enabled") is .Some(v) { cfg.lpd_enabled = v }
+    if json_bool(root, "port-forwarding-enabled") is .Some(v) { cfg.port_forwarding_enabled = v }
+    if json_str(root, "encryption") is .Some(v) {
+        if normalize_encryption(v) is .Some(enc) { cfg.encryption = enc }
+    } else if json_u64(root, "encryption") is .Some(n) {
+        if n == 0 {
+            cfg.encryption = "tolerated"
+        } else if n == 1 {
+            cfg.encryption = "preferred"
+        } else if n == 2 {
+            cfg.encryption = "required"
+        }
+    }
+}
+
+/// Normalize Transmission encryption mode (`"required"`, `"preferred"`, `"tolerated"`,
+/// or legacy numeric `0`/`1`/`2`).
+pub fn normalize_encryption(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "required" || lower == "2" {
+        return .Some("required")
+    }
+    if lower == "preferred" || lower == "1" {
+        return .Some("preferred")
+    }
+    if lower == "tolerated" || lower == "0" {
+        return .Some("tolerated")
+    }
+    .None
 }
 
 /// Serialize configuration as Transmission-compatible `settings.json`.
@@ -195,7 +329,23 @@ pub fn DaemonConfig.to_settings_json(cfg: DaemonConfig) -> str {
     out.push_str("  \"start-added-torrents\": ${bool_json(cfg.start_added_torrents)},\n")
     out.push_str("  \"upload-slots-per-torrent\": ${cfg.upload_slots_per_torrent},\n")
     out.push_str("  \"ratio-limit\": ${ratio},\n")
-    out.push_str("  \"ratio-limit-enabled\": ${bool_json(cfg.seed_ratio_limited)}\n")
+    out.push_str("  \"ratio-limit-enabled\": ${bool_json(cfg.seed_ratio_limited)},\n")
+    out.push_str("  \"alt-speed-enabled\": ${bool_json(cfg.alt_speed_enabled)},\n")
+    out.push_str("  \"alt-speed-down\": ${cfg.alt_speed_down},\n")
+    out.push_str("  \"alt-speed-up\": ${cfg.alt_speed_up},\n")
+    out.push_str("  \"alt-speed-time-enabled\": ${bool_json(cfg.alt_speed_time_enabled)},\n")
+    out.push_str("  \"alt-speed-time-begin\": ${cfg.alt_speed_time_begin},\n")
+    out.push_str("  \"alt-speed-time-end\": ${cfg.alt_speed_time_end},\n")
+    out.push_str("  \"alt-speed-time-day\": ${cfg.alt_speed_time_day},\n")
+    out.push_str("  \"idle-seeding-limit\": ${cfg.seed_idle_limit},\n")
+    out.push_str("  \"idle-seeding-limit-enabled\": ${bool_json(cfg.seed_idle_limited)},\n")
+    out.push_str("  \"script-torrent-done-enabled\": ${bool_json(cfg.script_torrent_done_enabled)},\n")
+    out.push_str("  \"script-torrent-done-filename\": ${std.json.encode(cfg.script_torrent_done_filename)},\n")
+    out.push_str("  \"webhook-url\": ${std.json.encode(cfg.webhook_url)},\n")
+    out.push_str("  \"web-home\": ${std.json.encode(cfg.web_home)},\n")
+    out.push_str("  \"lpd-enabled\": ${bool_json(cfg.lpd_enabled)},\n")
+    out.push_str("  \"port-forwarding-enabled\": ${bool_json(cfg.port_forwarding_enabled)},\n")
+    out.push_str("  \"encryption\": ${std.json.encode(cfg.encryption)}\n")
     out.push_str("}\n")
     out.to_str() ?? "{}\n"
 }
@@ -293,6 +443,18 @@ priv fn parse_env_bool(raw: str) -> Option<bool> {
         return .Some(false)
     }
     .None
+}
+
+priv fn parse_env_u64(raw: str) -> Option<u64> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        _ => .None,
+    }
 }
 
 priv fn bool_json(b: bool) -> str {
