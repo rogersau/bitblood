@@ -340,7 +340,16 @@ test "P2 integration: live RpcApp JSON-RPC 2.0, legacy v17, qBit API v2, streami
             assert r_create_bad.status == 403u16
 
             // 7. /api/indexers + /api/search hitting live mock Torznab server
+            // Basic Auth alone (without X-Transmission-Session-Id) MUST be rejected with 409 CSRF!
             let idx_body = "{\"id\":\"idx-mock\",\"name\":\"MockTorznab\",\"url\":\"http://127.0.0.1:${mock_port}/torznab\",\"api_key\":\"k123\",\"categories\":[\"2000\"],\"enabled\":true}"
+            let r_csrf_block = http.Client.post(
+                "${base_url}/api/indexers",
+                http.ClientBody.Text(idx_body.clone()),
+                http.RequestOptions { headers: [("Authorization", auth_hdr.clone())] },
+            )?
+            assert r_csrf_block.status == 409u16
+            assert r_csrf_block.header("x-transmission-session-id") == .Some(sid.clone())
+
             let r_idx_add = http.Client.post(
                 "${base_url}/api/indexers",
                 http.ClientBody.Text(idx_body),

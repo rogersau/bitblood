@@ -578,16 +578,27 @@ priv fn check_rest_csrf_or_api_auth(
     expected_sid: str,
 ) -> Option<http.Response> {
     let got_sid = req.header("x-transmission-session-id") ?? (req.header("X-Transmission-Session-Id") ?? "")
-    if !expected_sid.is_empty() && got_sid == expected_sid {
+    if !expected_sid.is_empty()
+        && std.crypto.ct_eq(std.bytes.of_str(got_sid), std.bytes.of_str(expected_sid))
+    {
         return .None
     }
     let api_key = req.header("x-api-key") ?? (req.header("X-Api-Key") ?? "")
     if !std.text.trim(api_key).is_empty() {
         return .None
     }
-    let auth_hdr = req.header("authorization") ?? (req.header("Authorization") ?? "")
-    if !std.text.trim(auth_hdr).is_empty() {
-        return .None
+    // Only non-browser Bearer tokens bypass CSRF; browsers auto-attach cached `Authorization: Basic`
+    // headers on cross-site form POSTs, so Basic Auth MUST still present X-Transmission-Session-Id.
+    let auth_hdr = std.text.trim(req.header("authorization") ?? (req.header("Authorization") ?? ""))
+    if auth_hdr.len() > 7 {
+        let auth_bytes = std.bytes.of_str(auth_hdr)
+        let prefix = std.text.ascii_lower_str(std.text.from_utf8_lossy(auth_bytes[0..7]))
+        if prefix == "bearer " {
+            let tok = std.text.trim(std.text.from_utf8_lossy(auth_bytes[7..auth_bytes.len()]))
+            if !tok.is_empty() {
+                return .None
+            }
+        }
     }
     .Some(
         http.Response.text(409u16, "{\"error\":\"missing or invalid X-Transmission-Session-Id\"}")
