@@ -616,3 +616,166 @@ test "concurrent inbound peer connections and connected_peers accounting" {
         assert std.sys.Fs.read(std.path.join(l2_done, "shared.bin"))? == payload
     }
 }
+
+priv fn build_test_multi_file_torrent(
+    root_name: str,
+    files: [(Vec<str>, Vec<u8>)],
+    piece_length: u64,
+) -> Vec<u8> {
+    let concat = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        concat.push_bytes(files[i].1)
+    }
+    let all_bytes = concat.into_vec()
+    let pieces_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < all_bytes.len() {
+        let end = std.num.min(offset + piece_length, all_bytes.len())
+        pieces_buf.push_bytes(std.crypto.sha1(all_bytes[offset..end]))
+        offset = end
+    }
+    let file_vals: Vec<bitblood_proto.bencode.Value> = []
+    for i in 0..files.len() {
+        let path_vals: Vec<bitblood_proto.bencode.Value> = []
+        for j in 0..files[i].0.len() {
+            path_vals.push(bitblood_proto.bencode.Value.from_str(files[i].0[j]))
+        }
+        let f_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(files[i].1.len().to_i64()),
+            },
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("path"),
+                value: bitblood_proto.bencode.Value.from_list(move path_vals),
+            },
+        ]
+        file_vals.push(bitblood_proto.bencode.Value.from_dict(move f_entries))
+    }
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list(move file_vals),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(root_name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces_buf.into_vec()),
+        },
+    ]
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}
+
+test "integration: finalized reload, persist_progress batch, delete_torrent_data, and cumulative stats" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_int_eng_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let done_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let f1_data: Vec<u8> = Vec.filled(16384, 0x11u8)
+        let f2_data: Vec<u8> = Vec.filled(16384, 0x22u8)
+        let raw_t = build_test_multi_file_torrent(
+            "AlbumPack",
+            [
+                (["cd1", "track1.flac"], f1_data.clone()),
+                (["cd2", "track2.flac"], f2_data.clone()),
+            ],
+            16384,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+        }
+
+        // Session 1: add torrent, write both pieces into incomplete_dir WITHOUT finalizing yet.
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        eng1.load_from_db()
+        eng1.begin_session_stats()
+        let added = eng1.add_torrent_bytes(raw_t, .None, false, ["music"])?
+        assert !eng1.torrents[0].finalized
+
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 0u32, f1_data.clone())?
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, f2_data.clone())?
+        if std.mem.replace(mut eng1.torrents[0].picker, Option.None) is .Some(picker) {
+            picker.mark_verified(0u32)
+            picker.mark_verified(1u32)
+            eng1.torrents[0].picker = .Some(move picker)
+        }
+        eng1.torrents[0].downloaded = 32768
+        eng1.session_downloaded += 32768
+        eng1.torrents[0].uploaded = 4096
+        eng1.session_uploaded += 4096
+        eng1.torrents[0].dirty_pieces = bitblood.engine.PERSIST_EVERY_PIECES
+
+        // Persist mid-download progress via StateStore.persist_progress batch!
+        let (p_db, dirty_rows) = eng1.collect_dirty_persists(bitblood.engine.now_unix_secs())
+        assert dirty_rows.len() == 1
+        bitblood.engine.persist_progress_batch(p_db, dirty_rows)
+        eng1.flush_cumulative_stats(eng1.started_at + 42)
+        // Second flush at same timestamp must be idempotent (no double-counting).
+        eng1.flush_cumulative_stats(eng1.started_at + 42)
+
+        // Session 2: reload from DB.
+        // Even though bitfield is 100% complete, `finalized` MUST remain false because files are still in incomplete_dir!
+        let eng2 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        eng2.load_from_db()
+        eng2.begin_session_stats()
+        assert eng2.torrents.len() == 1
+        assert !eng2.torrents[0].finalized
+        assert eng2.torrents[0].downloaded == 32768
+        assert eng2.torrents[0].uploaded == 4096
+        assert eng2.cumulative_base.session_count == 2
+        assert eng2.cumulative_base.downloaded_bytes == 32768
+        assert eng2.cumulative_base.uploaded_bytes == 4096
+        assert eng2.cumulative_base.files_added == 1
+        assert eng2.cumulative_base.seconds_active == 42
+
+        // Unlocked verification finalizes into completed/ and persists `finalized = true` via `StateStore.set_finalized`.
+        let shared2 = std.sync.Shared.new_mutex(move eng2)
+        defer std.sync.Shared.release_mutex(move shared2)
+        bitblood.engine.verify_torrents_unlocked(shared2, .Some([added.id]))
+        let is_fin_now = std.sync.Shared.with_mutex(shared2) { eng => eng.torrents[0].finalized }
+        assert is_fin_now
+        assert std.sys.Fs.exists(std.path.join(done_dir, "AlbumPack/cd1/track1.flac"))?
+        assert std.sys.Fs.exists(std.path.join(done_dir, "AlbumPack/cd2/track2.flac"))?
+
+        // Session 3: reload confirms `finalized == true` and `done_at > 0` restored from DB.
+        let eng3 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng3.load_from_db()
+        assert eng3.torrents.len() == 1
+        assert eng3.torrents[0].finalized
+        assert eng3.torrents[0].done_at > 0
+
+        // Removing with delete_local_data = true delegates to `storage.delete_torrent_data`,
+        // deleting files AND pruning empty parent directories while keeping `done_dir` intact.
+        eng3.remove_torrents([added.id], true)
+        assert eng3.torrents.len() == 0
+        assert !std.sys.Fs.exists(std.path.join(done_dir, "AlbumPack/cd1/track1.flac"))?
+        assert !std.sys.Fs.exists(std.path.join(done_dir, "AlbumPack"))?
+        assert std.sys.Fs.exists(done_dir)?
+    }
+}

@@ -444,12 +444,15 @@ priv fn run_peer_session(
                                 let valid = bitblood.storage.verify_piece(meta, base, use_part, piece)
                                 let piece_sz = meta.piece_size(piece.to_u64())
                                 let ver_now_s = bitblood.engine.now_unix_secs()
-                                let (just_completed, periodic_persist): (bool, Option<(str, bitblood.state.SavedTorrent)>) =
+                                let (just_completed, periodic_persist): (
+                                    bool,
+                                    Option<(str, i64, Vec<u8>, u64, u64)>,
+                                ) =
                                     std.sync.Shared.with_mutex(engine) { mut eng =>
                                         let .Some(idx) = eng.find_by_id(torrent_id) else {
                                             return (false, Option.None)
                                         }
-                                        let persist_opt: Option<(str, bitblood.state.SavedTorrent)> = .None
+                                        let persist_opt: Option<(str, i64, Vec<u8>, u64, u64)> = .None
                                         let completed = false
                                         if std.mem.replace(mut eng.torrents[idx].picker, Option.None) is .Some(picker) {
                                             let already_have = picker.have.has(piece.to_u64())
@@ -458,6 +461,7 @@ priv fn run_peer_session(
                                                     picker.mark_verified(piece)
                                                     // Count ONLY verified piece bytes toward verified downloaded progress!
                                                     eng.torrents[idx].downloaded += piece_sz
+                                                    eng.session_downloaded += piece_sz
                                                     eng.torrents[idx].dirty_pieces += 1
                                                     eng.broadcast_have(torrent_id, piece)
                                                 }
@@ -466,24 +470,37 @@ priv fn run_peer_session(
                                                 eng.torrents[idx].corrupt_bytes += piece_sz
                                             }
                                             let done = picker.is_complete()
-                                            eng.torrents[idx].picker = .Some(move picker)
-                                            if valid && !already_have && done && !eng.torrents[idx].finalized {
-                                                completed = true
-                                            } else if valid && !already_have && !eng.db_path.is_empty() {
+                                            let bf_snap_opt: Option<Vec<u8>> = if valid && !already_have && !done && !eng.db_path.is_empty() {
                                                 let due = eng.torrents[idx].dirty_pieces >= bitblood.engine.PERSIST_EVERY_PIECES
                                                     || (ver_now_s - eng.torrents[idx].last_persist_s) >= bitblood.engine.PERSIST_EVERY_SECS
                                                 if due {
                                                     eng.torrents[idx].dirty_pieces = 0
                                                     eng.torrents[idx].last_persist_s = ver_now_s
-                                                    persist_opt = .Some((eng.db_path.clone(), eng.torrents[idx].to_saved()))
+                                                    .Some(picker.have.bytes.clone())
+                                                } else {
+                                                    .None
                                                 }
+                                            } else {
+                                                .None
+                                            }
+                                            eng.torrents[idx].picker = .Some(move picker)
+                                            if valid && !already_have && done && !eng.torrents[idx].finalized {
+                                                completed = true
+                                            } else if bf_snap_opt is .Some(bf_bytes) {
+                                                persist_opt = .Some((
+                                                    eng.db_path.clone(),
+                                                    eng.torrents[idx].id,
+                                                    move bf_bytes,
+                                                    eng.torrents[idx].downloaded,
+                                                    eng.torrents[idx].uploaded,
+                                                ))
                                             }
                                         }
                                         eng.torrents[idx].refresh_activity(ver_now_s)
                                         (completed, move persist_opt)
                                     }
-                                if periodic_persist is .Some((db_path, saved)) {
-                                    bitblood.engine.persist_saved_torrent(db_path, saved)
+                                if periodic_persist is .Some((db_path, tid, bf_bytes, dl_ever, ul_ever)) {
+                                    bitblood.engine.persist_torrent_progress(db_path, tid, bf_bytes, dl_ever, ul_ever)
                                 }
                                 if just_completed {
                                     let fin_err_opt: Option<str> = try {
@@ -535,7 +552,7 @@ priv fn run_peer_session(
                                                 }
                                             }
                                         if fin_persist is .Some((db_path, saved)) {
-                                            bitblood.engine.persist_saved_torrent(db_path, saved)
+                                            bitblood.engine.persist_torrent_finalized(db_path, saved)
                                         }
                                     }
                                 }

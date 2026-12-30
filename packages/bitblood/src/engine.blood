@@ -97,6 +97,7 @@ pub struct TrackerEntry {
     pub last_error: str,
     pub seeders: u32,
     pub leechers: u32,
+    pub last_peer_count: u32 = 0u32,
 }
 
 /// Queued one-shot tracker lifecycle announce (used for `Stopped` on pause/remove).
@@ -229,6 +230,15 @@ pub struct EngineState {
     pub ul_limit_cached_enabled: bool,
     pub verify_queue: Vec<(i64, i64)>,
     pub pending_tracker_events: Vec<PendingTrackerEvent>,
+    pub cumulative_base: bitblood.state.CumulativeStats,
+    pub session_uploaded: u64,
+    pub session_downloaded: u64,
+    pub session_files_added: u64,
+    pub stats_flushed_uploaded: u64,
+    pub stats_flushed_downloaded: u64,
+    pub stats_flushed_files_added: u64,
+    pub stats_flushed_seconds: u64,
+    pub session_counted: bool,
 }
 
 pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
@@ -279,6 +289,15 @@ pub fn EngineState.new(
         ul_limit_cached_enabled: cfg.speed_limit_up_enabled,
         verify_queue: [],
         pending_tracker_events: [],
+        cumulative_base: bitblood.state.CumulativeStats.empty(),
+        session_uploaded: 0,
+        session_downloaded: 0,
+        session_files_added: 0,
+        stats_flushed_uploaded: 0,
+        stats_flushed_downloaded: 0,
+        stats_flushed_files_added: 0,
+        stats_flushed_seconds: 0,
+        session_counted: false,
     }
 }
 
@@ -422,6 +441,7 @@ pub fn TorrentState.to_saved(t: TorrentState) -> bitblood.state.SavedTorrent {
         queue_position: t.queue_position,
         is_private: t.is_private,
         error_string: t.error_string.clone(),
+        finalized: t.finalized,
     }
 }
 
@@ -473,8 +493,110 @@ pub fn TorrentState.snapshot(t: TorrentState) -> TorrentSnapshot {
     }
 }
 
+/// Keep `trackers` and `tracker_entries` synchronized when adding a tracker via RPC `torrent-set`.
+pub fn TorrentState.add_tracker(mut t: TorrentState, url: str) {
+    let trimmed = std.text.trim(url)
+    if trimmed.is_empty() || t.trackers.contains(trimmed) {
+        return
+    }
+    let next_tier: u64 = 0
+    if t.tracker_entries.len() > 0 {
+        let max_t: u64 = 0
+        for i in 0..t.tracker_entries.len() {
+            if t.tracker_entries[i].tier > max_t {
+                max_t = t.tracker_entries[i].tier
+            }
+        }
+        next_tier = max_t + 1
+    }
+    t.trackers.push(trimmed.clone())
+    t.tracker_entries.push(TrackerEntry {
+        url: trimmed,
+        tier: next_tier,
+        next_announce_at: 0,
+        last_announce_at: 0,
+        interval: DEFAULT_TRACKER_INTERVAL_S,
+        min_interval: MIN_TRACKER_INTERVAL_S,
+        failures: 0u32,
+        started_sent: false,
+        last_error: "",
+        seeders: 0u32,
+        leechers: 0u32,
+        last_peer_count: 0u32,
+    })
+}
+
+/// Remove trackers by 0-based index, keeping `trackers` and `tracker_entries` synchronized.
+pub fn TorrentState.remove_trackers_by_ids(mut t: TorrentState, rem_ids: Vec<i64>) {
+    let kept_urls: Vec<str> = []
+    for ti in 0..t.trackers.len() {
+        if !rem_ids.contains(ti.to_i64()) {
+            kept_urls.push(t.trackers[ti].clone())
+        }
+    }
+    t.sync_tracker_entries(move kept_urls)
+}
+
+/// Remove trackers by exact URL, keeping `trackers` and `tracker_entries` synchronized.
+pub fn TorrentState.remove_trackers_by_urls(mut t: TorrentState, rem_urls: Vec<str>) {
+    let kept_urls: Vec<str> = []
+    for ti in 0..t.trackers.len() {
+        if !rem_urls.contains(t.trackers[ti]) {
+            kept_urls.push(t.trackers[ti].clone())
+        }
+    }
+    t.sync_tracker_entries(move kept_urls)
+}
+
+priv fn TorrentState.sync_tracker_entries(mut t: TorrentState, move kept_urls: Vec<str>) {
+    let new_entries: Vec<TrackerEntry> = []
+    for i in 0..kept_urls.len() {
+        let u = kept_urls[i]
+        let found: Option<u64> = .None
+        for ei in 0..t.tracker_entries.len() {
+            if t.tracker_entries[ei].url == u {
+                found = .Some(ei)
+                break
+            }
+        }
+        if found is .Some(ei) {
+            let e = t.tracker_entries[ei]
+            new_entries.push(TrackerEntry {
+                url: e.url.clone(),
+                tier: e.tier,
+                next_announce_at: e.next_announce_at,
+                last_announce_at: e.last_announce_at,
+                interval: e.interval,
+                min_interval: e.min_interval,
+                failures: e.failures,
+                started_sent: e.started_sent,
+                last_error: e.last_error.clone(),
+                seeders: e.seeders,
+                leechers: e.leechers,
+                last_peer_count: e.last_peer_count,
+            })
+        } else {
+            new_entries.push(TrackerEntry {
+                url: u.clone(),
+                tier: new_entries.len(),
+                next_announce_at: 0,
+                last_announce_at: 0,
+                interval: DEFAULT_TRACKER_INTERVAL_S,
+                min_interval: MIN_TRACKER_INTERVAL_S,
+                failures: 0u32,
+                started_sent: false,
+                last_error: "",
+                seeders: 0u32,
+                leechers: 0u32,
+                last_peer_count: 0u32,
+            })
+        }
+    }
+    t.trackers = move kept_urls
+    t.tracker_entries = move new_entries
+}
+
 /// Persist a snapshotted torrent row to SQLite (safe to call outside `EngineState` mutex).
-/// Integration hook: can switch `store.save_torrent(saved)` to `store.persist_progress(...)` if added.
 pub fn persist_saved_torrent(db_path: str, saved: bitblood.state.SavedTorrent) needs { std.sys.Fs } {
     if db_path.is_empty() {
         return
@@ -490,6 +612,90 @@ pub fn persist_saved_torrent(db_path: str, saved: bitblood.state.SavedTorrent) n
     defer bitblood.state.StateStore.close(move store)
     try {
         store.save_torrent(saved)?
+    } catch {
+        _ => (),
+    }
+}
+
+/// Fast incremental mid-download persistence (`bitfield`, `downloaded`, `uploaded`) via `StateStore.persist_progress`.
+pub fn persist_torrent_progress(
+    db_path: str,
+    id: i64,
+    bitfield: [u8],
+    downloaded_ever: u64,
+    uploaded_ever: u64,
+) needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    try {
+        store.persist_progress(id, bitfield, downloaded_ever, uploaded_ever)?
+    } catch {
+        _ => (),
+    }
+}
+
+/// Batch incremental mid-download progress persistence via `StateStore.persist_progress`.
+pub fn persist_progress_batch(
+    db_path: str,
+    rows: [bitblood.state.SavedTorrent],
+) needs { std.sys.Fs } {
+    if db_path.is_empty() || rows.len() == 0 {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let dl_u64 = if r.downloaded > 0 { r.downloaded.to_u64() } else { 0u64 }
+        let ul_u64 = if r.uploaded > 0 { r.uploaded.to_u64() } else { 0u64 }
+        try {
+            store.persist_progress(r.id, r.bitfield, dl_u64, ul_u64)?
+        } catch {
+            _ => (),
+        }
+    }
+}
+
+/// Persist torrent completion state (full row + explicit `StateStore.set_finalized`).
+pub fn persist_torrent_finalized(
+    db_path: str,
+    saved: bitblood.state.SavedTorrent,
+) needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    let tid = saved.id
+    let is_fin = saved.finalized
+    let done_ts = saved.done_at
+    try {
+        store.save_torrent(saved)?
+        store.set_finalized(tid, is_fin, done_ts)?
     } catch {
         _ => (),
     }
@@ -544,7 +750,7 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
         } else {
             .None
         }
-        let finalized = if picker_opt is .Some(p) { p.is_complete() } else { false }
+        let finalized = row.finalized
         if row.id >= eng.next_id {
             eng.next_id = row.id + 1
         }
@@ -595,6 +801,127 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
             last_persist_s: 0,
         })
     }
+    eng.cumulative_base = try {
+        store.load_cumulative_stats()?
+    } catch {
+        _ => bitblood.state.CumulativeStats.empty(),
+    }
+}
+
+/// Record daemon startup in SQLite cumulative session statistics (idempotent per EngineState).
+pub fn EngineState.begin_session_stats(mut eng: EngineState) needs { std.sys.Fs } {
+    if eng.session_counted || eng.db_path.is_empty() {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(eng.db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    if (try store.add_cumulative_stats(0u64, 0u64, 0u64, 0u64, true)).ok() is .Some(updated) {
+        eng.cumulative_base = updated
+        eng.session_counted = true
+    }
+}
+
+/// Flush unflushed session stat deltas into SQLite `session_stats` (safe to call multiple times).
+pub fn EngineState.flush_cumulative_stats(mut eng: EngineState, now_s: i64) needs { std.sys.Fs } {
+    if eng.db_path.is_empty() {
+        return
+    }
+    let uptime = if now_s > eng.started_at { (now_s - eng.started_at).to_u64() } else { 0u64 }
+    let d_up = if eng.session_uploaded >= eng.stats_flushed_uploaded {
+        eng.session_uploaded - eng.stats_flushed_uploaded
+    } else {
+        0u64
+    }
+    let d_dl = if eng.session_downloaded >= eng.stats_flushed_downloaded {
+        eng.session_downloaded - eng.stats_flushed_downloaded
+    } else {
+        0u64
+    }
+    let d_files = if eng.session_files_added >= eng.stats_flushed_files_added {
+        eng.session_files_added - eng.stats_flushed_files_added
+    } else {
+        0u64
+    }
+    let d_sec = if uptime >= eng.stats_flushed_seconds {
+        uptime - eng.stats_flushed_seconds
+    } else {
+        0u64
+    }
+    let inc_sess = !eng.session_counted
+    if d_up == 0 && d_dl == 0 && d_files == 0 && d_sec == 0 && !inc_sess {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(eng.db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    if (try store.add_cumulative_stats(d_up, d_dl, d_files, d_sec, inc_sess)).ok() is .Some(updated) {
+        eng.cumulative_base = updated
+        eng.stats_flushed_uploaded = eng.session_uploaded
+        eng.stats_flushed_downloaded = eng.session_downloaded
+        eng.stats_flushed_files_added = eng.session_files_added
+        eng.stats_flushed_seconds = uptime
+        eng.session_counted = true
+    }
+}
+
+/// Return live `(current_stats, cumulative_stats)` for Transmission `session-stats`.
+pub fn EngineState.current_and_cumulative_stats(
+    eng: EngineState,
+    now_s: i64,
+) -> (bitblood.state.CumulativeStats, bitblood.state.CumulativeStats) {
+    let uptime = if now_s > eng.started_at { (now_s - eng.started_at).to_u64() } else { 0u64 }
+    let cur = bitblood.state.CumulativeStats {
+        uploaded_bytes: eng.session_uploaded,
+        downloaded_bytes: eng.session_downloaded,
+        files_added: eng.session_files_added,
+        session_count: 1u64,
+        seconds_active: uptime,
+    }
+    let rem_up = if eng.session_uploaded >= eng.stats_flushed_uploaded {
+        eng.session_uploaded - eng.stats_flushed_uploaded
+    } else {
+        0u64
+    }
+    let rem_dl = if eng.session_downloaded >= eng.stats_flushed_downloaded {
+        eng.session_downloaded - eng.stats_flushed_downloaded
+    } else {
+        0u64
+    }
+    let rem_files = if eng.session_files_added >= eng.stats_flushed_files_added {
+        eng.session_files_added - eng.stats_flushed_files_added
+    } else {
+        0u64
+    }
+    let rem_sec = if uptime >= eng.stats_flushed_seconds {
+        uptime - eng.stats_flushed_seconds
+    } else {
+        0u64
+    }
+    let cum = bitblood.state.CumulativeStats {
+        uploaded_bytes: eng.cumulative_base.uploaded_bytes + rem_up,
+        downloaded_bytes: eng.cumulative_base.downloaded_bytes + rem_dl,
+        files_added: eng.cumulative_base.files_added + rem_files,
+        session_count: if eng.session_counted {
+            eng.cumulative_base.session_count
+        } else {
+            eng.cumulative_base.session_count + 1u64
+        },
+        seconds_active: eng.cumulative_base.seconds_active + rem_sec,
+    }
+    (cur, cum)
 }
 
 pub fn EngineState.persist_by_index(eng: EngineState, idx: u64) needs { std.sys.Fs } {
@@ -799,6 +1126,7 @@ pub fn EngineState.record_upload_sample(
         return
     }
     eng.torrents[idx].uploaded += bytes
+    eng.session_uploaded += bytes
     eng.torrents[idx].ul_window.record(now_s, bytes)
     if find_peer_session_idx(eng.torrents[idx].peer_sessions, session_id) is .Some(si) {
         eng.torrents[idx].peer_sessions[si].ul_window.record(now_s, bytes)
@@ -1089,6 +1417,7 @@ pub fn EngineState.update_tracker_result(
             eng.torrents[idx].tracker_entries[i].last_error = ""
             eng.torrents[idx].tracker_entries[i].seeders = resp.complete
             eng.torrents[idx].tracker_entries[i].leechers = resp.incomplete
+            eng.torrents[idx].tracker_entries[i].last_peer_count = resp.peers.len().to_u32()
             eng.torrents[idx].tracker_entries[i].next_announce_at = now_s + eff.to_i64()
         } else {
             let f = eng.torrents[idx].tracker_entries[i].failures + 1u32
@@ -1212,6 +1541,7 @@ pub fn EngineState.add_torrent_bytes(
     }
     let final_id = entry.id
     eng.torrents.push(move entry)
+    eng.session_files_added += 1
     AddResult {
         id: final_id,
         name: name,
@@ -1308,6 +1638,7 @@ pub fn EngineState.add_magnet(
     }
     let final_id = entry.id
     eng.torrents.push(move entry)
+    eng.session_files_added += 1
     AddResult {
         id: final_id,
         name: name,
@@ -1377,9 +1708,10 @@ pub fn EngineState.remove_torrents(
             if delete_local_data {
                 if eng.torrents[i].meta is .Some(meta) {
                     let (base, use_part) = eng.torrents[i].active_dir(eng.config)
-                    for fi in 0..meta.files.len() {
-                        let fp = bitblood.storage.resolve_file_path(meta, base, fi, use_part)
-                        try { std.sys.Fs.remove(fp)? } catch { _ => () }
+                    try {
+                        bitblood.storage.delete_torrent_data(meta, base, use_part)?
+                    } catch {
+                        _ => (),
                     }
                 }
             }
@@ -1532,7 +1864,11 @@ pub fn process_verify_queue_unlocked(
                 }
             }
         if persist_opt is .Some((db_path, saved)) {
-            persist_saved_torrent(db_path, saved)
+            if finalized_now && fin_err_opt.is_none() {
+                persist_torrent_finalized(db_path, saved)
+            } else {
+                persist_saved_torrent(db_path, saved)
+            }
         }
     }
 }

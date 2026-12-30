@@ -24,20 +24,43 @@ pub struct TorrentRpcPrefs {
     pub honors_session_limits: bool = true,
 }
 
-priv struct MoveError {
-    pub msg: str,
-}
-
 priv struct RpcFileInfo {
     pub name: str,
     pub length: u64,
     pub bytes_completed: u64,
 }
 
+priv struct RpcTrackerInfo {
+    pub url: str,
+    pub tier: u64,
+    pub last_announce_at: i64,
+    pub next_announce_at: i64,
+    pub failures: u32,
+    pub last_error: str,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub last_peer_count: u32,
+}
+
+priv struct RpcPeerInfo {
+    pub address: str,
+    pub port: u16,
+    pub is_inbound: bool,
+    pub am_choking: bool,
+    pub peer_choking: bool,
+    pub am_interested: bool,
+    pub peer_interested: bool,
+    pub rate_to_client: u64,
+    pub rate_to_peer: u64,
+    pub is_downloading_from: bool,
+    pub is_uploading_to: bool,
+}
+
 priv struct RpcTorrentView {
     pub snap: bitblood.engine.TorrentSnapshot,
     pub files: Vec<RpcFileInfo>,
-    pub connected_peers: Vec<bitblood_proto.wire.PeerAddr>,
+    pub tracker_stats: Vec<RpcTrackerInfo>,
+    pub peers: Vec<RpcPeerInfo>,
     pub magnet_link: str,
     pub prefs: TorrentRpcPrefs,
 }
@@ -532,28 +555,29 @@ priv fn handle_session_stats(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     tag_opt: Option<i64>,
 ) -> str needs { std.sys.Clock } {
-    let (active, paused, total, dl_speed, up_speed, up_total, dl_total, uptime) = std.sync.Shared.with_mutex(engine) { eng =>
+    let now = bitblood.engine.now_unix_secs()
+    let (active, paused, total, dl_speed, up_speed, cur_stats, cum_stats) = std.sync.Shared.with_mutex(engine) { eng =>
         let act: u64 = 0
         let pau: u64 = 0
         let dls: u64 = 0
         let ups: u64 = 0
-        let dlt: u64 = 0
-        let upt: u64 = 0
         for i in 0..eng.torrents.len() {
             let t = eng.torrents[i]
             if t.status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
             dls += t.rate_download
             ups += t.rate_upload
-            dlt += t.downloaded
-            upt += t.uploaded
         }
-        let now = bitblood.engine.now_unix_secs()
-        let up_s = if now > eng.started_at { (now - eng.started_at).to_u64() } else { 0 }
-        (act, pau, eng.torrents.len(), dls, ups, upt, dlt, up_s)
+        let (cur, cum) = eng.current_and_cumulative_stats(now)
+        (act, pau, eng.torrents.len(), dls, ups, cur, cum)
     }
-    let stats_obj = "{\"uploadedBytes\":${up_total},\"downloadedBytes\":${dl_total},\"filesAdded\":${total},\"sessionCount\":1,\"secondsActive\":${uptime}}"
-    let body = "{\"activeTorrentCount\":${active},\"pausedTorrentCount\":${paused},\"torrentCount\":${total},\"downloadSpeed\":${dl_speed},\"uploadSpeed\":${up_speed},\"current-stats\":${stats_obj},\"cumulative-stats\":${stats_obj}}"
+    let cur_obj = encode_stats_obj(cur_stats)
+    let cum_obj = encode_stats_obj(cum_stats)
+    let body = "{\"activeTorrentCount\":${active},\"pausedTorrentCount\":${paused},\"torrentCount\":${total},\"downloadSpeed\":${dl_speed},\"uploadSpeed\":${up_speed},\"current-stats\":${cur_obj},\"cumulative-stats\":${cum_obj}}"
     wrap_rpc_ok(body, tag_opt)
+}
+
+priv fn encode_stats_obj(st: bitblood.state.CumulativeStats) -> str {
+    "{\"uploadedBytes\":${st.uploaded_bytes},\"downloadedBytes\":${st.downloaded_bytes},\"filesAdded\":${st.files_added},\"sessionCount\":${st.session_count},\"secondsActive\":${st.seconds_active}}"
 }
 
 priv fn handle_free_space(
@@ -571,60 +595,15 @@ priv fn handle_free_space(
     let .Some(confined) = validate_confined_path(req_path, allowed) else {
         return rpc_error_json("path outside allowed directories", tag_opt)
     }
-    let .Some((avail_bytes, total_bytes)) = query_free_space(confined) else {
+    let .Some(probe_dir) = find_existing_ancestor(confined) else {
         return rpc_error_json("unable to determine free space for path", tag_opt)
     }
-    let body = "{\"path\":${json_quote(confined)},\"size-bytes\":${avail_bytes},\"total_size\":${total_bytes}}"
+    let fs_res = try bitblood.storage.free_space(probe_dir)
+    let .Ok(fs) = fs_res else {
+        return rpc_error_json("unable to determine free space for path", tag_opt)
+    }
+    let body = "{\"path\":${json_quote(confined)},\"size-bytes\":${fs.free_bytes},\"total_size\":${fs.total_bytes}}"
     wrap_rpc_ok(body, tag_opt)
-}
-
-/// Query real filesystem `(available_bytes, total_bytes)` for `path` via `df -B1 -P -- <existing_ancestor>`.
-/// INTEGRATION HOOK (storage-state): swap to `bitblood.storage.free_space(path)` if implemented natively.
-pub fn query_free_space(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Process } {
-    let .Some(probe_dir) = find_existing_ancestor(path) else {
-        return .None
-    }
-    let cmd = std.sys.command("df")
-    cmd.args = ["-B1", "-P", "--", probe_dir]
-    cmd.timeout_ns = 2000000000
-    let out_opt: Option<std.sys.Output> = try {
-        .Some(std.sys.Process.run(cmd)?)
-    } catch {
-        _ => .None,
-    }
-    let .Some(out) = out_opt else {
-        return .None
-    }
-    let lines = std.text.split(out.stdout, "\n")
-    let data_line = ""
-    for i in 0..lines.len() {
-        let trimmed = std.text.trim(lines[i])
-        if !trimmed.is_empty() {
-            data_line = trimmed
-        }
-    }
-    if data_line.is_empty() {
-        return .None
-    }
-    let toks = std.text.split_whitespace(data_line)
-    // POSIX `df -B1 -P` columns: Filesystem 1B-blocks Used Available Capacity% Mounted_on
-    // Locate the Capacity% token (ends with '%') so spaces in filesystem or mount point are safe.
-    let cap_idx: Option<u64> = .None
-    for i in 0..toks.len() {
-        if i >= 4 && toks[i].ends_with("%") {
-            cap_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(ci) = cap_idx else {
-        return .None
-    }
-    let total_opt: Option<u64> = try { .Some(std.num.parse_u64(toks[ci - 3])?) } catch { _ => .None }
-    let avail_opt: Option<u64> = try { .Some(std.num.parse_u64(toks[ci - 1])?) } catch { _ => .None }
-    let (.Some(total_bytes), .Some(avail_bytes)) = (total_opt, avail_opt) else {
-        return .None
-    }
-    .Some((avail_bytes, total_bytes))
 }
 
 /// Probe whether the daemon's local TCP peer listen port is open and accepting connections.
@@ -650,9 +629,10 @@ priv fn handle_torrent_get(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
     tag_opt: Option<i64>,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     let ids = extract_ids(engine, args)
     let fields_opt = get_str_list(args, "fields")
+    let now_s = bitblood.engine.now_unix_secs()
     let (cfg_dir, default_ratio_x100, views) = std.sync.Shared.with_mutex(engine) { eng =>
         let out_views: Vec<RpcTorrentView> = []
         let def_ratio = eng.config.seed_ratio_limit_x100
@@ -689,11 +669,64 @@ priv fn handle_torrent_get(
                     })
                 }
             }
+            let t_stats: Vec<RpcTrackerInfo> = []
+            if t.tracker_entries.len() > 0 {
+                for ti in 0..t.tracker_entries.len() {
+                    let te = t.tracker_entries[ti]
+                    t_stats.push(RpcTrackerInfo {
+                        url: te.url.clone(),
+                        tier: te.tier,
+                        last_announce_at: te.last_announce_at,
+                        next_announce_at: te.next_announce_at,
+                        failures: te.failures,
+                        last_error: te.last_error.clone(),
+                        seeders: te.seeders,
+                        leechers: te.leechers,
+                        last_peer_count: te.last_peer_count,
+                    })
+                }
+            } else {
+                for ti in 0..t.trackers.len() {
+                    t_stats.push(RpcTrackerInfo {
+                        url: t.trackers[ti].clone(),
+                        tier: ti,
+                        last_announce_at: 0,
+                        next_announce_at: 0,
+                        failures: 0u32,
+                        last_error: "",
+                        seeders: 0u32,
+                        leechers: 0u32,
+                        last_peer_count: 0u32,
+                    })
+                }
+            }
+            let peer_views: Vec<RpcPeerInfo> = []
+            for pi in 0..t.peer_sessions.len() {
+                let ps = t.peer_sessions[pi]
+                let rx_bps = ps.dl_window.rate_bps(now_s)
+                let tx_bps = ps.ul_window.rate_bps(now_s)
+                let rx_recent = ps.last_rx_block_s > 0 && now_s >= ps.last_rx_block_s && (now_s - ps.last_rx_block_s) <= 10
+                let tx_recent = ps.last_tx_block_s > 0 && now_s >= ps.last_tx_block_s && (now_s - ps.last_tx_block_s) <= 10
+                peer_views.push(RpcPeerInfo {
+                    address: ps.addr.to_ip_string(),
+                    port: ps.addr.port,
+                    is_inbound: ps.is_inbound,
+                    am_choking: ps.am_choking,
+                    peer_choking: ps.peer_choking,
+                    am_interested: ps.am_interested,
+                    peer_interested: ps.peer_interested,
+                    rate_to_client: rx_bps,
+                    rate_to_peer: tx_bps,
+                    is_downloading_from: (!ps.peer_choking && ps.am_interested) || rx_recent || rx_bps > 0,
+                    is_uploading_to: (!ps.am_choking && ps.peer_interested) || tx_recent || tx_bps > 0,
+                })
+            }
             let mag = build_magnet_link(snap.info_hash_hex, snap.name, snap.trackers)
             out_views.push(RpcTorrentView {
                 snap: move snap,
                 files: move files,
-                connected_peers: t.connected_peers.clone(),
+                tracker_stats: move t_stats,
+                peers: move peer_views,
                 magnet_link: mag,
                 prefs: TorrentRpcPrefs { seed_ratio_limit_x100: def_ratio },
             })
@@ -906,28 +939,13 @@ priv fn handle_torrent_set(
             }
             if tracker_add_opt is .Some(add_list) {
                 for ai in 0..add_list.len() {
-                    let u = std.text.trim(add_list[ai])
-                    if !u.is_empty() && !eng.torrents[i].trackers.contains(u) {
-                        eng.torrents[i].trackers.push(u)
-                    }
+                    eng.torrents[i].add_tracker(add_list[ai])
                 }
             }
             if tracker_rem_ids is .Some(rem_ids) {
-                let kept: Vec<str> = []
-                for ti in 0..eng.torrents[i].trackers.len() {
-                    if !rem_ids.contains(ti.to_i64()) {
-                        kept.push(eng.torrents[i].trackers[ti].clone())
-                    }
-                }
-                eng.torrents[i].trackers = move kept
+                eng.torrents[i].remove_trackers_by_ids(rem_ids)
             } else if tracker_rem_strs is .Some(rem_urls) {
-                let kept: Vec<str> = []
-                for ti in 0..eng.torrents[i].trackers.len() {
-                    if !rem_urls.contains(eng.torrents[i].trackers[ti]) {
-                        kept.push(eng.torrents[i].trackers[ti].clone())
-                    }
-                }
-                eng.torrents[i].trackers = move kept
+                eng.torrents[i].remove_trackers_by_urls(rem_urls)
             }
             eng.persist_by_index(i)
         }
@@ -972,8 +990,7 @@ priv struct PendingMoveJob {
     pub id: i64,
     pub meta_opt: Option<bitblood_proto.metainfo.Metainfo>,
     pub src_base: str,
-    pub src_part: bool,
-    pub dst_part: bool,
+    pub use_part: bool,
     pub needs_move: bool,
 }
 
@@ -1003,7 +1020,6 @@ priv fn handle_torrent_set_location(
 
             let old_dir = eng.torrents[i].download_dir.clone()
             let (src_base, use_part) = eng.torrents[i].active_dir(eng.config)
-            let dst_use_part = if eng.torrents[i].finalized { false } else { use_part }
             // Only move on-disk files if they actually live in `download_dir` (i.e. finalized
             // or `incomplete_dir_enabled == false`). Unfinalized torrents with `incomplete_dir_enabled`
             // keep their `.part` files in `incomplete_dir` until `finalize_completed` moves them.
@@ -1022,8 +1038,7 @@ priv fn handle_torrent_set_location(
                 id: tid,
                 meta_opt: move meta_copy,
                 src_base: src_base,
-                src_part: use_part,
-                dst_part: dst_use_part,
+                use_part: use_part,
                 needs_move: should_move,
             })
         }
@@ -1036,15 +1051,14 @@ priv fn handle_torrent_set_location(
         let job = jobs[ji]
         if job.needs_move {
             if job.meta_opt is .Some(meta) {
-                let move_res = try move_torrent_data_local(
+                let move_res = try bitblood.storage.move_torrent_data(
                     meta,
                     job.src_base,
                     confined_loc,
-                    job.src_part,
-                    job.dst_part,
+                    job.use_part,
                 )
                 if move_res is .Err(e) {
-                    move_err = .Some(e.msg)
+                    move_err = .Some("failed to move torrent data: ${e}")
                     break
                 }
             }
@@ -1069,56 +1083,6 @@ priv fn handle_torrent_set_location(
     wrap_rpc_ok("{}", tag_opt)
 }
 
-/// Move a torrent's on-disk files from `src_dir` to `dst_dir` (rename with cross-FS copy+remove fallback).
-/// INTEGRATION HOOK (storage-state): swap this helper to `bitblood.storage.move_torrent_data` once landed.
-priv fn move_torrent_data_local(
-    meta: bitblood_proto.metainfo.Metainfo,
-    src_dir: str,
-    dst_dir: str,
-    src_part: bool,
-    dst_part: bool,
-) needs { std.sys.Fs } fails { MoveError } {
-    for fi in 0..meta.files.len() {
-        let src = bitblood.storage.resolve_file_path(meta, src_dir, fi, src_part)
-        let dst = bitblood.storage.resolve_file_path(meta, dst_dir, fi, dst_part)
-        if src == dst {
-            continue
-        }
-        let exists = try { std.sys.Fs.exists(src)? } catch { _ => false }
-        if !exists {
-            continue
-        }
-        let parent_opt: Option<str> = try {
-            .Some(std.path.parent(dst)?)
-        } catch {
-            NotFound => .None,
-        }
-        if parent_opt is .Some(pdir) {
-            if !pdir.is_empty() {
-                try {
-                    std.sys.Fs.make_dir_all(pdir)?
-                } catch {
-                    _ => fail MoveError { msg: "failed to create destination directory: ${pdir}" },
-                }
-            }
-        }
-        let renamed = try {
-            std.sys.Fs.rename(src, dst)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !renamed {
-            try {
-                let _ = std.sys.Fs.copy_file(src, dst)?
-                std.sys.Fs.remove(src)?
-            } catch {
-                _ => fail MoveError { msg: "failed to move torrent file to destination" },
-            }
-        }
-    }
-}
-
 priv fn format_add_result(r: bitblood.engine.AddResult, tag_opt: Option<i64>) -> str {
     let key = if r.duplicate { "torrent-duplicate" } else { "torrent-added" }
     let body = "{\"${key}\":{\"hashString\":${json_quote(r.hash_string)},\"id\":${r.id},\"name\":${json_quote(r.name)}}}"
@@ -1139,17 +1103,7 @@ priv fn encode_torrent_view(
     } else {
         0.0
     }
-    let eta: i64 = if s.left_until_done == 0 && s.metadata_percent_complete >= 1.0 {
-        -1
-    } else if s.rate_download > 0 {
-        (s.left_until_done / s.rate_download).to_i64()
-    } else {
-        -1
-    }
     let err_code: i64 = if s.error_string.is_empty() { 0 } else { 3 }
-    // INTEGRATION HOOK (engine-peers): replace approximations with true per-peer transfer direction counts.
-    let peers_sending: u64 = if s.status == bitblood.engine.STATUS_DOWNLOAD { s.peers_connected } else { 0 }
-    let peers_getting: u64 = if s.status == bitblood.engine.STATUS_SEED || s.rate_upload > 0 { s.peers_connected } else { 0 }
     let seed_ratio_limit: f64 = p.seed_ratio_limit_x100.to_f64() / 100.0
 
     let first = true
@@ -1175,15 +1129,15 @@ priv fn encode_torrent_view(
     if want_field(fields_opt, "addedDate") { push_field(mut out, mut first, "addedDate", "${s.added_at}") }
     if want_field(fields_opt, "doneDate") { push_field(mut out, mut first, "doneDate", "${s.done_at}") }
     if want_field(fields_opt, "activityDate") { push_field(mut out, mut first, "activityDate", "${s.added_at}") }
-    if want_field(fields_opt, "eta") { push_field(mut out, mut first, "eta", "${eta}") }
+    if want_field(fields_opt, "eta") { push_field(mut out, mut first, "eta", "${s.eta}") }
     if want_field(fields_opt, "error") { push_field(mut out, mut first, "error", "${err_code}") }
     if want_field(fields_opt, "errorString") { push_field(mut out, mut first, "errorString", json_quote(s.error_string)) }
     if want_field(fields_opt, "isFinished") { push_field(mut out, mut first, "isFinished", json_bool_str(s.is_finished)) }
     if want_field(fields_opt, "isStalled") { push_field(mut out, mut first, "isStalled", "false") }
     if want_field(fields_opt, "isPrivate") { push_field(mut out, mut first, "isPrivate", json_bool_str(s.is_private)) }
     if want_field(fields_opt, "peersConnected") { push_field(mut out, mut first, "peersConnected", "${s.peers_connected}") }
-    if want_field(fields_opt, "peersSendingToUs") { push_field(mut out, mut first, "peersSendingToUs", "${peers_sending}") }
-    if want_field(fields_opt, "peersGettingFromUs") { push_field(mut out, mut first, "peersGettingFromUs", "${peers_getting}") }
+    if want_field(fields_opt, "peersSendingToUs") { push_field(mut out, mut first, "peersSendingToUs", "${s.peers_sending_to_us}") }
+    if want_field(fields_opt, "peersGettingFromUs") { push_field(mut out, mut first, "peersGettingFromUs", "${s.peers_getting_from_us}") }
     if want_field(fields_opt, "queuePosition") { push_field(mut out, mut first, "queuePosition", "${s.queue_position}") }
     if want_field(fields_opt, "pieceCount") { push_field(mut out, mut first, "pieceCount", "${s.piece_count}") }
     if want_field(fields_opt, "pieceSize") { push_field(mut out, mut first, "pieceSize", "${s.piece_size}") }
@@ -1200,9 +1154,9 @@ priv fn encode_torrent_view(
     if want_field(fields_opt, "fileStats") { push_field(mut out, mut first, "fileStats", encode_file_stats_json(v.files)) }
     if want_field(fields_opt, "wanted") { push_field(mut out, mut first, "wanted", encode_int_array(v.files.len(), 1)) }
     if want_field(fields_opt, "priorities") { push_field(mut out, mut first, "priorities", encode_int_array(v.files.len(), 0)) }
-    if want_field(fields_opt, "trackers") { push_field(mut out, mut first, "trackers", encode_trackers_json(s.trackers)) }
-    if want_field(fields_opt, "trackerStats") { push_field(mut out, mut first, "trackerStats", encode_tracker_stats_json(s.trackers)) }
-    if want_field(fields_opt, "peers") { push_field(mut out, mut first, "peers", encode_peers_json(v.connected_peers)) }
+    if want_field(fields_opt, "trackers") { push_field(mut out, mut first, "trackers", encode_trackers_json(v.tracker_stats)) }
+    if want_field(fields_opt, "trackerStats") { push_field(mut out, mut first, "trackerStats", encode_tracker_stats_json(v.tracker_stats, s.status)) }
+    if want_field(fields_opt, "peers") { push_field(mut out, mut first, "peers", encode_peers_json(v.peers)) }
 
     out.push_str("}")
 }
@@ -1258,47 +1212,58 @@ priv fn encode_int_array(count: u64, val: i64) -> str {
     out.to_str() ?? "[]"
 }
 
-priv fn encode_trackers_json(trackers: Vec<str>) -> str {
+priv fn encode_trackers_json(trackers: Vec<RpcTrackerInfo>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for i in 0..trackers.len() {
         if i > 0 { out.push_byte(',') }
-        let ann = trackers[i]
-        let scrape = derive_scrape_url(ann)
-        let site = extract_url_host(ann)
-        out.push_str("{\"id\":${i},\"announce\":${json_quote(ann)},\"scrape\":${json_quote(scrape)},\"sitename\":${json_quote(site)},\"tier\":${i}}")
+        let t = trackers[i]
+        let scrape = derive_scrape_url(t.url)
+        let site = extract_url_host(t.url)
+        out.push_str("{\"id\":${i},\"announce\":${json_quote(t.url)},\"scrape\":${json_quote(scrape)},\"sitename\":${json_quote(site)},\"tier\":${t.tier}}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
 }
 
-priv fn encode_tracker_stats_json(trackers: Vec<str>) -> str {
-    // INTEGRATION HOOK (engine-peers): populate per-tracker announce timestamps, results & peer counts.
+priv fn encode_tracker_stats_json(trackers: Vec<RpcTrackerInfo>, torrent_status: i64) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
+    let ann_state: i64 = if torrent_status == bitblood.engine.STATUS_STOPPED { 0 } else { 1 }
     for i in 0..trackers.len() {
         if i > 0 { out.push_byte(',') }
-        let ann = trackers[i]
-        let scrape = derive_scrape_url(ann)
-        let host = extract_url_host(ann)
+        let t = trackers[i]
+        let scrape = derive_scrape_url(t.url)
+        let host = extract_url_host(t.url)
+        let has_ann = t.last_announce_at > 0
+        let succeeded = has_ann && t.failures == 0u32 && t.last_error.is_empty()
+        let result_str = if !has_ann {
+            ""
+        } else if !t.last_error.is_empty() {
+            t.last_error.clone()
+        } else {
+            "Success"
+        }
+        let seeders_val: i64 = if succeeded { t.seeders.to_i64() } else { -1 }
+        let leechers_val: i64 = if succeeded { t.leechers.to_i64() } else { -1 }
         out.push_str("{")
         out.push_str("\"id\":${i},")
-        out.push_str("\"announce\":${json_quote(ann)},")
+        out.push_str("\"announce\":${json_quote(t.url)},")
         out.push_str("\"scrape\":${json_quote(scrape)},")
         out.push_str("\"sitename\":${json_quote(host)},")
         out.push_str("\"host\":${json_quote(host)},")
-        out.push_str("\"tier\":${i},")
-        out.push_str("\"announceState\":1,")
+        out.push_str("\"tier\":${t.tier},")
+        out.push_str("\"announceState\":${ann_state},")
         out.push_str("\"scrapeState\":0,")
-        out.push_str("\"hasAnnounced\":false,")
+        out.push_str("\"hasAnnounced\":${json_bool_str(has_ann)},")
         out.push_str("\"hasScraped\":false,")
-        out.push_str("\"lastAnnounceSucceeded\":false,")
-        out.push_str("\"lastAnnounceTime\":0,")
-        out.push_str("\"lastAnnouncePeerCount\":0,")
-        out.push_str("\"lastAnnounceResult\":\"\",")
-        out.push_str("\"nextAnnounceTime\":0,")
-        out.push_str("\"seederCount\":-1,")
-        out.push_str("\"leecherCount\":-1,")
+        out.push_str("\"lastAnnounceSucceeded\":${json_bool_str(succeeded)},")
+        out.push_str("\"lastAnnounceTime\":${t.last_announce_at},")
+        out.push_str("\"lastAnnouncePeerCount\":${t.last_peer_count},")
+        out.push_str("\"lastAnnounceResult\":${json_quote(result_str)},")
+        out.push_str("\"nextAnnounceTime\":${t.next_announce_at},")
+        out.push_str("\"seederCount\":${seeders_val},")
+        out.push_str("\"leecherCount\":${leechers_val},")
         out.push_str("\"downloadCount\":-1")
         out.push_str("}")
     }
@@ -1306,30 +1271,44 @@ priv fn encode_tracker_stats_json(trackers: Vec<str>) -> str {
     out.to_str() ?? "[]"
 }
 
-priv fn encode_peers_json(peers: Vec<bitblood_proto.wire.PeerAddr>) -> str {
-    // INTEGRATION HOOK (engine-peers): enrich with per-peer clientName, choke/interest flags & rates.
+priv fn encode_peers_json(peers: Vec<RpcPeerInfo>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for i in 0..peers.len() {
         if i > 0 { out.push_byte(',') }
         let p = peers[i]
+        let flags = std.bytes.Bytes.new()
+        if p.is_downloading_from {
+            flags.push_byte('D')
+        } else if p.am_interested {
+            flags.push_byte('d')
+        }
+        if p.is_uploading_to {
+            flags.push_byte('U')
+        } else if p.peer_interested {
+            flags.push_byte('u')
+        }
+        if p.is_inbound {
+            flags.push_byte('I')
+        }
+        let flag_str = flags.to_str() ?? ""
         out.push_str("{")
-        out.push_str("\"address\":${json_quote(p.to_ip_string())},")
+        out.push_str("\"address\":${json_quote(p.address)},")
         out.push_str("\"port\":${p.port},")
         out.push_str("\"clientName\":\"\",")
-        out.push_str("\"clientIsChoked\":false,")
-        out.push_str("\"clientIsInterested\":false,")
-        out.push_str("\"peerIsChoked\":false,")
-        out.push_str("\"peerIsInterested\":false,")
-        out.push_str("\"isDownloadingFrom\":false,")
-        out.push_str("\"isUploadingTo\":false,")
+        out.push_str("\"clientIsChoked\":${json_bool_str(p.peer_choking)},")
+        out.push_str("\"clientIsInterested\":${json_bool_str(p.am_interested)},")
+        out.push_str("\"peerIsChoked\":${json_bool_str(p.am_choking)},")
+        out.push_str("\"peerIsInterested\":${json_bool_str(p.peer_interested)},")
+        out.push_str("\"isDownloadingFrom\":${json_bool_str(p.is_downloading_from)},")
+        out.push_str("\"isUploadingTo\":${json_bool_str(p.is_uploading_to)},")
         out.push_str("\"isEncrypted\":false,")
-        out.push_str("\"isIncoming\":false,")
+        out.push_str("\"isIncoming\":${json_bool_str(p.is_inbound)},")
         out.push_str("\"isUTP\":false,")
         out.push_str("\"progress\":0.0,")
-        out.push_str("\"rateToClient\":0,")
-        out.push_str("\"rateToPeer\":0,")
-        out.push_str("\"flagStr\":\"\"")
+        out.push_str("\"rateToClient\":${p.rate_to_client},")
+        out.push_str("\"rateToPeer\":${p.rate_to_peer},")
+        out.push_str("\"flagStr\":${json_quote(flag_str)}")
         out.push_str("}")
     }
     out.push_byte(']')

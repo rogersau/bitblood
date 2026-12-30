@@ -711,3 +711,246 @@ test "Web UI HTML P0 sanity checks" {
     let html_custom = bitblood.webui.index_html_for("/my-bt/")
     assert html_custom.contains("/my-bt/rpc")
 }
+
+test "integration: RPC cumulative-stats, real eta/peers/trackerStats, tracker sync, and storage move/free-space" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rpc_int_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let completed_dir = tmp.join("completed")?
+        let incomplete_dir = tmp.join("incomplete")?
+        let watch_dir = tmp.join("watch")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(completed_dir)?
+        std.sys.Fs.make_dir_all(incomplete_dir)?
+        std.sys.Fs.make_dir_all(watch_dir)?
+
+        let db_path = std.path.join(config_dir, "bitblood.db")
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            download_dir: completed_dir.clone(),
+            incomplete_dir: incomplete_dir.clone(),
+            incomplete_dir_enabled: false,
+            watch_dir: watch_dir.clone(),
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+
+        // Session 1: populate live peer session, rates, ETA, and tracker announce results.
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        eng1.load_from_db()
+        eng1.begin_session_stats()
+
+        let payload: Vec<u8> = Vec.filled(65536, 0x4Du8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent(
+            "distro.iso",
+            payload.clone(),
+            16384,
+            .Some("http://tracker1.example/announce"),
+        )
+        let b64 = std.enc.base64_str(raw_t, std.enc.Base64.Standard)
+        let shared1 = std.sync.Shared.new_mutex(move eng1)
+        defer std.sync.Shared.release_mutex(move shared1)
+
+        let add_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared1,
+                "torrent-add",
+                std.json.decode<std.json.Value>("{\"metainfo\":${std.json.encode(b64)}}")?,
+                .None,
+            ),
+        )?
+        let tid = add_res.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        assert tid > 0
+
+        // Add a second tracker via `torrent-set` and verify `tracker_entries` stays synced!
+        let _ = bitblood.rpc.dispatch_rpc(
+            shared1,
+            "torrent-set",
+            std.json.decode<std.json.Value>(
+                "{\"ids\":[${tid}],\"trackerAdd\":[\"http://tracker2.example/announce\"]}",
+            )?,
+            .None,
+        )
+
+        let now_s = bitblood.engine.now_unix_secs()
+        std.sync.Shared.with_mutex(shared1) { mut eng =>
+            assert eng.torrents[0].tracker_entries.len() == 2
+            // Simulate successful announce on tracker1 and failure reason from LiveTrackerError on tracker2.
+            let ok_resp = bitblood_proto.tracker.AnnounceResponse {
+                interval: 600,
+                min_interval: .Some(120),
+                complete: 12u32,
+                incomplete: 3u32,
+                peers: [
+                    bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 10u8], port: 51413u16 },
+                    bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 11u8], port: 51414u16 },
+                ],
+                warning: .None,
+            }
+            eng.update_tracker_result(tid, "http://tracker1.example/announce", now_s, .Some(move ok_resp), "", true)
+            let fail_err = bitblood.tracker.LiveTrackerError.Proto {
+                err: bitblood_proto.tracker.TrackerError.TrackerFailure { reason: "unregistered torrent" },
+            }
+            let fail_msg = fail_err.failure_reason() ?? "tracker announce failed"
+            eng.update_tracker_result(tid, "http://tracker2.example/announce", now_s, .None, fail_msg, false)
+
+            // Register a live peer session with real download & upload activity.
+            let paddr = bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 10u8], port: 51413u16 }
+            eng.torrents[0].connected_peers.push(paddr)
+            let sid = eng.register_peer_session(tid, paddr, true) ?? 0
+            eng.torrents[0].peer_sessions[0].peer_choking = false
+            eng.torrents[0].peer_sessions[0].am_interested = true
+            eng.torrents[0].peer_sessions[0].am_choking = false
+            eng.torrents[0].peer_sessions[0].peer_interested = true
+            eng.record_download_sample(tid, sid, 16384, now_s)
+            eng.record_upload_sample(tid, sid, 8192, now_s)
+            eng.session_downloaded += 16384
+            eng.refresh_rates(now_s)
+        }
+
+        // Verify `torrent-get` surfaces real eta, peersSendingToUs, peersGettingFromUs, peers, and trackerStats!
+        let tg = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared1,
+                "torrent-get",
+                std.json.decode<std.json.Value>(
+                    "{\"ids\":[${tid}],\"fields\":[\"eta\",\"peersSendingToUs\",\"peersGettingFromUs\",\"peers\",\"trackerStats\",\"trackers\"]}",
+                )?,
+                .None,
+            ),
+        )?
+        let t0 = tg.get("arguments")?.get("torrents")?.at(0)?
+        assert t0.get("eta")?.as_i64() == .Some(4)
+        assert t0.get("peersSendingToUs")?.as_u64() == .Some(1)
+        assert t0.get("peersGettingFromUs")?.as_u64() == .Some(1)
+
+        let peers_arr = t0.get("peers")?
+        assert peers_arr.len() == 1
+        let p0 = peers_arr.at(0)?
+        assert p0.get("address")?.as_str() == .Some("203.0.113.10")
+        assert p0.get("port")?.as_u64() == .Some(51413)
+        assert p0.get("isIncoming")?.as_bool() == .Some(true)
+        assert p0.get("clientIsChoked")?.as_bool() == .Some(false)
+        assert p0.get("clientIsInterested")?.as_bool() == .Some(true)
+        assert p0.get("peerIsChoked")?.as_bool() == .Some(false)
+        assert p0.get("peerIsInterested")?.as_bool() == .Some(true)
+        assert p0.get("isDownloadingFrom")?.as_bool() == .Some(true)
+        assert p0.get("isUploadingTo")?.as_bool() == .Some(true)
+        assert p0.get("rateToClient")?.as_u64() == .Some(16384)
+        assert p0.get("rateToPeer")?.as_u64() == .Some(8192)
+        assert p0.get("flagStr")?.as_str() == .Some("DUI")
+
+        let tstats = t0.get("trackerStats")?
+        assert tstats.len() == 2
+        let ts0 = tstats.at(0)?
+        assert ts0.get("hasAnnounced")?.as_bool() == .Some(true)
+        assert ts0.get("lastAnnounceSucceeded")?.as_bool() == .Some(true)
+        assert ts0.get("lastAnnounceResult")?.as_str() == .Some("Success")
+        assert ts0.get("lastAnnouncePeerCount")?.as_u64() == .Some(2)
+        assert ts0.get("seederCount")?.as_i64() == .Some(12)
+        assert ts0.get("leecherCount")?.as_i64() == .Some(3)
+        let ts1 = tstats.at(1)?
+        assert ts1.get("hasAnnounced")?.as_bool() == .Some(true)
+        assert ts1.get("lastAnnounceSucceeded")?.as_bool() == .Some(false)
+        assert ts1.get("lastAnnounceResult")?.as_str() == .Some("unregistered torrent")
+        assert ts1.get("seederCount")?.as_i64() == .Some(-1)
+
+        // Removing tracker 0 via `torrent-set` keeps tracker2's `trackerStats` intact!
+        let _ = bitblood.rpc.dispatch_rpc(
+            shared1,
+            "torrent-set",
+            std.json.decode<std.json.Value>("{\"ids\":[${tid}],\"trackerRemove\":[0]}")?,
+            .None,
+        )
+        let tg_after_rem = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared1,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${tid}],\"fields\":[\"trackerStats\"]}")?,
+                .None,
+            ),
+        )?
+        let rem_stats = tg_after_rem.get("arguments")?.get("torrents")?.at(0)?.get("trackerStats")?
+        assert rem_stats.len() == 1
+        assert rem_stats.at(0)?.get("announce")?.as_str() == .Some("http://tracker2.example/announce")
+        assert rem_stats.at(0)?.get("lastAnnounceResult")?.as_str() == .Some("unregistered torrent")
+
+        // Verify `free-space` works on a non-existent confined subdirectory via `storage.free_space`.
+        let future_dir = std.path.join(completed_dir, "nested/future_subdir")
+        let fs_sub = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared1,
+                "free-space",
+                std.json.decode<std.json.Value>("{\"path\":${std.json.encode(future_dir)}}")?,
+                .None,
+            ),
+        )?
+        assert fs_sub.get("result")?.as_str() == .Some("success")
+        assert (fs_sub.get("arguments")?.get("total_size")?.as_u64() ?? 0) > 0
+
+        // Verify `torrent-set-location` (`move: true`) delegates to `storage.move_torrent_data`
+        // (including symlink rejection on destination!).
+        let src_file = std.path.join(completed_dir, "distro.iso.part")
+        std.sys.Fs.write(src_file, payload.clone())?
+        let dst_ok = std.path.join(completed_dir, "relocated")
+        let mv_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared1,
+                "torrent-set-location",
+                std.json.decode<std.json.Value>(
+                    "{\"ids\":[${tid}],\"location\":${std.json.encode(dst_ok)},\"move\":true}",
+                )?,
+                .None,
+            ),
+        )?
+        assert mv_res.get("result")?.as_str() == .Some("success")
+        assert std.sys.Fs.exists(std.path.join(dst_ok, "distro.iso.part"))?
+        assert !std.sys.Fs.exists(src_file)?
+
+        // Flush Session 1 stats to SQLite, then restart into Session 2 and verify `session-stats`!
+        std.sync.Shared.with_mutex(shared1) { mut eng =>
+            eng.persist_all()
+            eng.flush_cumulative_stats(eng.started_at + 100)
+        }
+
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        eng2.begin_session_stats()
+        let shared2 = std.sync.Shared.new_mutex(move eng2)
+        defer std.sync.Shared.release_mutex(move shared2)
+
+        // Add one more torrent in Session 2.
+        let _ = bitblood.rpc.dispatch_rpc(
+            shared2,
+            "torrent-add",
+            std.json.decode<std.json.Value>(
+                "{\"filename\":\"magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=Second\"}",
+            )?,
+            .None,
+        )
+        let ss = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared2, "session-stats", std.json.Value.Null, .None),
+        )?
+        assert ss.get("result")?.as_str() == .Some("success")
+        let ss_args = ss.get("arguments")?
+        let cur_st = ss_args.get("current-stats")?
+        let cum_st = ss_args.get("cumulative-stats")?
+        assert cur_st.get("sessionCount")?.as_u64() == .Some(1)
+        assert cur_st.get("filesAdded")?.as_u64() == .Some(1)
+        assert cur_st.get("downloadedBytes")?.as_u64() == .Some(0)
+        assert cur_st.get("uploadedBytes")?.as_u64() == .Some(0)
+        assert cum_st.get("sessionCount")?.as_u64() == .Some(2)
+        assert cum_st.get("filesAdded")?.as_u64() == .Some(2)
+        assert cum_st.get("downloadedBytes")?.as_u64() == .Some(16384)
+        assert cum_st.get("uploadedBytes")?.as_u64() == .Some(8192)
+        assert (cum_st.get("secondsActive")?.as_u64() ?? 0) >= 100
+    }
+}

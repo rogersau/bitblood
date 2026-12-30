@@ -30,6 +30,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
     let db_path = std.path.join(cfg.config_dir, "bitblood.db")
     let eng = bitblood.engine.EngineState.new(cfg, db_path)
     eng.load_from_db()
+    eng.begin_session_stats()
     let restored = eng.torrents.len()
 
     let rpc_bind_ip = bitblood_proto.tracker.parse_ipv4(cfg.rpc_bind_address) ?? [0u8, 0u8, 0u8, 0u8]
@@ -168,10 +169,12 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
         let _ = std.tasks.Task.join(move verify_task)
     }
 
-    // Final graceful shutdown flush: send Stopped tracker events and persist all torrent state to SQLite.
+    // Final graceful shutdown flush: send Stopped tracker events and persist all torrent state + cumulative stats to SQLite.
     flush_shutdown_announces(shared_eng)
-    std.sync.Shared.with_mutex(shared_eng) { eng =>
+    let shutdown_now = bitblood.engine.now_unix_secs()
+    std.sync.Shared.with_mutex(shared_eng) { mut eng =>
         eng.persist_all()
+        eng.flush_cumulative_stats(shutdown_now)
     }
 
     0u8
@@ -445,10 +448,8 @@ priv fn run_coordinator(
             (dbp, move rows, move evs, move jobs, move dials, eng.peer_id, eng.config.peer_port)
         }
 
-        // 3. Persist periodic dirty piece progress outside the mutex.
-        for ri in 0..dirty_rows.len() {
-            bitblood.engine.persist_saved_torrent(dirty_db, dirty_rows[ri])
-        }
+        // 3. Persist periodic dirty piece progress outside the mutex via fast `StateStore.persist_progress`.
+        bitblood.engine.persist_progress_batch(dirty_db, dirty_rows)
 
         // 4. Send queued Stopped events (from pause / remove) outside the mutex.
         for ei in 0..stopped_events.len() {
@@ -513,14 +514,15 @@ priv fn run_coordinator(
                             )
                         }
                     },
-                    .Err(_) => {
+                    .Err(err) => {
+                        let reason = err.failure_reason() ?? "tracker announce failed"
                         std.sync.Shared.with_mutex(engine) { mut eng =>
                             eng.update_tracker_result(
                                 job.torrent_id,
                                 t_url,
                                 ann_now,
                                 .None,
-                                "tracker announce failed",
+                                reason,
                                 false,
                             )
                         }
