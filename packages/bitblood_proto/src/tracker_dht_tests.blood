@@ -55,6 +55,125 @@ test "HTTP and UDP tracker encode/decode roundtrip" {
     assert udp_resp.peers[0] == peer
 }
 
+test "Tracker event encoding for started, completed, stopped, and none" {
+    let base = bitblood_proto.tracker.AnnounceRequest {
+        info_hash: [0x11u8; 20],
+        peer_id: [0x22u8; 20],
+        port: 6881u16,
+        uploaded: 0,
+        downloaded: 0,
+        left: 1024,
+        numwant: 30u32,
+        event: bitblood_proto.tracker.AnnounceEvent.None,
+    }
+
+    // HTTP & UDP: None
+    let url_none = bitblood_proto.tracker.build_http_announce_url("https://t.example/announce?passkey=abc", base)
+    assert url_none.contains("passkey=abc&info_hash=")
+    assert !url_none.contains("event=")
+    let udp_none = bitblood_proto.tracker.encode_udp_announce(1u64, 2u32, 3u32, base)
+    assert udp_none[80] == 0u8 && udp_none[81] == 0u8 && udp_none[82] == 0u8 && udp_none[83] == 0u8
+
+    // HTTP & UDP: Started (BEP 15 code 2)
+    let req_started = base
+    req_started.event = bitblood_proto.tracker.AnnounceEvent.Started
+    let url_started = bitblood_proto.tracker.build_http_announce_url("http://t.example/announce", req_started)
+    assert url_started.contains("&event=started")
+    let udp_started = bitblood_proto.tracker.encode_udp_announce(1u64, 2u32, 3u32, req_started)
+    assert udp_started[83] == 2u8
+
+    // HTTP & UDP: Completed (BEP 15 code 1)
+    let req_completed = base
+    req_completed.event = bitblood_proto.tracker.AnnounceEvent.Completed
+    let url_completed = bitblood_proto.tracker.build_http_announce_url("http://t.example/announce", req_completed)
+    assert url_completed.contains("&event=completed")
+    let udp_completed = bitblood_proto.tracker.encode_udp_announce(1u64, 2u32, 3u32, req_completed)
+    assert udp_completed[83] == 1u8
+
+    // HTTP & UDP: Stopped (BEP 15 code 3)
+    let req_stopped = base
+    req_stopped.event = bitblood_proto.tracker.AnnounceEvent.Stopped
+    let url_stopped = bitblood_proto.tracker.build_http_announce_url("http://t.example/announce", req_stopped)
+    assert url_stopped.contains("&event=stopped")
+    let udp_stopped = bitblood_proto.tracker.encode_udp_announce(1u64, 2u32, 3u32, req_stopped)
+    assert udp_stopped[83] == 3u8
+
+    // String roundtrip
+    assert bitblood_proto.tracker.AnnounceEvent.from_str("started") == bitblood_proto.tracker.AnnounceEvent.Started
+    assert bitblood_proto.tracker.AnnounceEvent.from_str("completed") == bitblood_proto.tracker.AnnounceEvent.Completed
+    assert bitblood_proto.tracker.AnnounceEvent.from_str("stopped") == bitblood_proto.tracker.AnnounceEvent.Stopped
+    assert bitblood_proto.tracker.AnnounceEvent.from_str("") == bitblood_proto.tracker.AnnounceEvent.None
+}
+
+test "Tracker interval, min_interval, warning_message, and failure_reason parsing" {
+    // Full HTTP announce response with min interval and warning message.
+    let p1 = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 5u8], port: 51413u16 }
+    let ok_val = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("complete"), value: bitblood_proto.bencode.Value.from_int(42) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("incomplete"), value: bitblood_proto.bencode.Value.from_int(7) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("interval"), value: bitblood_proto.bencode.Value.from_int(1200) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("min interval"), value: bitblood_proto.bencode.Value.from_int(300) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers"), value: bitblood_proto.bencode.Value.from_bytes(bitblood_proto.wire.encode_compact_peers_v4([p1])) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("warning message"), value: bitblood_proto.bencode.Value.from_str("tracker overloaded") },
+    ])
+    let parsed = bitblood_proto.tracker.parse_http_announce_response(bitblood_proto.bencode.encode(ok_val))?
+    assert parsed.interval == 1200
+    assert parsed.min_interval == .Some(300)
+    assert parsed.effective_interval() == 1200
+    assert parsed.complete == 42u32
+    assert parsed.incomplete == 7u32
+    assert parsed.warning == .Some("tracker overloaded")
+    assert parsed.warning_message == .Some("tracker overloaded")
+    assert parsed.failure_reason == .None
+    assert parsed.peers.len() == 1 && parsed.peers[0] == p1
+
+    // HTTP failure reason must fail with TrackerFailure surfacing the exact reason.
+    let fail_val = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("failure reason"), value: bitblood_proto.bencode.Value.from_str("torrent not registered") },
+    ])
+    let fail_reason: Option<str> = try {
+        let _ = bitblood_proto.tracker.parse_http_announce_response(bitblood_proto.bencode.encode(fail_val))?
+        .None
+    } catch {
+        err => err.failure_reason(),
+    }
+    assert fail_reason == .Some("torrent not registered")
+
+    // Non-dict bencode must fail as BadResponse.
+    let non_dict_ok = try {
+        let _ = bitblood_proto.tracker.parse_http_announce_response(b"i42e")?
+        true
+    } catch {
+        bitblood_proto.tracker.TrackerError.BadResponse { .. } => false,
+        _ => true,
+    }
+    assert !non_dict_ok
+
+    // UDP short BEP 15 error packets (action == 3) on both connect (< 16B) and announce (< 20B).
+    let udp_err = std.bytes.Bytes.new()
+    udp_err.push_u32_be(3u32)
+    udp_err.push_u32_be(0x55AAu32)
+    udp_err.push_bytes(b"banned\0")
+    let err_raw = udp_err.into_vec()
+    assert err_raw.len() == 15
+
+    let conn_err: Option<str> = try {
+        let _ = bitblood_proto.tracker.decode_udp_connect(err_raw, 0x55AAu32)?
+        .None
+    } catch {
+        err => err.failure_reason(),
+    }
+    assert conn_err == .Some("banned")
+
+    let ann_err: Option<str> = try {
+        let _ = bitblood_proto.tracker.decode_udp_announce(err_raw, 0x55AAu32)?
+        .None
+    } catch {
+        err => err.failure_reason(),
+    }
+    assert ann_err == .Some("banned")
+}
+
 test "DHT KRPC codec and Kademlia routing table" {
     let self_id: [u8; 20] = [0u8; 20]
     let n1_id: [u8; 20] = [0u8; 20]
@@ -99,4 +218,96 @@ test "DHT KRPC codec and Kademlia routing table" {
     } else {
         assert false
     }
+
+    // Error packet roundtrip.
+    let err_pkt = bitblood_proto.dht.encode_error(b"e1", bitblood_proto.dht.ERR_PROTOCOL, "invalid token")
+    let dec_e = bitblood_proto.dht.decode_packet(err_pkt)?
+    if dec_e is bitblood_proto.dht.DhtPacket.Error { tx_id, code, message } {
+        assert tx_id == b"e1".to_vec()
+        assert code == 203
+        assert message == "invalid token"
+    } else {
+        assert false
+    }
+
+    // announce_peer implied_port roundtrip.
+    let ann_imp = bitblood_proto.dht.encode_announce_peer_with_implied_port(
+        b"a1",
+        self_id,
+        n1_id,
+        12345u16,
+        true,
+        b"tok1",
+    )
+    let dec_a = bitblood_proto.dht.decode_packet(ann_imp)?
+    if dec_a is bitblood_proto.dht.DhtPacket.Query { method, port, implied_port, token, .. } {
+        assert method == "announce_peer"
+        assert port == .Some(12345u16)
+        assert implied_port
+        assert token == .Some(b"tok1".to_vec())
+    } else {
+        assert false
+    }
+}
+
+test "DHT k-bucket stale and failed node eviction" {
+    let self_id: [u8; 20] = [0u8; 20]
+    let rt = bitblood_proto.dht.RoutingTable.new(self_id)
+
+    // Create 10 nodes that all map to bucket 159 (MSB 0x80 set).
+    let nodes: Vec<bitblood_proto.dht.CompactNode> = []
+    for i in 0..10 {
+        let nid: [u8; 20] = [0u8; 20]
+        nid[0] = 0x80u8
+        nid[19] = (i + 1).to_u8()
+        nodes.push(bitblood_proto.dht.CompactNode {
+            id: nid,
+            addr: bitblood_proto.wire.PeerAddr {
+                ip: [10u8, 0u8, 0u8, (i + 1).to_u8()],
+                port: (6881 + i).to_u16(),
+            },
+        })
+    }
+
+    // Fill the k-bucket with 8 fresh nodes at t = 1000..1007.
+    for i in 0..8 {
+        assert rt.insert_at(nodes[i], 1000 + i)
+    }
+    assert rt.node_count() == 8
+
+    // While all 8 nodes are fresh and healthy, inserting node 8 fails (preserves good nodes).
+    assert !rt.insert_at(nodes[8], 2000)
+    assert rt.node_count() == 8
+    assert rt.entry_meta(nodes[8].id).is_none()
+
+    // Mark node 3 as failed once, and node 5 as failed MAX_NODE_FAILURES times.
+    assert rt.mark_failed(nodes[3].id)
+    assert rt.mark_failed(nodes[5].id)
+    assert rt.mark_failed(nodes[5].id)
+    assert rt.mark_failed(nodes[5].id)
+
+    // Inserting node 8 must evict the worst bad node (node 5) first!
+    assert rt.insert_at(nodes[8], 2000)
+    assert rt.node_count() == 8
+    assert rt.entry_meta(nodes[5].id).is_none()
+    assert rt.entry_meta(nodes[3].id).is_some()
+    assert rt.entry_meta(nodes[8].id).is_some()
+
+    // Next insert must evict the remaining failed node (node 3).
+    assert rt.insert_at(nodes[9], 2001)
+    assert rt.node_count() == 8
+    assert rt.entry_meta(nodes[3].id).is_none()
+    assert rt.entry_meta(nodes[9].id).is_some()
+
+    // Refresh node 0 (originally oldest at t=1000) so node 1 becomes the stalest node.
+    assert rt.mark_seen(nodes[0].id, 1000 + bitblood_proto.dht.NODE_STALE_MS - 10)
+
+    // Advance time past NODE_STALE_MS for nodes 1,2,4,6,7 (all at 1001..1007).
+    // Inserting back node 5 must evict the stalest node (node 1 at t=1001), keeping refreshed node 0.
+    let stale_now = 1001 + bitblood_proto.dht.NODE_STALE_MS
+    assert rt.insert_at(nodes[5], stale_now)
+    assert rt.node_count() == 8
+    assert rt.entry_meta(nodes[1].id).is_none()
+    assert rt.entry_meta(nodes[0].id).is_some()
+    assert rt.entry_meta(nodes[5].id).is_some()
 }

@@ -28,6 +28,18 @@ pub fn AnnounceEvent.udp_code(e: AnnounceEvent) -> u32 {
     }
 }
 
+pub fn AnnounceEvent.from_str(s: str) -> AnnounceEvent {
+    if s == "started" {
+        AnnounceEvent.Started
+    } else if s == "completed" {
+        AnnounceEvent.Completed
+    } else if s == "stopped" {
+        AnnounceEvent.Stopped
+    } else {
+        AnnounceEvent.None
+    }
+}
+
 @derive(Eq)
 pub struct AnnounceRequest {
     pub info_hash: [u8; 20],
@@ -48,6 +60,18 @@ pub struct AnnounceResponse {
     pub incomplete: u32,
     pub peers: Vec<bitblood_proto.wire.PeerAddr>,
     pub warning: Option<str>,
+    pub warning_message: Option<str> = .None,
+    pub failure_reason: Option<str> = .None,
+}
+
+/// Return the effective re-announce interval (respecting `min_interval` if present and larger,
+/// or falling back to `interval`).
+pub fn AnnounceResponse.effective_interval(r: AnnounceResponse) -> u64 {
+    if r.min_interval is .Some(mi) {
+        if mi > r.interval { mi } else { r.interval }
+    } else {
+        r.interval
+    }
 }
 
 @derive(Eq, Show)
@@ -57,6 +81,13 @@ pub enum TrackerError {
     TrackerFailure { reason: str },
     TxMismatch,
     ActionMismatch { got: u32 },
+}
+
+pub fn TrackerError.failure_reason(err: TrackerError) -> Option<str> {
+    match err {
+        TrackerError.TrackerFailure { reason } => .Some(reason.clone()),
+        _ => .None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -80,19 +111,30 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
     } catch {
         _ => fail TrackerError.BadResponse { reason: "invalid bencode" },
     }
+    match val {
+        bitblood_proto.bencode.Value.Dict { .. } => (),
+        _ => fail TrackerError.BadResponse { reason: "tracker response is not a bencode dict" },
+    }
     if val.dict_get_str_lossy("failure reason") is .Some(reason) {
         fail TrackerError.TrackerFailure { reason: reason }
     }
-    let interval_i = val.dict_get_int("interval") ?? 1800
-    let interval = if interval_i > 0 { interval_i.to_u64() } else { 1800 }
     let min_interval: Option<u64> = if val.dict_get_int("min interval") is .Some(mi) {
         if mi > 0 { .Some(mi.to_u64()) } else { .None }
     } else {
         .None
     }
-    let complete = (val.dict_get_int("complete") ?? 0).to_u32()
-    let incomplete = (val.dict_get_int("incomplete") ?? 0).to_u32()
+    let interval_i = val.dict_get_int("interval") ?? 0
+    let interval = if interval_i > 0 {
+        interval_i.to_u64()
+    } else if min_interval is .Some(mi) {
+        mi
+    } else {
+        1800
+    }
+    let complete = clamp_i64_to_u32(val.dict_get_int("complete") ?? 0)
+    let incomplete = clamp_i64_to_u32(val.dict_get_int("incomplete") ?? 0)
     let warning = val.dict_get_str_lossy("warning message")
+    let warning_msg: Option<str> = if warning is .Some(w) { .Some(w.clone()) } else { .None }
 
     let peers: Vec<bitblood_proto.wire.PeerAddr> = []
     if val.dict_get("peers") is .Some(pv) {
@@ -127,6 +169,8 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
         incomplete: incomplete,
         peers: move peers,
         warning: warning,
+        warning_message: warning_msg,
+        failure_reason: .None,
     }
 }
 
@@ -139,11 +183,17 @@ pub fn parse_udp_tracker_url(url: str) -> (str, u16) fails { TrackerError } {
         fail TrackerError.BadUrl { url: url.clone() }
     }
     let rest = url[6..url.len()].clone()
-    let host_port = try {
+    let before_slash = try {
         let slash = rest.find("/")?
         rest[0..slash].clone()
     } catch {
         NotFound => rest,
+    }
+    let host_port = try {
+        let q = before_slash.find("?")?
+        before_slash[0..q].clone()
+    } catch {
+        NotFound => before_slash,
     }
     let colon = try {
         host_port.find(":")?
@@ -172,7 +222,7 @@ pub fn encode_udp_connect(tx_id: u32) -> Vec<u8> {
 }
 
 pub fn decode_udp_connect(raw: [u8], expected_tx: u32) -> u64 fails { TrackerError } {
-    if raw.len() < 16 {
+    if raw.len() < 8 {
         fail TrackerError.BadResponse { reason: "short udp connect reply" }
     }
     let action = read_u32_be(raw, 0)
@@ -180,8 +230,15 @@ pub fn decode_udp_connect(raw: [u8], expected_tx: u32) -> u64 fails { TrackerErr
     if tx != expected_tx {
         fail TrackerError.TxMismatch
     }
+    if action == 3u32 {
+        let msg = decode_udp_error_msg(raw[8..raw.len()])
+        fail TrackerError.TrackerFailure { reason: msg }
+    }
     if action != 0u32 {
         fail TrackerError.ActionMismatch { got: action }
+    }
+    if raw.len() < 16 {
+        fail TrackerError.BadResponse { reason: "short udp connect reply" }
     }
     read_u64_be(raw, 8)
 }
@@ -205,7 +262,7 @@ pub fn encode_udp_announce(conn_id: u64, tx_id: u32, key: u32, req: AnnounceRequ
 }
 
 pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fails { TrackerError } {
-    if raw.len() < 20 {
+    if raw.len() < 8 {
         fail TrackerError.BadResponse { reason: "short udp announce reply" }
     }
     let action = read_u32_be(raw, 0)
@@ -214,11 +271,14 @@ pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fail
         fail TrackerError.TxMismatch
     }
     if action == 3u32 {
-        let msg = std.text.from_utf8_lossy(raw[8..raw.len()])
+        let msg = decode_udp_error_msg(raw[8..raw.len()])
         fail TrackerError.TrackerFailure { reason: msg }
     }
     if action != 1u32 {
         fail TrackerError.ActionMismatch { got: action }
+    }
+    if raw.len() < 20 {
+        fail TrackerError.BadResponse { reason: "short udp announce reply" }
     }
     let interval = read_u32_be(raw, 8).to_u64()
     let incomplete = read_u32_be(raw, 12)
@@ -231,6 +291,8 @@ pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fail
         incomplete: incomplete,
         peers: move peers,
         warning: .None,
+        warning_message: .None,
+        failure_reason: .None,
     }
 }
 
@@ -253,6 +315,24 @@ pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
         out[i] = v.to_u8()
     }
     .Some(out)
+}
+
+priv fn clamp_i64_to_u32(v: i64) -> u32 {
+    if v <= 0 {
+        0u32
+    } else if v.to_u64() > 0xFFFFFFFFu64 {
+        0xFFFFFFFFu32
+    } else {
+        v.to_u64().to_u32()
+    }
+}
+
+priv fn decode_udp_error_msg(raw: [u8]) -> str {
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == 0u8 {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw[0..end])
 }
 
 priv fn read_u32_be(b: [u8], at: u64) -> u32 {
