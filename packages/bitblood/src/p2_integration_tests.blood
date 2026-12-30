@@ -992,3 +992,101 @@ test "P2 integration: live TCP MSE-encrypted peer transfer and plaintext rejecti
         assert !plain_fin
     }
 }
+
+// ============================================================================
+// Test 6: Live Benchmark Bug Fixes (Inbound Peer Addr, allow-private-http, maindata cache)
+// ============================================================================
+
+test "P2 integration: inbound peer /proc/net/tcp addr resolution, allow-private-http RPC, and maindata free-space cache" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 1. Unit test /proc/net/tcp and /proc/net/tcp6 parsing (172.18.0.5:43210 = 050012AC:A8CA)
+        let proc_v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 040012AC:80FE 050012AC:A8CA 01 00000000:00000000 00:00000000 00000000  1000        0 987654 1 00000000\n"
+        let p4 = bitblood.peer.lookup_proc_net_tcp_peer_v4(proc_v4, "987654", false)
+        assert p4 == .Some(bitblood_proto.wire.PeerAddr { ip: [172u8, 18u8, 0u8, 5u8], port: 43210u16 })
+
+        let proc_v6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100007F:80FE 0000000000000000FFFF0000050012AC:A8CA 01 00000000:00000000 00:00000000 00000000  1000        0 123456 1 00000000\n"
+        let p6 = bitblood.peer.lookup_proc_net_tcp_peer_v4(proc_v6, "123456", true)
+        assert p6 == .Some(bitblood_proto.wire.PeerAddr { ip: [172u8, 18u8, 0u8, 5u8], port: 43210u16 })
+
+        // 2. Live loopback socket: accepted FD resolves to real 127.0.0.1:<client_port> (not 0.0.0.0:7)
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let lport = std.sys.Net.local_port(lsn)?
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None)?
+        defer std.sys.Net.close_quiet(move cli)
+        let cli_local_port = std.sys.Net.local_port(cli)?
+        let srv = std.sys.Net.accept(lsn)?
+        defer std.sys.Net.close_quiet(move srv)
+        let resolved = bitblood.peer.resolve_socket_peer_addr_v4(srv)
+        assert resolved == .Some(bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: cli_local_port })
+
+        // 3. allow-private-http config JSON + RPC session-set/session-get round-trip
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p2_fixes_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("cfg")?,
+            download_dir: tmp.join("done")?,
+            incomplete_dir: tmp.join("inc")?,
+        }
+        std.sys.Fs.make_dir_all(cfg.download_dir)?
+        assert !cfg.allow_private_http
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let set_resp = bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"method\":\"session-set\",\"arguments\":{\"allow-private-http\":true}}")
+        assert set_resp.contains("\"result\":\"success\"")
+        let get_resp = bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"method\":\"session-get\"}")
+        assert get_resp.contains("\"allow-private-http\":true")
+
+        // 4. Live HTTP /api/v2/sync/maindata populates and reuses QbitSessionStore free-space cache
+        let qstore = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move qstore)
+        let q_lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move q_lsn)
+        let q_port = std.sys.Net.local_port(q_lsn)?
+        let q_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move q_stop)
+
+        scope {
+            let q_srv = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let qs = qstore.share()
+                defer std.sync.Shared.release_mutex(move qs)
+                let st = q_stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, qs) } {
+                    try {
+                        http.serve_on(q_lsn, opts) { _ms =>
+                            if is_stopped(st) { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
+            let r1_res = try http.Client.get("http://127.0.0.1:${q_port}/api/v2/sync/maindata", http.RequestOptions {})
+            let r2_res = try http.Client.get("http://127.0.0.1:${q_port}/api/v2/sync/maindata", http.RequestOptions {})
+            std.sync.Shared.with(q_stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move q_srv)
+            let r1 = r1_res?
+            assert r1.status == 200u16
+            let r2 = r2_res?
+            assert r2.status == 200u16
+            let (cached_ts, cached_dir) = std.sync.Shared.with_mutex(qstore) { st =>
+                (st.cached_free_space_at_s, st.cached_free_space_dir.clone())
+            }
+            assert cached_ts > 0
+            assert !cached_dir.is_empty()
+        }
+    }
+}

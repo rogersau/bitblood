@@ -48,6 +48,9 @@ pub struct QbitSessionStore {
     pub torrent_categories: Map<str, str>,
     pub rid_counter: i64,
     pub loaded_from_disk: bool,
+    pub cached_free_space_bytes: u64 = 0,
+    pub cached_free_space_dir: str = "",
+    pub cached_free_space_at_s: i64 = 0,
 }
 
 pub fn QbitSessionStore.new() -> QbitSessionStore {
@@ -58,6 +61,9 @@ pub fn QbitSessionStore.new() -> QbitSessionStore {
         torrent_categories: Map.new(),
         rid_counter: 0,
         loaded_from_disk: false,
+        cached_free_space_bytes: 0,
+        cached_free_space_dir: "",
+        cached_free_space_at_s: 0,
     }
 }
 
@@ -769,11 +775,32 @@ priv fn handle_sync_maindata(
         items,
     ) = collect_engine_state_for_qbit(engine, sessions, now_s)
 
-    let free_bytes: u64 = try {
-        let fs = bitblood.storage.free_space(dl_dir)?
-        fs.free_bytes
-    } catch {
-        _ => 0,
+    let cached_free_opt: Option<u64> = std.sync.Shared.with_mutex(sessions) { st =>
+        if st.cached_free_space_at_s > 0
+            && st.cached_free_space_dir == dl_dir
+            && now_s >= st.cached_free_space_at_s
+            && (now_s - st.cached_free_space_at_s) < 5
+        {
+            .Some(st.cached_free_space_bytes)
+        } else {
+            .None
+        }
+    }
+    let free_bytes: u64 = if cached_free_opt is .Some(fb) {
+        fb
+    } else {
+        let fresh: u64 = try {
+            let fs = bitblood.storage.free_space(dl_dir)?
+            fs.free_bytes
+        } catch {
+            _ => 0,
+        }
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            st.cached_free_space_bytes = fresh
+            st.cached_free_space_dir = dl_dir.clone()
+            st.cached_free_space_at_s = now_s
+        }
+        fresh
     }
 
     let (rid, cats, tags) = std.sync.Shared.with_mutex(sessions) { mut st =>

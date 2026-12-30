@@ -801,6 +801,7 @@ priv fn run_coordinator(
             lpd_enabled_now,
             lpd_targets,
             pf_enabled_now,
+            allow_private_http_now,
         ): (
             str,
             Vec<bitblood.state.SavedTorrent>,
@@ -812,6 +813,7 @@ priv fn run_coordinator(
             u16,
             bool,
             Vec<([u8; 20], bool)>,
+            bool,
             bool,
         ) = std.sync.Shared.with_mutex(engine) { mut eng =>
             let _ = eng.update_alt_speed_state(now, now_ns)
@@ -900,6 +902,7 @@ priv fn run_coordinator(
                 eng.config.lpd_enabled,
                 move lpd_list,
                 eng.config.port_forwarding_enabled,
+                eng.config.allow_private_http,
             )
         }
 
@@ -908,7 +911,15 @@ priv fn run_coordinator(
         bitblood.engine.persist_saved_batch(dirty_db, state_changed_rows)
 
         // 3b. Dispatch completed-torrent scripts and webhooks outside the engine mutex.
-        let _ = dispatch_pending_completion_hooks(engine)
+        if allow_private_http_now {
+            provide {
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                let _ = dispatch_pending_completion_hooks(engine)
+            }
+        } else {
+            let _ = dispatch_pending_completion_hooks(engine)
+        }
 
         // 3c. Periodic RSS auto-downloader polling outside the engine mutex.
         if !config_dir.is_empty() && rss_cfg.feeds.len() > 0 && (last_rss_poll_s == 0 || (now - last_rss_poll_s) >= 60) {
@@ -1034,7 +1045,15 @@ priv fn run_coordinator(
                 event: ev.event,
             }
             for ti in 0..ev.trackers.len() {
-                let _ = try bitblood.tracker.announce(ev.trackers[ti], req, 1500)
+                if allow_private_http_now {
+                    provide {
+                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                    } {
+                        let _ = try bitblood.tracker.announce(ev.trackers[ti], req, 1500)
+                    }
+                } else {
+                    let _ = try bitblood.tracker.announce(ev.trackers[ti], req, 1500)
+                }
             }
         }
 
@@ -1059,7 +1078,15 @@ priv fn run_coordinator(
                     continue
                 }
                 let ann_res: Result<bitblood_proto.tracker.AnnounceResponse, bitblood.tracker.LiveTrackerError> =
-                    try bitblood.tracker.announce(t_url, job.req, 2000)
+                    if allow_private_http_now {
+                        provide {
+                            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                        } {
+                            try bitblood.tracker.announce(t_url, job.req, 2000)
+                        }
+                    } else {
+                        try bitblood.tracker.announce(t_url, job.req, 2000)
+                    }
                 match ann_res {
                     .Ok(resp) => {
                         succeeded_tiers.push(tier)
@@ -1159,20 +1186,29 @@ priv fn run_coordinator(
             if stop_requested(stop) {
                 break
             }
-            let _ = try_webseed_piece(engine, webseed_tids[wi], 5000)
+            if allow_private_http_now {
+                provide {
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                } {
+                    let _ = try_webseed_piece(engine, webseed_tids[wi], 5000)
+                }
+            } else {
+                let _ = try_webseed_piece(engine, webseed_tids[wi], 5000)
+            }
         }
 
         // 7. Tick DHT responder (secret rotation, peer pruning, 15-min bucket refresh, KRPC pump)
         //    and periodically persist routing table snapshot.
+        //    Keep coordinator cadence tight (150ms) so new torrents dial peers quickly & SIGTERM exits fast.
         if std.mem.replace(mut dht_opt, Option.None) is .Some(dht) {
-            let ncount = dht.tick(500)
+            let ncount = dht.tick(150)
             if !dht_path.is_empty() && ncount > 0 && (now - last_dht_save_s) >= 300 {
                 try { dht.save_routing_table(dht_path)? } catch { _ => () }
                 last_dht_save_s = now
             }
             close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
         } else {
-            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+            std.sys.Clock.sleep(std.time.Duration { ns: 150000000 })
         }
     }
 

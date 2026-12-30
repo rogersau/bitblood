@@ -65,6 +65,7 @@ pub struct DaemonConfig {
     pub multi_user_enabled: bool = false,
     pub trusted_proxy_auth_enabled: bool = false,
     pub trusted_proxy_user_header: str = "Remote-User",
+    pub allow_private_http: bool = false,
 }
 
 pub fn DaemonConfig.default() -> DaemonConfig {
@@ -237,6 +238,9 @@ pub fn apply_env_overrides(mut cfg: DaemonConfig) needs { std.sys.Env } {
         let trimmed = std.text.trim(v)
         if !trimmed.is_empty() { cfg.trusted_proxy_user_header = trimmed }
     }
+    if std.sys.Env.var("BITBLOOD_ALLOW_PRIVATE_HTTP") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.allow_private_http = b }
+    }
 }
 
 pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
@@ -349,6 +353,7 @@ pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
         let trimmed = std.text.trim(v)
         if !trimmed.is_empty() { cfg.trusted_proxy_user_header = trimmed }
     }
+    if json_bool(root, "allow-private-http") is .Some(v) { cfg.allow_private_http = v }
 }
 
 /// Normalize Transmission encryption mode (`"required"`, `"preferred"`, `"tolerated"`,
@@ -431,7 +436,8 @@ pub fn DaemonConfig.to_settings_json(cfg: DaemonConfig) -> str {
     out.push_str("  \"blocklist-url\": ${std.json.encode(cfg.blocklist_url)},\n")
     out.push_str("  \"multi-user-enabled\": ${bool_json(cfg.multi_user_enabled)},\n")
     out.push_str("  \"trusted-proxy-auth-enabled\": ${bool_json(cfg.trusted_proxy_auth_enabled)},\n")
-    out.push_str("  \"trusted-proxy-user-header\": ${std.json.encode(cfg.trusted_proxy_user_header)}\n")
+    out.push_str("  \"trusted-proxy-user-header\": ${std.json.encode(cfg.trusted_proxy_user_header)},\n")
+    out.push_str("  \"allow-private-http\": ${bool_json(cfg.allow_private_http)}\n")
     out.push_str("}\n")
     out.to_str() ?? "{}\n"
 }

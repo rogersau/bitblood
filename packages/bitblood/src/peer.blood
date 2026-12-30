@@ -1,13 +1,156 @@
 namespace bitblood.peer
 
-pub const PIPELINE_DEPTH: u64 = 16
+pub const PIPELINE_DEPTH: u64 = 64
 pub const REQUEST_TIMEOUT_NS: u64 = 15000000000 // 15 seconds per block request
 pub const MAX_UPLOAD_QUEUE: u64 = 256
+pub const UPLOAD_BATCH_BLOCKS: u64 = 16
+pub const PEER_READ_BUF_BYTES: u64 = 262144 // 256 KiB socket read chunk
 pub const MAX_PENDING_HAVES: u64 = 65536
 pub const PEX_INTERVAL_SECS: i64 = 60
 pub const PEX_MAX_PEERS_PER_MSG: u64 = 50
 pub const SESSION_FD_CACHE_SIZE: u64 = 16
 pub const MAX_ALLOWED_FAST: u64 = 64
+
+/// Resolve the real remote IPv4 address and TCP port of an accepted socket on Linux
+/// via `Fs.stat_fd` socket inode + `/proc/net/tcp` (and `/proc/net/tcp6` IPv4-mapped entries).
+/// Returns `.None` cleanly on non-Linux hosts or if the socket entry is unavailable.
+pub fn resolve_socket_peer_addr_v4(fd: std.os.Fd) -> Option<bitblood_proto.wire.PeerAddr> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(st) = st_opt else {
+        return .None
+    }
+    if st.inode == 0 {
+        return .None
+    }
+    let target_ino = "${st.inode}"
+    if (try std.sys.Fs.read_text("/proc/net/tcp")).ok() is .Some(txt) {
+        if lookup_proc_net_tcp_peer_v4(txt, target_ino, false) is .Some(addr) {
+            return .Some(addr)
+        }
+    }
+    if (try std.sys.Fs.read_text("/proc/net/tcp6")).ok() is .Some(txt6) {
+        if lookup_proc_net_tcp_peer_v4(txt6, target_ino, true) is .Some(addr) {
+            return .Some(addr)
+        }
+    }
+    .None
+}
+
+/// Parse `/proc/net/tcp` (or `/proc/net/tcp6` for IPv4-mapped `::ffff:a.b.c.d`) to find
+/// the remote `PeerAddr` matching socket `target_inode`.
+pub fn lookup_proc_net_tcp_peer_v4(
+    table_text: str,
+    target_inode: str,
+    is_v6: bool,
+) -> Option<bitblood_proto.wire.PeerAddr> {
+    let lines = std.text.lines(table_text)
+    for li in 1..lines.len() {
+        let fields = split_ascii_ws(lines[li])
+        // Columns: 0:sl 1:local_address 2:rem_address 3:st 4:tx:rx 5:tr:tm 6:retrnsmt 7:uid 8:timeout 9:inode
+        if fields.len() < 10 {
+            continue
+        }
+        if fields[9] != target_inode {
+            continue
+        }
+        let rem = fields[2]
+        if parse_proc_hex_peer_v4(rem, is_v6) is .Some(addr) {
+            return .Some(addr)
+        }
+    }
+    .None
+}
+
+priv fn split_ascii_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(line)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' {
+            i += 1
+        }
+        if i > start {
+            if (try std.text.from_utf8_slice(bytes[start..i])).ok() is .Some(tok) {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn parse_hex_byte(bytes: [u8], pos: u64) -> Option<u8> {
+    if pos + 2 > bytes.len() { return .None }
+    let hi = hex_val(bytes[pos])?
+    let lo = hex_val(bytes[pos + 1])?
+    .Some((hi << 4) | lo)
+}
+
+priv fn parse_proc_hex_peer_v4(token: str, is_v6: bool) -> Option<bitblood_proto.wire.PeerAddr> {
+    let bytes = std.bytes.of_str(token)
+    let colon_opt: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            colon_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(colon) = colon_opt else { return .None }
+    if bytes.len() != colon + 5 { return .None }
+    let p_hi = parse_hex_byte(bytes, colon + 1)?
+    let p_lo = parse_hex_byte(bytes, colon + 3)?
+    let port: u16 = ((p_hi.to_u16()) << 8) | p_lo.to_u16()
+
+    let ip_off: u64 = if !is_v6 {
+        if colon != 8 { return .None }
+        0
+    } else {
+        // IPv4-mapped IPv6 in /proc/net/tcp6: 0000000000000000FFFF0000XXXXXXXX
+        if colon != 32 { return .None }
+        let prefix_ok = true
+        for pi in 0..16 {
+            if bytes[pi] != '0' { prefix_ok = false }
+        }
+        if !prefix_ok { return .None }
+        let f0 = parse_hex_byte(bytes, 16)?
+        let f1 = parse_hex_byte(bytes, 18)?
+        let f2 = parse_hex_byte(bytes, 20)?
+        let f3 = parse_hex_byte(bytes, 22)?
+        // Linux prints each 32-bit word in host (little-endian on x86_64) byte order: 0000FFFF -> FFFF0000
+        let is_mapped = (f0 == 0xFFu8 && f1 == 0xFFu8 && f2 == 0x00u8 && f3 == 0x00u8)
+            || (f0 == 0x00u8 && f1 == 0x00u8 && f2 == 0xFFu8 && f3 == 0xFFu8)
+        if !is_mapped { return .None }
+        24
+    }
+
+    // Linux /proc/net/tcp prints IPv4 in little-endian hex (DDCCBBAA -> AA.BB.CC.DD).
+    let b3 = parse_hex_byte(bytes, ip_off)?
+    let b2 = parse_hex_byte(bytes, ip_off + 2)?
+    let b1 = parse_hex_byte(bytes, ip_off + 4)?
+    let b0 = parse_hex_byte(bytes, ip_off + 6)?
+    if b0 == 0u8 && b1 == 0u8 && b2 == 0u8 && b3 == 0u8 {
+        return .None
+    }
+    .Some(bitblood_proto.wire.PeerAddr {
+        ip: [b0, b1, b2, b3],
+        port: port,
+    })
+}
 
 /// Parse `DaemonConfig.encryption` (`"required"`, `"preferred"`, `"tolerated"`, or legacy
 /// numeric `"2"`/`"1"`/`"0"`) into a BEP 8 `bitblood_proto.mse.EncryptionPolicy`.
@@ -236,7 +379,7 @@ pub fn run_outbound_peer(
     }
 
     // Read peer's 68-byte handshake.
-    let rx = std.bytes.Bytes.with_capacity(4096)
+    let rx = std.bytes.Bytes.with_capacity(PEER_READ_BUF_BYTES)
     if !read_exact_stream_with_timeout(mut stream, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 5000, stop) {
         return
     }
@@ -259,14 +402,16 @@ pub fn run_outbound_peer(
 }
 
 /// Handle an already-accepted inbound TCP peer connection.
-/// Performs BEP 8 MSE/PE auto-detection (`accept_mse_responder`), registers the inbound peer
-/// in `connected_peers` (honoring global and per-torrent limits), and cleans up on disconnect.
+/// Resolves real remote IPv4/port on Linux (`/proc/net/tcp`), performs BEP 8 MSE/PE auto-detection
+/// (`accept_mse_responder`), checks the IP blocklist, registers the inbound peer in
+/// `connected_peers` (honoring global and per-torrent limits), and cleans up on disconnect.
 pub fn run_inbound_peer(
     move fd: std.os.Fd,
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    run_inbound_peer_with_ip(move fd, .None, engine, stop)
+    let resolved = resolve_socket_peer_addr_v4(fd)
+    run_inbound_peer_with_addr(move fd, resolved, engine, stop)
 }
 
 /// Inbound peer handler with optional remote IPv4 for blocklist filtering.
@@ -276,10 +421,30 @@ pub fn run_inbound_peer_with_ip(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let addr_opt: Option<bitblood_proto.wire.PeerAddr> = if peer_ip_opt is .Some(ip4) {
+        let resolved = resolve_socket_peer_addr_v4(fd)
+        if resolved is .Some(r) {
+            .Some(bitblood_proto.wire.PeerAddr { ip: ip4, port: r.port })
+        } else {
+            .Some(bitblood_proto.wire.PeerAddr { ip: ip4, port: 0u16 })
+        }
+    } else {
+        resolve_socket_peer_addr_v4(fd)
+    }
+    run_inbound_peer_with_addr(move fd, addr_opt, engine, stop)
+}
+
+/// Inbound peer handler with optional resolved remote IPv4 + TCP port.
+pub fn run_inbound_peer_with_addr(
+    move fd: std.os.Fd,
+    peer_addr_opt: Option<bitblood_proto.wire.PeerAddr>,
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let (blocked, enc_policy, known_hashes): (bool, bitblood_proto.mse.EncryptionPolicy, Vec<[u8; 20]>) =
         std.sync.Shared.with_mutex(engine) { eng =>
-            let is_blk = if peer_ip_opt is .Some(ip4) {
-                eng.is_ip_blocked_v4(ip4)
+            let is_blk = if peer_addr_opt is .Some(paddr) {
+                eng.is_ip_blocked_v4(paddr.ip)
             } else {
                 false
             }
@@ -300,7 +465,7 @@ pub fn run_inbound_peer_with_ip(
     }
     defer bitblood.mse_stream.MseTcpStream.close(move stream)
 
-    let rx = std.bytes.Bytes.with_capacity(4096)
+    let rx = std.bytes.Bytes.with_capacity(PEER_READ_BUF_BYTES)
     if initial_payload.len() > 0 {
         rx.push_bytes(initial_payload)
     }
@@ -339,7 +504,15 @@ pub fn run_inbound_peer_with_ip(
             if eng.torrents[idx].connected_peers.len() >= eng.config.peer_limit_per_torrent {
                 return .None
             }
-            let inbound_addr = eng.allocate_inbound_peer_addr()
+            let inbound_addr = if peer_addr_opt is .Some(real_addr) {
+                if !eng.torrents[idx].connected_peers.contains(real_addr) {
+                    real_addr
+                } else {
+                    eng.allocate_inbound_peer_addr()
+                }
+            } else {
+                eng.allocate_inbound_peer_addr()
+            }
             eng.torrents[idx].connected_peers.push(inbound_addr)
             .Some((
                 eng.torrents[idx].id,
@@ -446,11 +619,13 @@ priv fn run_peer_session(
     let last_pex_s: i64 = 0
     let idle_ticks: u64 = 0
 
-    // Per-session bounded FD cache avoids open/close churn on every 16 KiB block read/write/verify.
+    // Per-session bounded FD cache and Metainfo cache avoid open/close and Metainfo.clone() churn
+    // on every 16 KiB block read/write/verify.
     let fd_cache = bitblood.storage.FdCache.new(SESSION_FD_CACHE_SIZE)
     defer bitblood.storage.FdCache.close(move fd_cache)
     let cached_base = ""
     let cached_use_part = false
+    let cached_upload_meta: Option<bitblood_proto.metainfo.Metainfo> = .None
 
     defer {
         // Release any unfulfilled block requests, peer availability, and session registration.
@@ -1230,17 +1405,21 @@ priv fn run_peer_session(
             try { stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.NotInterested))? } catch { _ => return }
         }
 
-        // Send pipelined block requests.
-        let send_ts_ns = std.sys.Clock.now()
-        for i in 0..new_reqs.len() {
-            let r = new_reqs[i]
-            inflight.push(InflightReq { req: r, sent_at_ns: send_ts_ns })
-            let rm = bitblood_proto.wire.Message.Request {
-                piece: r.piece,
-                offset: r.offset,
-                length: r.length,
+        // Send pipelined block requests in a single batched write syscall.
+        if new_reqs.len() > 0 {
+            let send_ts_ns = std.sys.Clock.now()
+            let req_batch = std.bytes.Bytes.with_capacity(new_reqs.len() * 17)
+            for i in 0..new_reqs.len() {
+                let r = new_reqs[i]
+                inflight.push(InflightReq { req: r, sent_at_ns: send_ts_ns })
+                let rm = bitblood_proto.wire.Message.Request {
+                    piece: r.piece,
+                    offset: r.offset,
+                    length: r.length,
+                }
+                req_batch.push_bytes(bitblood_proto.wire.encode_message(rm))
             }
-            try { stream.write_all(bitblood_proto.wire.encode_message(rm))? } catch { _ => return }
+            try { stream.write_all(req_batch.view_of())? } catch { _ => return }
         }
 
         // C2. Periodic outbound PEX (BEP 11) every 60s for non-private torrents when remote advertised ut_pex_id > 0.
@@ -1291,79 +1470,108 @@ priv fn run_peer_session(
             }
         }
 
-        // D. Serve queued upload blocks (bounded batch per tick so incoming Cancel frames stay responsive).
-        let served: u64 = 0
-        while !am_choking && upload_queue.len() > 0 && served < 4 && !is_stopped(stop) {
-            let ureq_opt: Option<bitblood_proto.picker.BlockReq> = try {
-                .Some(upload_queue.remove(0)?)
-            } catch {
-                _ => .None,
-            }
-            let .Some(ureq) = ureq_opt else {
-                break
-            }
-            let ul_now_ns = std.sys.Clock.now()
-            let ul_wait_ns = std.sync.Shared.with_mutex(engine) { mut eng =>
-                eng.reserve_upload_wait_ns(ureq.length.to_u64(), ul_now_ns)
-            }
-            if ul_wait_ns > 0 {
-                sleep_interruptible(ul_wait_ns, stop)
-                if is_stopped(stop) {
-                    return
+        // D. Serve queued upload blocks in a coalesced batch (up to UPLOAD_BATCH_BLOCKS = 16 blocks / 256 KiB)
+        //    to minimize mutex acquisitions, Metainfo clones, and TCP write syscalls.
+        if !am_choking && upload_queue.len() > 0 && !is_stopped(stop) {
+            let batch_reqs: Vec<bitblood_proto.picker.BlockReq> = []
+            while upload_queue.len() > 0 && batch_reqs.len() < UPLOAD_BATCH_BLOCKS {
+                if (try upload_queue.remove(0)).ok() is .Some(ureq) {
+                    batch_reqs.push(ureq)
+                } else {
+                    break
                 }
             }
-            let read_plan: Option<(bitblood_proto.metainfo.Metainfo, str, bool)> =
-                std.sync.Shared.with_mutex(engine) { eng =>
+            if batch_reqs.len() > 0 {
+                let total_req_bytes: u64 = 0
+                for bi in 0..batch_reqs.len() {
+                    total_req_bytes += batch_reqs[bi].length.to_u64()
+                }
+                let ul_now_ns = std.sys.Clock.now()
+                let need_meta = cached_upload_meta.is_none()
+                let (ul_wait_ns, valid_mask, base_opt, use_part_opt, fetched_meta): (
+                    u64,
+                    Vec<bool>,
+                    Option<str>,
+                    bool,
+                    Option<bitblood_proto.metainfo.Metainfo>,
+                ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+                    let wns = eng.reserve_upload_wait_ns(total_req_bytes, ul_now_ns)
                     let .Some(idx) = eng.find_by_id(torrent_id) else {
-                        return .None
+                        return (wns, [], .None, false, .None)
                     }
                     let .Some(p) = eng.torrents[idx].picker else {
-                        return .None
+                        return (wns, [], .None, false, .None)
                     }
-                    if !p.have.has(ureq.piece.to_u64()) {
-                        return .None
+                    let mask: Vec<bool> = Vec.with_capacity(batch_reqs.len())
+                    for bi in 0..batch_reqs.len() {
+                        mask.push(p.have.has(batch_reqs[bi].piece.to_u64()))
                     }
-                    let .Some(m) = eng.torrents[idx].meta else {
-                        return .None
+                    let m_opt: Option<bitblood_proto.metainfo.Metainfo> = if need_meta {
+                        if eng.torrents[idx].meta is .Some(m) { .Some(m.clone()) } else { .None }
+                    } else {
+                        .None
                     }
-                    let (base, use_part) = eng.torrents[idx].active_dir(eng.config)
-                    .Some((m.clone(), base, use_part))
+                    let (b_dir, u_part) = eng.torrents[idx].active_dir(eng.config)
+                    (wns, move mask, .Some(b_dir), u_part, move m_opt)
                 }
-            if read_plan is .Some((meta, base, use_part)) {
-                if base != cached_base || use_part != cached_use_part {
-                    fd_cache.clear()
-                    cached_base = base.clone()
-                    cached_use_part = use_part
+                if ul_wait_ns > 0 {
+                    sleep_interruptible(ul_wait_ns, stop)
+                    if is_stopped(stop) {
+                        return
+                    }
                 }
-                let blk_opt: Option<Vec<u8>> = try {
-                    .Some(bitblood.storage.read_block_cached(mut fd_cache, meta, base, use_part, ureq.piece, ureq.offset, ureq.length)?)
-                } catch {
-                    _ => .None,
+                if fetched_meta is .Some(m) {
+                    cached_upload_meta = .Some(move m)
                 }
-                if blk_opt is .Some(blk) {
-                    let blen = blk.len()
-                    let pmsg = bitblood_proto.wire.Message.Piece {
-                        piece: ureq.piece,
-                        offset: ureq.offset,
-                        data: move blk,
+                if base_opt is .Some(base) {
+                    if cached_upload_meta is .Some(meta) {
+                        if base != cached_base || use_part_opt != cached_use_part {
+                            fd_cache.clear()
+                            cached_base = base.clone()
+                            cached_use_part = use_part_opt
+                        }
+                        let upload_batch = std.bytes.Bytes.with_capacity(total_req_bytes + batch_reqs.len() * 13)
+                        let sent_bytes: u64 = 0
+                        for bi in 0..batch_reqs.len() {
+                            if bi >= valid_mask.len() || !valid_mask[bi] {
+                                continue
+                            }
+                            let ureq = batch_reqs[bi]
+                            let blk_opt: Option<Vec<u8>> = try {
+                                .Some(bitblood.storage.read_block_cached(mut fd_cache, meta, base, use_part_opt, ureq.piece, ureq.offset, ureq.length)?)
+                            } catch {
+                                _ => .None,
+                            }
+                            if blk_opt is .Some(blk) {
+                                let blen = blk.len()
+                                let pmsg = bitblood_proto.wire.Message.Piece {
+                                    piece: ureq.piece,
+                                    offset: ureq.offset,
+                                    data: move blk,
+                                }
+                                upload_batch.push_bytes(bitblood_proto.wire.encode_message(pmsg))
+                                sent_bytes += blen
+                            }
+                        }
+                        if sent_bytes > 0 {
+                            try {
+                                stream.write_all(upload_batch.view_of())?
+                            } catch {
+                                _ => return,
+                            }
+                            let tx_now_s = bitblood.engine.now_unix_secs()
+                            std.sync.Shared.with_mutex(engine) { mut eng =>
+                                eng.record_upload_sample(torrent_id, session_id, sent_bytes, tx_now_s)
+                            }
+                        }
                     }
-                    try {
-                        stream.write_all(bitblood_proto.wire.encode_message(pmsg))?
-                    } catch {
-                        _ => return,
-                    }
-                    let tx_now_s = bitblood.engine.now_unix_secs()
-                    std.sync.Shared.with_mutex(engine) { mut eng =>
-                        eng.record_upload_sample(torrent_id, session_id, blen, tx_now_s)
-                    }
-                    served += 1
                 }
             }
         }
 
-        // E. Wait for more bytes from the peer (short poll if more uploads remain queued).
-        let poll_ms: u64 = if !am_choking && upload_queue.len() > 0 { 10 } else { 200 }
-        let read_res = try stream.read(32768, poll_ms)
+        // E. Wait for more bytes from the peer (1ms poll when more uploads remain queued).
+        let poll_ms: u64 = if !am_choking && upload_queue.len() > 0 { 1 } else { 200 }
+        let read_res = try stream.read(PEER_READ_BUF_BYTES, poll_ms)
         match read_res {
             .Ok(chunk) => {
                 if chunk.len() == 0 {

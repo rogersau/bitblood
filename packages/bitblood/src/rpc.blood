@@ -1341,6 +1341,7 @@ priv fn handle_session_get(
     out.push_str("\"multi-user-enabled\":${json_bool_str(cfg.multi_user_enabled)},")
     out.push_str("\"trusted-proxy-auth-enabled\":${json_bool_str(cfg.trusted_proxy_auth_enabled)},")
     out.push_str("\"trusted-proxy-user-header\":${json_quote(cfg.trusted_proxy_user_header)},")
+    out.push_str("\"allow-private-http\":${json_bool_str(cfg.allow_private_http)},")
     out.push_str("\"utp-enabled\":false,")
     out.push_str("\"peer-port\":${cfg.peer_port},")
     out.push_str("\"peer-limit-global\":${cfg.peer_limit_global},")
@@ -1514,6 +1515,7 @@ priv fn handle_session_set(
             let trimmed = std.text.trim(v)
             if !trimmed.is_empty() { eng.config.trusted_proxy_user_header = trimmed }
         }
+        if get_bool(args, "allow-private-http") is .Some(v) { eng.config.allow_private_http = v }
         if get_u64(args, "peer-port") is .Some(v) {
             if v <= 65535 { eng.config.peer_port = v.to_u16() }
         }
