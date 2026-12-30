@@ -110,3 +110,192 @@ test "choker tit-for-tat and optimistic unchoke" {
     let unchoked1 = bitblood_proto.choker.select_unchoked(peers, 3, false, 1)
     assert unchoked1[2] == 5
 }
+
+priv fn build_multi_file_meta(file_lengths: [u64], piece_length: u64) -> bitblood_proto.metainfo.Metainfo {
+    let total: u64 = 0
+    let files: Vec<bitblood_proto.metainfo.FileEntry> = []
+    for i in 0..file_lengths.len() {
+        files.push(bitblood_proto.metainfo.FileEntry {
+            path: ["file_${i}.bin"],
+            length: file_lengths[i],
+            offset: total,
+        })
+        total += file_lengths[i]
+    }
+    let piece_count = if total == 0 { 0 } else { (total + piece_length - 1) / piece_length }
+    let pieces: Vec<[u8; 20]> = Vec.filled(piece_count, [0u8; 20])
+    bitblood_proto.metainfo.Metainfo {
+        info_hash: [0u8; 20],
+        info_hash_hex: "0000000000000000000000000000000000000000",
+        raw_info: [],
+        name: "pack",
+        piece_length: piece_length,
+        pieces: move pieces,
+        total_length: total,
+        files: move files,
+        is_multi_file: true,
+        announce: .None,
+        announce_list: [],
+        is_private: false,
+        comment: .None,
+        created_by: .None,
+        creation_date: .None,
+    }
+}
+
+test "picker selective files, boundary pieces, and max priority among wanted files" {
+    // piece_length = 16384 (1 block per piece), 3 files of 20000 bytes each = 60000 bytes total (4 pieces):
+    //   file 0: [0..20000)     -> pieces 0, 1
+    //   file 1: [20000..40000) -> pieces 1, 2
+    //   file 2: [40000..60000) -> pieces 2, 3 (piece 3 length = 10848)
+    let meta = build_multi_file_meta([20000, 20000, 20000], 16384)
+    assert meta.piece_count() == 4
+    let have = bitblood_proto.bitfield.Bitfield.new(4)
+    let picker = bitblood_proto.picker.PiecePicker.new(meta.total_length, meta.piece_length, move have)
+
+    // File 0 is UNWANTED (even with HIGH priority, must not inflate boundary piece 1!).
+    // File 1 is WANTED with LOW priority (-1).
+    // File 2 is WANTED with HIGH priority (1).
+    picker.apply_file_selection(
+        meta,
+        [false, true, true],
+        [
+            bitblood_proto.picker.PRIORITY_HIGH,
+            bitblood_proto.picker.PRIORITY_LOW,
+            bitblood_proto.picker.PRIORITY_HIGH,
+        ],
+    )
+
+    // Piece 0 belongs solely to unwanted file 0 -> unwanted.
+    assert !picker.is_piece_wanted(0)
+    // Piece 1 overlaps file 0 (unwanted, high) + file 1 (wanted, low) -> wanted with LOW priority!
+    assert picker.is_piece_wanted(1)
+    assert picker.piece_priority(1) == bitblood_proto.picker.PRIORITY_LOW
+    // Piece 2 overlaps file 1 (wanted, low) + file 2 (wanted, high) -> wanted with HIGH priority!
+    assert picker.is_piece_wanted(2)
+    assert picker.piece_priority(2) == bitblood_proto.picker.PRIORITY_HIGH
+    // Piece 3 belongs solely to file 2 (wanted, high) -> wanted with HIGH priority!
+    assert picker.is_piece_wanted(3)
+    assert picker.piece_priority(3) == bitblood_proto.picker.PRIORITY_HIGH
+
+    assert picker.wanted_piece_count() == 3
+    assert picker.have_wanted_count() == 0
+    assert !picker.is_wanted_complete()
+    // Pieces 1 (16384) + 2 (16384) + 3 (10848) = 43616 bytes remaining.
+    assert picker.wanted_bytes_remaining() == 43616
+
+    // Make piece 1 rarer (avail=1) than pieces 2 and 3 (avail=3) to prove priority beats rarity!
+    let full_peer = bitblood_proto.bitfield.Bitfield.full(4)
+    let high_only = bitblood_proto.bitfield.Bitfield.new(4)
+    let _ = high_only.set(2)
+    let _ = high_only.set(3)
+    picker.on_peer_bitfield(full_peer)
+    picker.on_peer_bitfield(high_only)
+    picker.on_peer_bitfield(high_only)
+
+    // A peer that ONLY has unwanted piece 0 must not be considered needed.
+    let unwanted_peer = bitblood_proto.bitfield.Bitfield.new(4)
+    let _ = unwanted_peer.set(0)
+    assert !picker.has_any_wanted_needed(unwanted_peer)
+    assert picker.pick(unwanted_peer) == .None
+    assert picker.pick_blocks(unwanted_peer, 2).len() == 0
+
+    // High-priority pieces (2 and 3) must be picked BEFORE low-priority piece 1, never piece 0.
+    let p_first = picker.pick(full_peer)
+    assert p_first == .Some(2u32) || p_first == .Some(3u32)
+
+    let r1 = picker.pick_blocks(full_peer, 1)
+    assert r1.len() == 1
+    assert r1[0].piece == 2u32 || r1[0].piece == 3u32
+    let r2 = picker.pick_blocks(full_peer, 1)
+    assert r2.len() == 1
+    assert r2[0].piece == 2u32 || r2[0].piece == 3u32
+    assert r2[0].piece != r1[0].piece
+    let r3 = picker.pick_blocks(full_peer, 1)
+    assert r3.len() == 1
+    assert r3[0].piece == 1u32
+
+    // Verify pieces 1, 2, 3 -> wanted download is complete even though piece 0 is missing!
+    picker.mark_verified(2u32)
+    picker.mark_verified(3u32)
+    assert picker.have_wanted_count() == 2
+    assert picker.wanted_bytes_remaining() == 16384
+    assert !picker.is_wanted_complete()
+
+    picker.mark_verified(1u32)
+    assert picker.have_wanted_count() == 3
+    assert picker.wanted_bytes_remaining() == 0
+    assert picker.is_wanted_complete()
+    assert !picker.is_complete()
+    assert !picker.has_any_wanted_needed(full_peer)
+    assert picker.pick(full_peer) == .None
+    assert picker.pick_blocks(full_peer, 4).len() == 0
+}
+
+test "picker priority tiers, sequential mode, and first/last piece boost" {
+    // 5 pieces x 16 KiB = 80 KiB.
+    let peer = bitblood_proto.bitfield.Bitfield.full(5)
+
+    // 1. Sequential mode without first/last boost picks 0, 1, 2, 3, 4 in strict order.
+    let p_seq = bitblood_proto.picker.PiecePicker.new(81920, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    p_seq.sequential = true
+    p_seq.on_peer_bitfield(peer)
+    // Make piece 4 rarer than piece 0; sequential must still pick 0 first.
+    let p0_only = bitblood_proto.bitfield.Bitfield.new(5)
+    let _ = p0_only.set(0)
+    p_seq.on_peer_bitfield(p0_only)
+    for expected in 0..5 {
+        let picked = p_seq.pick(peer)
+        assert picked == .Some(expected.to_u32())
+        p_seq.mark_verified(expected.to_u32())
+    }
+
+    // 2. Sequential mode WITH first_last_priority picks 0 (first), 4 (last), then 1, 2, 3.
+    let p_fl = bitblood_proto.picker.PiecePicker.new(81920, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    p_fl.sequential = true
+    p_fl.first_last_priority = true
+    p_fl.on_peer_bitfield(peer)
+    let expected_order: Vec<u32> = [0u32, 4u32, 1u32, 2u32, 3u32]
+    for i in 0..expected_order.len() {
+        let picked = p_fl.pick(peer)
+        assert picked == .Some(expected_order[i])
+        p_fl.mark_verified(expected_order[i])
+    }
+
+    // 3. Rarest-first WITH priority tiers (high > normal+first/last > normal > low).
+    let p_tier = bitblood_proto.picker.PiecePicker.new(81920, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    p_tier.first_last_priority = true
+    p_tier.set_piece_priority(2, bitblood_proto.picker.PRIORITY_HIGH)
+    p_tier.set_piece_priority(1, bitblood_proto.picker.PRIORITY_LOW)
+    p_tier.on_peer_bitfield(peer)
+    // Piece 2 (HIGH) beats first/last normal pieces (0, 4).
+    assert p_tier.pick(peer) == .Some(2u32)
+    p_tier.mark_verified(2u32)
+    // Next are first/last normal pieces (0 and 4), beating middle normal piece 3.
+    let fl_a = p_tier.pick(peer)
+    assert fl_a == .Some(0u32) || fl_a == .Some(4u32)
+    p_tier.mark_verified(fl_a ?? 0u32)
+    let fl_b = p_tier.pick(peer)
+    assert (fl_b == .Some(0u32) || fl_b == .Some(4u32)) && fl_b != fl_a
+    p_tier.mark_verified(fl_b ?? 4u32)
+    // Next is middle normal piece 3, and finally low-priority piece 1.
+    assert p_tier.pick(peer) == .Some(3u32)
+    p_tier.mark_verified(3u32)
+    assert p_tier.pick(peer) == .Some(1u32)
+    p_tier.mark_verified(1u32)
+    assert p_tier.is_wanted_complete()
+
+    // 4. Selective first/last boost boosts the first and last WANTED pieces (1 and 3 when 0 and 4 unwanted).
+    let p_sel_fl = bitblood_proto.picker.PiecePicker.new(81920, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    p_sel_fl.sequential = true
+    p_sel_fl.first_last_priority = true
+    p_sel_fl.set_piece_wanted(0, false)
+    p_sel_fl.set_piece_wanted(4, false)
+    assert p_sel_fl.pick(peer) == .Some(1u32)
+    p_sel_fl.mark_verified(1u32)
+    assert p_sel_fl.pick(peer) == .Some(3u32)
+    p_sel_fl.mark_verified(3u32)
+    assert p_sel_fl.pick(peer) == .Some(2u32)
+    p_sel_fl.mark_verified(2u32)
+    assert p_sel_fl.is_wanted_complete()
+}

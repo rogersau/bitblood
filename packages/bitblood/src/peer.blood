@@ -4,6 +4,119 @@ pub const PIPELINE_DEPTH: u64 = 16
 pub const REQUEST_TIMEOUT_NS: u64 = 15000000000 // 15 seconds per block request
 pub const MAX_UPLOAD_QUEUE: u64 = 256
 pub const MAX_PENDING_HAVES: u64 = 65536
+pub const PEX_INTERVAL_SECS: i64 = 60
+pub const PEX_MAX_PEERS_PER_MSG: u64 = 50
+pub const SESSION_FD_CACHE_SIZE: u64 = 16
+
+/// BEP 11 outbound PEX peer delta (`added` and `dropped`, each capped to `PEX_MAX_PEERS_PER_MSG`).
+@derive(Eq, Show)
+pub struct PexDelta {
+    pub added: Vec<bitblood_proto.wire.PeerAddr>,
+    pub dropped: Vec<bitblood_proto.wire.PeerAddr>,
+}
+
+/// Compute BEP 11 added/dropped peer deltas for outbound PEX.
+/// Strictly returns an empty delta for private torrents (BEP 27), excludes `exclude_peer`
+/// and synthetic non-routable `0.x.y.z` inbound addresses, and caps each list to `<= 50` peers.
+pub fn compute_pex_delta(
+    prev_sent: [bitblood_proto.wire.PeerAddr],
+    current_peers: [bitblood_proto.wire.PeerAddr],
+    exclude_peer: bitblood_proto.wire.PeerAddr,
+    is_private: bool,
+) -> PexDelta {
+    if is_private {
+        return PexDelta { added: [], dropped: [] }
+    }
+    let routable_cur: Vec<bitblood_proto.wire.PeerAddr> = []
+    for i in 0..current_peers.len() {
+        let p = current_peers[i]
+        if p == exclude_peer || p.ip[0] == 0u8 || p.port == 0u16 {
+            continue
+        }
+        if !routable_cur.contains(p) {
+            routable_cur.push(p)
+        }
+    }
+    let added: Vec<bitblood_proto.wire.PeerAddr> = []
+    for i in 0..routable_cur.len() {
+        if added.len() >= PEX_MAX_PEERS_PER_MSG {
+            break
+        }
+        let p = routable_cur[i]
+        if !contains_peer_addr(prev_sent, p) {
+            added.push(p)
+        }
+    }
+    let dropped: Vec<bitblood_proto.wire.PeerAddr> = []
+    for i in 0..prev_sent.len() {
+        if dropped.len() >= PEX_MAX_PEERS_PER_MSG {
+            break
+        }
+        let p = prev_sent[i]
+        if !routable_cur.contains(p) {
+            dropped.push(p)
+        }
+    }
+    PexDelta {
+        added: move added,
+        dropped: move dropped,
+    }
+}
+
+priv fn contains_peer_addr(list: [bitblood_proto.wire.PeerAddr], target: bitblood_proto.wire.PeerAddr) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode a BEP 11 `ut_pex` payload supporting both `added` and `dropped` peer lists.
+/// Uses `bitblood_proto.wire.encode_pex` directly when `dropped` is empty.
+pub fn encode_pex_delta(
+    added: [bitblood_proto.wire.PeerAddr],
+    dropped: [bitblood_proto.wire.PeerAddr],
+) -> Vec<u8> {
+    let added_cap = std.num.min(added.len(), PEX_MAX_PEERS_PER_MSG)
+    let dropped_cap = std.num.min(dropped.len(), PEX_MAX_PEERS_PER_MSG)
+    let a_slice = added[0..added_cap]
+    if dropped_cap == 0 {
+        return bitblood_proto.wire.encode_pex(a_slice)
+    }
+    let d_slice = dropped[0..dropped_cap]
+    let compact_added = bitblood_proto.wire.encode_compact_peers_v4(a_slice)
+    let flags = Vec.filled(added_cap, 0u8)
+    let compact_dropped = bitblood_proto.wire.encode_compact_peers_v4(d_slice)
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added"),
+            value: bitblood_proto.bencode.Value.from_bytes(move compact_added),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added.f"),
+            value: bitblood_proto.bencode.Value.from_bytes(move flags),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("dropped"),
+            value: bitblood_proto.bencode.Value.from_bytes(move compact_dropped),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+/// Build an outbound BEP 11 PEX payload if allowed (non-private & PEX enabled) and non-empty.
+pub fn build_pex_payload(
+    is_private: bool,
+    pex_enabled: bool,
+    added: [bitblood_proto.wire.PeerAddr],
+    dropped: [bitblood_proto.wire.PeerAddr],
+) -> Option<Vec<u8>> {
+    if is_private || !pex_enabled || (added.len() == 0 && dropped.len() == 0) {
+        return .None
+    }
+    .Some(encode_pex_delta(added, dropped))
+}
 
 @derive(Copy, Eq, Show)
 struct InflightReq {
@@ -23,7 +136,9 @@ pub fn run_outbound_peer(
         let .Some(idx) = eng.find_by_id(torrent_id) else {
             return .None
         }
-        if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED {
+        if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+            || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        {
             return .None
         }
         if eng.torrents[idx].connected_peers.contains(addr) {
@@ -124,7 +239,9 @@ pub fn run_inbound_peer(
             let .Some(idx) = eng.find_by_hash(ih_hex) else {
                 return .None
             }
-            if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED {
+            if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+                || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+            {
                 return .None
             }
             if remote_hs.peer_id == eng.peer_id {
@@ -222,7 +339,16 @@ priv fn run_peer_session(
     let inflight: Vec<InflightReq> = []
     let upload_queue: Vec<bitblood_proto.picker.BlockReq> = []
     let remote_ut_metadata: Option<u8> = .None
+    let remote_ut_pex: Option<u8> = .None
+    let pex_sent_peers: Vec<bitblood_proto.wire.PeerAddr> = []
+    let last_pex_s: i64 = 0
     let idle_ticks: u64 = 0
+
+    // Per-session bounded FD cache avoids open/close churn on every 16 KiB block read/write/verify.
+    let fd_cache = bitblood.storage.FdCache.new(SESSION_FD_CACHE_SIZE)
+    defer bitblood.storage.FdCache.close(move fd_cache)
+    let cached_base = ""
+    let cached_use_part = false
 
     defer {
         // Release any unfulfilled block requests, peer availability, and session registration.
@@ -407,7 +533,7 @@ priv fn run_peer_session(
                         }
                     }
 
-                    let write_plan: Option<(bitblood_proto.metainfo.Metainfo, str, bool, str)> =
+                    let write_plan: Option<(bitblood_proto.metainfo.Metainfo, bitblood_proto.metainfo.Metainfo, str, bool, str)> =
                         std.sync.Shared.with_mutex(engine) { eng =>
                             let .Some(idx) = eng.find_by_id(torrent_id) else {
                                 return .None
@@ -415,12 +541,18 @@ priv fn run_peer_session(
                             let .Some(m) = eng.torrents[idx].meta else {
                                 return .None
                             }
+                            let w_meta = eng.torrents[idx].wanted_meta() ?? m.clone()
                             let (base, use_part) = eng.torrents[idx].active_dir(eng.config)
-                            .Some((m.clone(), base, use_part, eng.torrents[idx].download_dir.clone()))
+                            .Some((m.clone(), move w_meta, base, use_part, eng.torrents[idx].download_dir.clone()))
                         }
-                    if write_plan is .Some((meta, base, use_part, done_dir)) {
+                    if write_plan is .Some((meta, finalize_meta, base, use_part, done_dir)) {
+                        if base != cached_base || use_part != cached_use_part {
+                            fd_cache.clear()
+                            cached_base = base.clone()
+                            cached_use_part = use_part
+                        }
                         let wrote = try {
-                            bitblood.storage.write_block(meta, base, use_part, piece, offset, data)?
+                            bitblood.storage.write_block_cached(mut fd_cache, meta, base, use_part, piece, offset, data)?
                             true
                         } catch {
                             _ => false,
@@ -441,7 +573,7 @@ priv fn run_peer_session(
                                 }
                             }
                             if piece_ready {
-                                let valid = bitblood.storage.verify_piece(meta, base, use_part, piece)
+                                let valid = bitblood.storage.verify_piece_cached(mut fd_cache, meta, base, use_part, piece)
                                 let piece_sz = meta.piece_size(piece.to_u64())
                                 let ver_now_s = bitblood.engine.now_unix_secs()
                                 let (just_completed, periodic_persist): (
@@ -470,6 +602,7 @@ priv fn run_peer_session(
                                                 eng.torrents[idx].corrupt_bytes += piece_sz
                                             }
                                             let done = picker.is_complete()
+                                                || (picker.wanted_piece_count() > 0 && picker.is_wanted_complete())
                                             let bf_snap_opt: Option<Vec<u8>> = if valid && !already_have && !done && !eng.db_path.is_empty() {
                                                 let due = eng.torrents[idx].dirty_pieces >= bitblood.engine.PERSIST_EVERY_PIECES
                                                     || (ver_now_s - eng.torrents[idx].last_persist_s) >= bitblood.engine.PERSIST_EVERY_SECS
@@ -503,8 +636,10 @@ priv fn run_peer_session(
                                     bitblood.engine.persist_torrent_progress(db_path, tid, bf_bytes, dl_ever, ul_ever)
                                 }
                                 if just_completed {
+                                    // Flush/close all cached FDs before moving/finalizing torrent files!
+                                    fd_cache.clear()
                                     let fin_err_opt: Option<str> = try {
-                                        bitblood.storage.finalize_completed(meta, base, done_dir, use_part)?
+                                        bitblood.storage.finalize_completed(finalize_meta, base, done_dir, use_part)?
                                         .None
                                     } catch {
                                         err => .Some("finalize_completed failed: ${err}"),
@@ -526,15 +661,19 @@ priv fn run_peer_session(
                                             bitblood.engine.persist_saved_torrent(db_path, saved)
                                         }
                                     } else {
-                                        let fin_persist: Option<(str, bitblood.state.SavedTorrent)> =
+                                        let (fin_persist, q_persist): (
+                                            Option<(str, bitblood.state.SavedTorrent)>,
+                                            (str, Vec<bitblood.state.SavedTorrent>),
+                                        ) =
                                             std.sync.Shared.with_mutex(engine) { mut eng =>
                                                 let .Some(idx) = eng.find_by_id(torrent_id) else {
-                                                    return .None
+                                                    return (Option.None, ("", []))
                                                 }
                                                 let done_now = bitblood.engine.now_unix_secs()
                                                 eng.torrents[idx].finalized = true
                                                 eng.torrents[idx].error_string = ""
                                                 eng.torrents[idx].done_at = done_now
+                                                eng.torrents[idx].last_activity_ms = done_now * 1000
                                                 eng.torrents[idx].eta = -1
                                                 eng.torrents[idx].dirty_pieces = 0
                                                 eng.torrents[idx].last_persist_s = done_now
@@ -545,15 +684,27 @@ priv fn run_peer_session(
                                                 for ti in 0..eng.torrents[idx].tracker_entries.len() {
                                                     eng.torrents[idx].tracker_entries[ti].next_announce_at = 0
                                                 }
+                                                eng.record_completed_event(idx, done_now)
+                                                let promoted_ids = eng.enforce_download_queue()
+                                                let promoted_rows: Vec<bitblood.state.SavedTorrent> = []
+                                                for pi in 0..promoted_ids.len() {
+                                                    if eng.find_by_id(promoted_ids[pi]) is .Some(pidx) {
+                                                        promoted_rows.push(eng.torrents[pidx].to_saved())
+                                                    }
+                                                }
                                                 if eng.db_path.is_empty() {
-                                                    .None
+                                                    (Option.None, ("", []))
                                                 } else {
-                                                    .Some((eng.db_path.clone(), eng.torrents[idx].to_saved()))
+                                                    (
+                                                        .Some((eng.db_path.clone(), eng.torrents[idx].to_saved())),
+                                                        (eng.db_path.clone(), move promoted_rows),
+                                                    )
                                                 }
                                             }
                                         if fin_persist is .Some((db_path, saved)) {
                                             bitblood.engine.persist_torrent_finalized(db_path, saved)
                                         }
+                                        bitblood.engine.persist_saved_batch(q_persist.0, q_persist.1)
                                     }
                                 }
                             }
@@ -565,6 +716,7 @@ priv fn run_peer_session(
                     if ext_id == 0u8 {
                         if (try bitblood_proto.wire.decode_ext_handshake(payload)).ok() is .Some(eh) {
                             remote_ut_metadata = eh.ut_metadata_id
+                            remote_ut_pex = eh.ut_pex_id
                             // If this is a magnet torrent waiting for metadata, request pieces via BEP 9!
                             if eh.ut_metadata_id is .Some(rem_id) {
                                 if eh.metadata_size is .Some(msz) {
@@ -677,6 +829,7 @@ priv fn run_peer_session(
                                                             )
                                                             eng.torrents[idx].meta = .Some(move meta)
                                                             eng.torrents[idx].metadata_asm = .None
+                                                            eng.torrents[idx].sync_picker_policy()
                                                             if eng.db_path.is_empty() {
                                                                 return .None
                                                             }
@@ -771,7 +924,9 @@ priv fn run_peer_session(
             let .Some(idx) = eng.find_by_id(torrent_id) else {
                 return (true, false, [], [], false, [])
             }
-            if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED {
+            if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+                || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+            {
                 return (true, false, [], [], false, [])
             }
 
@@ -809,11 +964,11 @@ priv fn run_peer_session(
                 }
             }
 
-            let needed = bitblood_proto.bitfield.Bitfield.has_any_needed(peer_bf, picker.have)
+            let needed = picker.has_any_wanted_needed(peer_bf)
             if bitblood.engine.find_peer_session_idx(eng.torrents[idx].peer_sessions, session_id) is .Some(si) {
                 eng.torrents[idx].peer_sessions[si].am_interested = needed
             }
-            let dl_paused = eng.config.speed_limit_down_enabled && eng.config.speed_limit_down_kbps == 0
+            let dl_paused = eng.is_download_paused()
             let reqs: Vec<bitblood_proto.picker.BlockReq> =
                 if !peer_choking && needed && !dl_paused && inflight.len() < PIPELINE_DEPTH {
                     picker.pick_blocks(peer_bf, PIPELINE_DEPTH - inflight.len())
@@ -903,6 +1058,54 @@ priv fn run_peer_session(
             try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(rm))? } catch { _ => return }
         }
 
+        // C2. Periodic outbound PEX (BEP 11) every 60s for non-private torrents when remote advertised ut_pex_id > 0.
+        if remote_ut_pex is .Some(pex_id) {
+            if pex_id > 0u8 && (last_pex_s == 0 || (now_s - last_pex_s) >= PEX_INTERVAL_SECS) {
+                let pex_snap: Option<(bool, bool, Vec<bitblood_proto.wire.PeerAddr>)> =
+                    std.sync.Shared.with_mutex(engine) { eng =>
+                        let .Some(idx) = eng.find_by_id(torrent_id) else {
+                            return .None
+                        }
+                        let meta_priv = if eng.torrents[idx].meta is .Some(m) { m.is_private } else { false }
+                        let is_priv = eng.torrents[idx].is_private || meta_priv
+                        if is_priv || !eng.config.pex_enabled {
+                            return .Some((true, false, []))
+                        }
+                        .Some((false, true, eng.torrents[idx].connected_peers.clone()))
+                    }
+                if pex_snap is .Some((is_priv, pex_en, cur_peers)) {
+                    if is_priv || !pex_en {
+                        last_pex_s = now_s
+                    } else {
+                        let delta = compute_pex_delta(pex_sent_peers, cur_peers, peer_addr, false)
+                        if build_pex_payload(false, true, delta.added, delta.dropped) is .Some(pex_payload) {
+                            let em = bitblood_proto.wire.Message.Extended {
+                                ext_id: pex_id,
+                                payload: move pex_payload,
+                            }
+                            try {
+                                std.sys.Net.send(fd, bitblood_proto.wire.encode_message(em))?
+                            } catch {
+                                _ => return,
+                            }
+                            for ai in 0..delta.added.len() {
+                                if !pex_sent_peers.contains(delta.added[ai]) {
+                                    pex_sent_peers.push(delta.added[ai])
+                                }
+                            }
+                            for di in 0..delta.dropped.len() {
+                                remove_peer_addr(mut pex_sent_peers, delta.dropped[di])
+                            }
+                            last_pex_s = now_s
+                        } else {
+                            // No peer delta yet; recheck after a brief 10s backoff without spinning.
+                            last_pex_s = now_s - PEX_INTERVAL_SECS + 10
+                        }
+                    }
+                }
+            }
+        }
+
         // D. Serve queued upload blocks (bounded batch per tick so incoming Cancel frames stay responsive).
         let served: u64 = 0
         while !am_choking && upload_queue.len() > 0 && served < 4 && !is_stopped(stop) {
@@ -942,8 +1145,13 @@ priv fn run_peer_session(
                     .Some((m.clone(), base, use_part))
                 }
             if read_plan is .Some((meta, base, use_part)) {
+                if base != cached_base || use_part != cached_use_part {
+                    fd_cache.clear()
+                    cached_base = base.clone()
+                    cached_use_part = use_part
+                }
                 let blk_opt: Option<Vec<u8>> = try {
-                    .Some(bitblood.storage.read_block(meta, base, use_part, ureq.piece, ureq.offset, ureq.length)?)
+                    .Some(bitblood.storage.read_block_cached(mut fd_cache, meta, base, use_part, ureq.piece, ureq.offset, ureq.length)?)
                 } catch {
                     _ => .None,
                 }
