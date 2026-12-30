@@ -1,0 +1,214 @@
+namespace bitblood.tracker
+
+@derive(Eq, Show)
+pub enum LiveTrackerError {
+    Proto { err: bitblood_proto.tracker.TrackerError },
+    Http { reason: str },
+    Io { err: std.sys.IoError },
+    Dns { host: str },
+    Timeout,
+    UnsupportedScheme { url: str },
+}
+
+/// Wait up to `timeout_ms` milliseconds for `fd` to become readable using `std.sys.Poll`.
+pub fn wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1000000))?
+    n > 0
+}
+
+/// Resolve a hostname or IPv4 literal to an IPv4 `SocketAddr`.
+pub fn resolve_v4(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { LiveTrackerError } {
+    if bitblood_proto.tracker.parse_ipv4(host) is .Some(octets) {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), port)
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        _ => fail LiveTrackerError.Dns { host: host.clone() },
+    }
+    for i in 0..addrs.len() {
+        if bitblood_proto.tracker.parse_ipv4(addrs[i]) is .Some(octets) {
+            return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), port)
+        }
+    }
+    fail LiveTrackerError.Dns { host: host.clone() }
+}
+
+/// Announce to an `http://`, `https://`, or `udp://` tracker.
+pub fn announce(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random }
+fails { LiveTrackerError } {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        announce_http(url, req)?
+    } else if url.starts_with("udp://") {
+        announce_udp(url, req, timeout_ms)?
+    } else {
+        fail LiveTrackerError.UnsupportedScheme { url: url.clone() }
+    }
+}
+
+pub fn announce_http(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { http.Client }
+fails { LiveTrackerError } {
+    let full_url = bitblood_proto.tracker.build_http_announce_url(url, req)
+    let resp = try {
+        http.Client.get(full_url)?
+    } catch {
+        err => fail LiveTrackerError.Http { reason: err.describe() },
+    }
+    if !resp.is_ok() {
+        fail LiveTrackerError.Http { reason: "tracker returned non-2xx HTTP status" }
+    }
+    try {
+        bitblood_proto.tracker.parse_http_announce_response(resp.bytes())?
+    } catch {
+        err => fail LiveTrackerError.Proto { err: err },
+    }
+}
+
+pub fn announce_udp(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random }
+fails { LiveTrackerError } {
+    let (host, port) = try {
+        bitblood_proto.tracker.parse_udp_tracker_url(url)?
+    } catch {
+        err => fail LiveTrackerError.Proto { err: err },
+    }
+    let target = resolve_v4(host, port)?
+    announce_udp_addr(target, req, timeout_ms)?
+}
+
+pub fn announce_udp_addr(
+    target: std.sys.SocketAddr,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+fails { LiveTrackerError } {
+    let sock = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let tx_id = random_u32()
+    let key = random_u32()
+
+    // Step 1: BEP 15 connect
+    let conn_pkt = bitblood_proto.tracker.encode_udp_connect(tx_id)
+    try {
+        let _ = std.sys.Net.send_to(sock, target, conn_pkt)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    let ready1 = try {
+        wait_readable(sock, timeout_ms)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    if !ready1 {
+        fail LiveTrackerError.Timeout
+    }
+    let rx1 = std.bytes.Bytes.with_capacity(2048)
+    let _ = try {
+        std.sys.Net.recv_from(sock, mut rx1, 2048)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    let conn_id = try {
+        bitblood_proto.tracker.decode_udp_connect(rx1.view_of(), tx_id)?
+    } catch {
+        err => fail LiveTrackerError.Proto { err: err },
+    }
+
+    // Step 2: BEP 15 announce
+    let tx_id2 = random_u32()
+    let ann_pkt = bitblood_proto.tracker.encode_udp_announce(conn_id, tx_id2, key, req)
+    try {
+        let _ = std.sys.Net.send_to(sock, target, ann_pkt)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    let ready2 = try {
+        wait_readable(sock, timeout_ms)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    if !ready2 {
+        fail LiveTrackerError.Timeout
+    }
+    let rx2 = std.bytes.Bytes.with_capacity(4096)
+    let _ = try {
+        std.sys.Net.recv_from(sock, mut rx2, 4096)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    try {
+        bitblood_proto.tracker.decode_udp_announce(rx2.view_of(), tx_id2)?
+    } catch {
+        err => fail LiveTrackerError.Proto { err: err },
+    }
+}
+
+pub fn random_u32() -> u32 needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(4)?
+    } catch {
+        _ => [0x42u8, 0x13u8, 0x37u8, 0x99u8].to_vec(),
+    }
+    (raw[0].to_u32() << 24u32)
+        | (raw[1].to_u32() << 16u32)
+        | (raw[2].to_u32() << 8u32)
+        | raw[3].to_u32()
+}
+
+pub fn generate_peer_id() -> [u8; 20] needs { std.sys.Random } {
+    // Azureus-style client ID: "-BB0100-" + 12 random alphanumeric bytes.
+    let out: [u8; 20] = [0u8; 20]
+    let prefix = "-BB0100-"
+    for i in 0..8 {
+        out[i] = prefix.byte(i)
+    }
+    let rnd = try {
+        std.sys.Random.bytes(12)?
+    } catch {
+        _ => Vec.filled(12, 0x41u8),
+    }
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    for i in 0..12 {
+        out[8 + i] = alphabet.byte((rnd[i].to_u64()) % alphabet.len())
+    }
+    out
+}
+
+pub fn generate_node_id() -> [u8; 20] needs { std.sys.Random } {
+    let rnd = try {
+        std.sys.Random.bytes(20)?
+    } catch {
+        _ => Vec.filled(20, 0x5Bu8),
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = rnd[i]
+    }
+    out
+}

@@ -1,0 +1,38 @@
+namespace bitblood.storage_tests
+
+test "storage write_block, verify_piece, verify_all, and finalize_completed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_storage_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let payload = std.bytes.Bytes.with_capacity(40000)
+        for i in 0..40000 {
+            payload.push_byte(((i * 31 + 7) % 251).to_u8())
+        }
+        let data = payload.into_vec()
+        let raw_torrent = bitblood_proto.metainfo.build_single_file_torrent("demo.bin", data, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_torrent)?
+
+        let inc_dir = tmp.join("incomplete")?
+        let done_dir = tmp.join("completed")?
+
+        // Write blocks out of order across 3 pieces with .part suffix.
+        bitblood.storage.write_block(meta, inc_dir, true, 2u32, 0u32, data[32768..40000])?
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 0u32, data[0..16384])?
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, data[16384..32768])?
+
+        assert bitblood.storage.verify_piece(meta, inc_dir, true, 0u32)
+        assert bitblood.storage.verify_piece(meta, inc_dir, true, 1u32)
+        assert bitblood.storage.verify_piece(meta, inc_dir, true, 2u32)
+
+        let bf = bitblood.storage.verify_all(meta, inc_dir, true)
+        assert bf.is_complete()
+
+        // Finalize moves from incomplete/*.part -> completed/demo.bin
+        bitblood.storage.finalize_completed(meta, inc_dir, done_dir, true)?
+        let bf_done = bitblood.storage.verify_all(meta, done_dir, false)
+        assert bf_done.is_complete()
+        assert !std.sys.Fs.exists(tmp.join("incomplete/demo.bin.part")?)?
+        assert std.sys.Fs.exists(tmp.join("completed/demo.bin")?)?
+    }
+}

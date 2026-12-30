@@ -1,0 +1,12 @@
+Package {
+    name: "bitblood"
+    version: "0.1.0"
+    entry: "bitblood.main"
+    deps: [
+        Dep { name: "bitblood_proto" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}

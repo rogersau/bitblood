@@ -1,0 +1,119 @@
+namespace bitblood_proto.bitfield
+
+@derive(Copy, Eq, Show)
+pub enum BitfieldError {
+    WrongLength { got: u64, want: u64 },
+    NonZeroSpareBits,
+}
+
+/// Compact BEP 3 MSB-first piece availability bitfield.
+@derive(Eq, Show)
+pub struct Bitfield {
+    pub bytes: Vec<u8>,
+    pub piece_count: u64,
+    pub have_count: u64,
+}
+
+pub fn Bitfield.new(piece_count: u64) -> Bitfield {
+    let byte_len = (piece_count + 7) / 8
+    Bitfield {
+        bytes: Vec.filled(byte_len, 0u8),
+        piece_count: piece_count,
+        have_count: 0,
+    }
+}
+
+pub fn Bitfield.full(piece_count: u64) -> Bitfield {
+    let bf = Bitfield.new(piece_count)
+    for i in 0..piece_count {
+        let _ = bf.set(i)
+    }
+    bf
+}
+
+pub fn Bitfield.from_bytes(raw: [u8], piece_count: u64) -> Bitfield fails { BitfieldError } {
+    let want_len = (piece_count + 7) / 8
+    if raw.len() != want_len {
+        fail BitfieldError.WrongLength { got: raw.len(), want: want_len }
+    }
+    // BEP 3 requires spare trailing bits in the final byte to be zero.
+    let rem = piece_count % 8
+    if rem != 0 && want_len > 0 {
+        let spare_mask: u8 = (1u8 << (8 - rem).to_u8()) - 1u8
+        if (raw[want_len - 1] & spare_mask) != 0u8 {
+            fail BitfieldError.NonZeroSpareBits
+        }
+    }
+    let have: u64 = 0
+    for i in 0..piece_count {
+        let byte_idx = i / 8
+        let bit_mask: u8 = 0x80u8 >> (i % 8).to_u8()
+        if (raw[byte_idx] & bit_mask) != 0u8 {
+            have += 1
+        }
+    }
+    Bitfield {
+        bytes: raw.to_vec(),
+        piece_count: piece_count,
+        have_count: have,
+    }
+}
+
+pub fn Bitfield.has(bf: Bitfield, index: u64) -> bool {
+    if index >= bf.piece_count {
+        return false
+    }
+    let byte_idx = index / 8
+    let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
+    (bf.bytes[byte_idx] & bit_mask) != 0u8
+}
+
+/// Marks `index` present. Returns `true` if the bit changed from 0 to 1.
+pub fn Bitfield.set(mut bf: Bitfield, index: u64) -> bool {
+    if index >= bf.piece_count {
+        return false
+    }
+    let byte_idx = index / 8
+    let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
+    if (bf.bytes[byte_idx] & bit_mask) == 0u8 {
+        bf.bytes[byte_idx] = bf.bytes[byte_idx] | bit_mask
+        bf.have_count += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears `index`. Returns `true` if the bit changed from 1 to 0.
+pub fn Bitfield.clear(mut bf: Bitfield, index: u64) -> bool {
+    if index >= bf.piece_count {
+        return false
+    }
+    let byte_idx = index / 8
+    let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
+    if (bf.bytes[byte_idx] & bit_mask) != 0u8 {
+        bf.bytes[byte_idx] = bf.bytes[byte_idx] & (0xFFu8 ^ bit_mask)
+        bf.have_count -= 1
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Bitfield.is_complete(bf: Bitfield) -> bool {
+    bf.have_count == bf.piece_count
+}
+
+pub fn Bitfield.missing_count(bf: Bitfield) -> u64 {
+    bf.piece_count - bf.have_count
+}
+
+pub fn Bitfield.has_any_needed(peer: Bitfield, mine: Bitfield) -> bool {
+    let n = std.num.min(peer.bytes.len(), mine.bytes.len())
+    for i in 0..n {
+        if (peer.bytes[i] & (0xFFu8 ^ mine.bytes[i])) != 0u8 {
+            return true
+        }
+    }
+    false
+}

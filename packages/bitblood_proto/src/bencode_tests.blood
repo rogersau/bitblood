@@ -1,0 +1,99 @@
+namespace bitblood_proto.bencode_tests
+
+test "bencode ints strings lists dicts roundtrip" {
+    let v_int = bitblood_proto.bencode.decode("i-42e")?
+    assert v_int == bitblood_proto.bencode.Value.from_int(-42)
+    assert bitblood_proto.bencode.encode(v_int) == std.bytes.of_str("i-42e")
+
+    let v_zero = bitblood_proto.bencode.decode("i0e")?
+    assert v_zero == bitblood_proto.bencode.Value.from_int(0)
+
+    let v_str = bitblood_proto.bencode.decode("4:spam")?
+    assert v_str.as_str() == .Some("spam")
+
+    let v_list = bitblood_proto.bencode.decode("l4:spami3ee")?
+    assert bitblood_proto.bencode.encode(v_list) == std.bytes.of_str("l4:spami3ee")
+
+    let v_dict = bitblood_proto.bencode.decode("d3:bar4:spam3:fooi42ee")?
+    assert v_dict.dict_get_str("bar") == .Some("spam")
+    assert v_dict.dict_get_int("foo") == .Some(42)
+    assert bitblood_proto.bencode.encode(v_dict) == std.bytes.of_str("d3:bar4:spam3:fooi42ee")
+}
+
+test "bencode rejects malformed ints and trailing bytes" {
+    let bad_neg_zero = try bitblood_proto.bencode.decode("i-0e")
+    assert bad_neg_zero.is_err()
+
+    let bad_leading = try bitblood_proto.bencode.decode("i03e")
+    assert bad_leading.is_err()
+
+    let bad_trail = try bitblood_proto.bencode.decode("i1eextra")
+    assert bad_trail.is_err()
+
+    // decode_prefix allows trailing bytes (for BEP 9 ut_metadata).
+    let (val, used) = bitblood_proto.bencode.decode_prefix("d1:ai1eeRAWDATA")?
+    assert val.dict_get_int("a") == .Some(1)
+    assert used == 8
+}
+
+test "bencode property roundtrip integers and bytes" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let n = t.draw<i64>()
+        let enc_i = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_int(n))
+        let dec_i = bitblood_proto.bencode.decode(enc_i) ?? bitblood_proto.bencode.Value.from_int(0)
+        let ok_i = dec_i == bitblood_proto.bencode.Value.from_int(n)
+
+        let raw = t.vec<u8>(64) { mut g => g.draw<u8>() }
+        let enc_b = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_bytes(raw.clone()))
+        let dec_b = bitblood_proto.bencode.decode(enc_b) ?? bitblood_proto.bencode.Value.from_int(0)
+        let ok_b = dec_b == bitblood_proto.bencode.Value.from_bytes(move raw)
+        ok_i && ok_b
+    }
+}
+
+test "metainfo single-file build and parse" {
+    let payload: Vec<u8> = Vec.filled(40000, 0xABu8)
+    let raw = bitblood_proto.metainfo.build_single_file_torrent(
+        "ubuntu.iso",
+        payload,
+        16384,
+        .Some("http://tracker.example.org:6969/announce"),
+    )
+    let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+    assert meta.name == "ubuntu.iso"
+    assert meta.total_length == 40000
+    assert meta.piece_length == 16384
+    assert meta.piece_count() == 3
+    assert meta.piece_size(0) == 16384
+    assert meta.piece_size(1) == 16384
+    assert meta.piece_size(2) == 7232
+    assert meta.announce == .Some("http://tracker.example.org:6969/announce")
+    assert !meta.is_multi_file
+    assert !meta.is_private
+    assert meta.info_hash_hex.len() == 40
+
+    // Re-parsing raw_info with expected hash succeeds.
+    let meta2 = bitblood_proto.metainfo.parse_info_dict(meta.raw_info, .Some(meta.info_hash))?
+    assert meta2.info_hash == meta.info_hash
+}
+
+test "metainfo rejects path traversal" {
+    let payload: Vec<u8> = Vec.filled(16, 1u8)
+    let raw = bitblood_proto.metainfo.build_single_file_torrent("../evil", payload, 16, .None)
+    let res = try bitblood_proto.metainfo.parse_torrent(raw)
+    assert res.is_err()
+}
+
+test "magnet hex and base32 parsing" {
+    let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch+Linux+ISO&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=http%3A%2F%2Fexample.com%2Fannounce"
+    let m = bitblood_proto.magnet.parse_magnet(uri)?
+    assert m.info_hash_hex == "0123456789abcdef0123456789abcdef01234567"
+    assert m.display_name == .Some("Arch Linux ISO")
+    assert m.trackers.len() == 2
+    assert m.trackers[0] == "udp://tracker.opentrackr.org:1337/announce"
+    assert m.trackers[1] == "http://example.com/announce"
+
+    // 32-char Base32 of 20 zero bytes is 32 'A's.
+    let m32 = bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?
+    assert m32.info_hash_hex == "0000000000000000000000000000000000000000"
+}

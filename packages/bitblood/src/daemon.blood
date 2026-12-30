@@ -1,0 +1,321 @@
+namespace bitblood.daemon
+
+/// Run the full BitBlood daemon:
+///   1. Transmission JSON-RPC v17 + built-in Web UI (`http.serve_on`)
+///   2. Inbound BitTorrent TCP peer listener on `cfg.peer_port`
+///   3. Mainline DHT + HTTP/HTTPS/UDP tracker discovery + watch-dir scanner
+///   4. Fixed pool of outbound peer worker tasks fed by a bounded `std.sync.Channel`
+pub fn run_daemon(
+    cfg: bitblood.config.DaemonConfig,
+) -> u8
+needs { std.sys.Host, std.tasks.Tasks, http.Client } {
+    try {
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        std.sys.Fs.make_dir_all(cfg.download_dir)?
+        if cfg.incomplete_dir_enabled {
+            std.sys.Fs.make_dir_all(cfg.incomplete_dir)?
+        }
+        if cfg.watch_dir_enabled {
+            std.sys.Fs.make_dir_all(cfg.watch_dir)?
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bitblood: failed to initialize directories: $err")
+            return 1u8
+        },
+    }
+
+    let db_path = std.path.join(cfg.config_dir, "bitblood.db")
+    let eng = bitblood.engine.EngineState.new(cfg, db_path)
+    eng.load_from_db()
+    let restored = eng.torrents.len()
+
+    let rpc_bind_ip = bitblood_proto.tracker.parse_ipv4(cfg.rpc_bind_address) ?? [0u8, 0u8, 0u8, 0u8]
+    let rpc_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(rpc_bind_ip), cfg.rpc_port)
+    let rpc_listener = try {
+        std.sys.Net.listen(rpc_addr, std.sys.ListenOptions { reuse_addr: true })?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bitblood: failed to bind RPC port ${cfg.rpc_port}: $err")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move rpc_listener)
+
+    let peer_listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.unspecified(cfg.peer_port), std.sys.ListenOptions { reuse_addr: true })?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bitblood: failed to bind peer port ${cfg.peer_port}: $err")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move peer_listener)
+
+    std.sys.Stdio.eprintln("bitblood 0.1.0 listening: RPC http://${cfg.rpc_bind_address}:${cfg.rpc_port}/transmission/rpc | Web UI http://${cfg.rpc_bind_address}:${cfg.rpc_port}/ | Peer TCP/UDP :${cfg.peer_port} | Restored ${restored} torrent(s)")
+
+    let shared_eng = std.sync.Shared.new_mutex(move eng)
+    defer std.sync.Shared.release_mutex(move shared_eng)
+
+    let stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    // Bounded channel for outbound peer dial jobs (fixed worker pool = O(1) memory forever).
+    let dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)> = std.sync.Channel.new(256)
+    defer std.sync.Channel.release(move dial_ch)
+
+    scope {
+        // Task 1: Transmission RPC + Web UI HTTP server.
+        let rpc_task = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            defer std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let opts = http.ServeOptions {
+                addr: http.ANY_ADDR,
+                tick_ms: .Some(500),
+                drain_ms: 2000,
+            }
+            provide { bitblood.rpc.RpcApp(e) } {
+                try {
+                    http.serve_on(rpc_listener, opts) { _ms =>
+                        if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    }?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("bitblood: RPC server IO error"),
+                    _ => std.sys.Stdio.eprintln("bitblood: RPC server stopped"),
+                }
+            }
+        }
+
+        // Task 2: Inbound BitTorrent TCP peer listener.
+        let peer_accept_task = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            while !stop_requested(st) {
+                let ready = try {
+                    bitblood.tracker.wait_readable(peer_listener, 500)?
+                } catch {
+                    _ => false,
+                }
+                if !ready {
+                    continue
+                }
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(peer_listener)?)
+                } catch {
+                    _ => .None,
+                }
+                if move conn_opt is .Some(conn) {
+                    bitblood.peer.run_inbound_peer(move conn, e, st)
+                }
+            }
+        }
+
+        // Tasks 3..6: Fixed pool of outbound peer workers reading from `dial_ch`.
+        let w0 = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            run_dial_worker_loop(e, st, dial_ch)
+        }
+        let w1 = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            run_dial_worker_loop(e, st, dial_ch)
+        }
+        let w2 = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            run_dial_worker_loop(e, st, dial_ch)
+        }
+        let w3 = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            run_dial_worker_loop(e, st, dial_ch)
+        }
+
+        // Main thread: Discovery coordinator (watch-dir, HTTP/UDP trackers, Mainline DHT).
+        let coord_sink = dial_ch.sink()
+        run_coordinator(shared_eng, stop, coord_sink, cfg.peer_port, cfg.dht_enabled)
+        std.sync.Sink.release(move coord_sink)
+
+        std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+        std.sync.Channel.close(dial_ch)
+
+        let _ = std.tasks.Task.join(move rpc_task)
+        let _ = std.tasks.Task.join(move peer_accept_task)
+        let _ = std.tasks.Task.join(move w0)
+        let _ = std.tasks.Task.join(move w1)
+        let _ = std.tasks.Task.join(move w2)
+        let _ = std.tasks.Task.join(move w3)
+    }
+
+    0u8
+}
+
+priv fn run_dial_worker_loop(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    while !stop_requested(stop) {
+        let job_opt: Option<(i64, bitblood_proto.wire.PeerAddr)> = try {
+            .Some(dial_ch.recv()?)
+        } catch {
+            _ => .None,
+        }
+        let .Some((tid, paddr)) = job_opt else {
+            return
+        }
+        bitblood.peer.run_outbound_peer(engine, tid, paddr, stop)
+    }
+}
+
+priv fn run_coordinator(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    sink: std.sync.Sink<(i64, bitblood_proto.wire.PeerAddr)>,
+    peer_port: u16,
+    dht_enabled: bool,
+) needs { std.sys.Host, http.Client } {
+    let dht_opt: Option<bitblood.dht.DhtNode> = if dht_enabled {
+        try {
+            let n = bitblood.dht.DhtNode.bind(peer_port)?
+            n.bootstrap()
+            .Some(move n)
+        } catch {
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    while !stop_requested(stop) {
+        // 1. Scan watch dir for new .torrent files.
+        let _ = std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.scan_watch_dir()
+        }
+
+        // 2. Collect active torrents needing tracker/DHT discovery or outbound peer connections.
+        let now = bitblood.engine.now_unix_secs()
+        let announce_jobs: Vec<(i64, bitblood_proto.tracker.AnnounceRequest, Vec<str>, bool)> = []
+        let dial_jobs: Vec<(i64, bitblood_proto.wire.PeerAddr)> = []
+
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            for i in 0..eng.torrents.len() {
+                let st_code = eng.torrents[i].status
+                if st_code == bitblood.engine.STATUS_STOPPED {
+                    continue
+                }
+                let tid = eng.torrents[i].id
+                let need_announce = (now - eng.torrents[i].last_announce_s) >= 60
+                if need_announce {
+                    eng.torrents[i].last_announce_s = now
+                    let snap = eng.torrents[i].snapshot()
+                    let req = bitblood_proto.tracker.AnnounceRequest {
+                        info_hash: eng.torrents[i].info_hash,
+                        peer_id: eng.peer_id,
+                        port: eng.config.peer_port,
+                        uploaded: eng.torrents[i].uploaded,
+                        downloaded: eng.torrents[i].downloaded,
+                        left: snap.left_until_done,
+                        numwant: 50u32,
+                        event: bitblood_proto.tracker.AnnounceEvent.None,
+                    }
+                    announce_jobs.push((tid, move req, eng.torrents[i].trackers.clone(), eng.torrents[i].is_private))
+                }
+
+                if !eng.torrents[i].finalized {
+                    let cap = eng.config.peer_limit_per_torrent
+                    let cur = eng.torrents[i].connected_peers.len()
+                    let budget = if cap > cur { std.num.min(cap - cur, 8) } else { 0 }
+                    let picked: u64 = 0
+                    for pi in 0..eng.torrents[i].known_peers.len() {
+                        if picked >= budget { break }
+                        let paddr = eng.torrents[i].known_peers[pi]
+                        if !eng.torrents[i].connected_peers.contains(paddr) {
+                            dial_jobs.push((tid, paddr))
+                            picked += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Run tracker announces + DHT peer lookups outside the engine mutex.
+        for ji in 0..announce_jobs.len() {
+            if stop_requested(stop) {
+                break
+            }
+            let (tid, req, trackers, is_private) = announce_jobs[ji]
+            let discovered: Vec<bitblood_proto.wire.PeerAddr> = []
+            for ti in 0..trackers.len() {
+                let resp_opt: Option<bitblood_proto.tracker.AnnounceResponse> = try {
+                    .Some(bitblood.tracker.announce(trackers[ti], req, 2000)?)
+                } catch {
+                    _ => .None,
+                }
+                if resp_opt is .Some(resp) {
+                    for pi in 0..resp.peers.len() {
+                        if !discovered.contains(resp.peers[pi]) {
+                            discovered.push(resp.peers[pi])
+                        }
+                    }
+                }
+            }
+            if !is_private {
+                if std.mem.replace(mut dht_opt, Option.None) is .Some(dht) {
+                    let dht_peers = dht.lookup_peers(req.info_hash, peer_port, 300)
+                    for pi in 0..dht_peers.len() {
+                        if !discovered.contains(dht_peers[pi]) {
+                            discovered.push(dht_peers[pi])
+                        }
+                    }
+                    close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
+                }
+            }
+            if discovered.len() > 0 {
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    eng.add_peers(tid, discovered)
+                }
+            }
+        }
+
+        // 4. Enqueue outbound dial jobs to the worker pool (non-blocking).
+        for di in 0..dial_jobs.len() {
+            let job = dial_jobs[di]
+            let _ = sink.try_send(job)
+        }
+
+        // 5. Pump DHT responder briefly between ticks.
+        if std.mem.replace(mut dht_opt, Option.None) is .Some(dht) {
+            let _ = dht.pump_for(500, .None)
+            close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
+        } else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+        }
+    }
+
+    close_dht_opt(move dht_opt)
+}
+
+priv fn close_dht_opt(move dht_opt: Option<bitblood.dht.DhtNode>) needs { std.sys.Net } {
+    if move dht_opt is .Some(n) {
+        bitblood.dht.DhtNode.close(move n)
+    }
+}
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}

@@ -1,0 +1,604 @@
+namespace bitblood_proto.wire
+
+pub const HANDSHAKE_LEN: u64 = 68
+pub const MAX_FRAME_LEN: u32 = 1048576u32 // 1 MiB DoS cap
+pub const METADATA_PIECE_SIZE: u64 = 16384
+pub const LOCAL_EXT_UT_METADATA: u8 = 1u8
+pub const LOCAL_EXT_UT_PEX: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    BadHandshake,
+    FrameTooLarge { len: u32 },
+    InvalidMessageId { id: u8 },
+    InvalidPayload,
+    MetadataHashMismatch,
+}
+
+/// Compact IPv4 peer endpoint shared across trackers, PEX, and DHT.
+@derive(Copy, Eq, Hash, Show)
+pub struct PeerAddr {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+pub fn PeerAddr.to_ip_string(p: PeerAddr) -> str {
+    "${p.ip[0]}.${p.ip[1]}.${p.ip[2]}.${p.ip[3]}"
+}
+
+pub fn PeerAddr.to_addr_string(p: PeerAddr) -> str {
+    "${p.ip[0]}.${p.ip[1]}.${p.ip[2]}.${p.ip[3]}:${p.port}"
+}
+
+pub fn decode_compact_peers_v4(data: [u8]) -> Vec<PeerAddr> {
+    let count = data.len() / 6
+    let out: Vec<PeerAddr> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * 6
+        let port = (data[off + 4].to_u16() << 8u16) | data[off + 5].to_u16()
+        if port > 0u16 {
+            out.push(PeerAddr {
+                ip: [data[off], data[off + 1], data[off + 2], data[off + 3]],
+                port: port,
+            })
+        }
+    }
+    out
+}
+
+pub fn encode_compact_peers_v4(peers: [PeerAddr]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(peers.len() * 6)
+    for i in 0..peers.len() {
+        let p = peers[i]
+        out.push_byte(p.ip[0])
+        out.push_byte(p.ip[1])
+        out.push_byte(p.ip[2])
+        out.push_byte(p.ip[3])
+        out.push_u16_be(p.port)
+    }
+    out.into_vec()
+}
+
+/// BEP 3 68-byte peer handshake.
+@derive(Copy, Eq)
+pub struct Handshake {
+    pub reserved: [u8; 8],
+    pub info_hash: [u8; 20],
+    pub peer_id: [u8; 20],
+}
+
+pub fn Handshake.new(info_hash: [u8; 20], peer_id: [u8; 20], enable_dht: bool) -> Handshake {
+    let reserved: [u8; 8] = [0u8; 8]
+    // BEP 10 extension protocol bit (byte 5, 0x10)
+    reserved[5] = 0x10u8
+    if enable_dht {
+        // BEP 5 DHT bit (byte 7, 0x01)
+        reserved[7] = 0x01u8
+    }
+    Handshake {
+        reserved: reserved,
+        info_hash: info_hash,
+        peer_id: peer_id,
+    }
+}
+
+pub fn Handshake.supports_extensions(h: Handshake) -> bool {
+    (h.reserved[5] & 0x10u8) != 0u8
+}
+
+pub fn Handshake.supports_dht(h: Handshake) -> bool {
+    (h.reserved[7] & 0x01u8) != 0u8
+}
+
+pub fn encode_handshake(h: Handshake) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HANDSHAKE_LEN)
+    out.push_byte(19u8)
+    out.push_str("BitTorrent protocol")
+    out.push_bytes(h.reserved)
+    out.push_bytes(h.info_hash)
+    out.push_bytes(h.peer_id)
+    out.into_vec()
+}
+
+pub fn decode_handshake(raw: [u8]) -> Handshake fails { WireError } {
+    if raw.len() < HANDSHAKE_LEN {
+        fail WireError.BadHandshake
+    }
+    if raw[0] != 19u8 || std.bytes.cmp(raw[1..20], "BitTorrent protocol") != Ordering.Equal {
+        fail WireError.BadHandshake
+    }
+    let reserved: [u8; 8] = [0u8; 8]
+    for i in 0..8 {
+        reserved[i] = raw[20 + i]
+    }
+    let info_hash: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        info_hash[i] = raw[28 + i]
+    }
+    let peer_id: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        peer_id[i] = raw[48 + i]
+    }
+    Handshake {
+        reserved: reserved,
+        info_hash: info_hash,
+        peer_id: peer_id,
+    }
+}
+
+/// BEP 3 + BEP 5 + BEP 10 peer wire messages.
+@derive(Eq, Show)
+pub enum Message {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have { piece: u32 },
+    Bitfield { bytes: Vec<u8> },
+    Request { piece: u32, offset: u32, length: u32 },
+    Piece { piece: u32, offset: u32, data: Vec<u8> },
+    Cancel { piece: u32, offset: u32, length: u32 },
+    Port { port: u16 },
+    Extended { ext_id: u8, payload: Vec<u8> },
+}
+
+pub fn encode_message(msg: Message) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_message_into(msg, mut out)
+    out.into_vec()
+}
+
+pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
+    match msg {
+        Message.KeepAlive => {
+            out.push_u32_be(0u32)
+        },
+        Message.Choke => {
+            out.push_u32_be(1u32)
+            out.push_byte(0u8)
+        },
+        Message.Unchoke => {
+            out.push_u32_be(1u32)
+            out.push_byte(1u8)
+        },
+        Message.Interested => {
+            out.push_u32_be(1u32)
+            out.push_byte(2u8)
+        },
+        Message.NotInterested => {
+            out.push_u32_be(1u32)
+            out.push_byte(3u8)
+        },
+        Message.Have { piece } => {
+            out.push_u32_be(5u32)
+            out.push_byte(4u8)
+            out.push_u32_be(piece)
+        },
+        Message.Bitfield { bytes } => {
+            out.push_u32_be((1 + bytes.len()).to_u32())
+            out.push_byte(5u8)
+            out.push_bytes(bytes)
+        },
+        Message.Request { piece, offset, length } => {
+            out.push_u32_be(13u32)
+            out.push_byte(6u8)
+            out.push_u32_be(piece)
+            out.push_u32_be(offset)
+            out.push_u32_be(length)
+        },
+        Message.Piece { piece, offset, data } => {
+            out.push_u32_be((9 + data.len()).to_u32())
+            out.push_byte(7u8)
+            out.push_u32_be(piece)
+            out.push_u32_be(offset)
+            out.push_bytes(data)
+        },
+        Message.Cancel { piece, offset, length } => {
+            out.push_u32_be(13u32)
+            out.push_byte(8u8)
+            out.push_u32_be(piece)
+            out.push_u32_be(offset)
+            out.push_u32_be(length)
+        },
+        Message.Port { port } => {
+            out.push_u32_be(3u32)
+            out.push_byte(9u8)
+            out.push_u16_be(port)
+        },
+        Message.Extended { ext_id, payload } => {
+            out.push_u32_be((2 + payload.len()).to_u32())
+            out.push_byte(20u8)
+            out.push_byte(ext_id)
+            out.push_bytes(payload)
+        },
+    }
+}
+
+/// Attempt to decode one complete length-prefixed frame from `buf`.
+/// Returns `.None` if `buf` does not yet hold the full frame; otherwise `.Some((msg, bytes_consumed))`.
+pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError } {
+    if buf.len() < 4 {
+        return .None
+    }
+    let frame_len = read_u32_be(buf, 0)
+    if frame_len > MAX_FRAME_LEN {
+        fail WireError.FrameTooLarge { len: frame_len }
+    }
+    let total = 4 + frame_len.to_u64()
+    if buf.len() < total {
+        return .None
+    }
+    if frame_len == 0u32 {
+        return .Some((Message.KeepAlive, 4))
+    }
+    let id = buf[4]
+    let payload = buf[5..total]
+    let msg = match id {
+        0u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            Message.Choke
+        },
+        1u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            Message.Unchoke
+        },
+        2u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            Message.Interested
+        },
+        3u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            Message.NotInterested
+        },
+        4u8 => {
+            if payload.len() != 4 { fail WireError.InvalidPayload }
+            Message.Have { piece: read_u32_be(payload, 0) }
+        },
+        5u8 => Message.Bitfield { bytes: payload.to_vec() },
+        6u8 => {
+            if payload.len() != 12 { fail WireError.InvalidPayload }
+            Message.Request {
+                piece: read_u32_be(payload, 0),
+                offset: read_u32_be(payload, 4),
+                length: read_u32_be(payload, 8),
+            }
+        },
+        7u8 => {
+            if payload.len() < 8 { fail WireError.InvalidPayload }
+            Message.Piece {
+                piece: read_u32_be(payload, 0),
+                offset: read_u32_be(payload, 4),
+                data: payload[8..payload.len()].to_vec(),
+            }
+        },
+        8u8 => {
+            if payload.len() != 12 { fail WireError.InvalidPayload }
+            Message.Cancel {
+                piece: read_u32_be(payload, 0),
+                offset: read_u32_be(payload, 4),
+                length: read_u32_be(payload, 8),
+            }
+        },
+        9u8 => {
+            if payload.len() != 2 { fail WireError.InvalidPayload }
+            Message.Port { port: read_u16_be(payload, 0) }
+        },
+        20u8 => {
+            if payload.len() < 1 { fail WireError.InvalidPayload }
+            Message.Extended {
+                ext_id: payload[0],
+                payload: payload[1..payload.len()].to_vec(),
+            }
+        },
+        _ => fail WireError.InvalidMessageId { id: id },
+    }
+    .Some((msg, total))
+}
+
+// ---------------------------------------------------------------------------
+// BEP 10 Extension Handshake
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ExtensionHandshake {
+    pub ut_metadata_id: Option<u8>,
+    pub ut_pex_id: Option<u8>,
+    pub metadata_size: Option<u64>,
+    pub listen_port: Option<u16>,
+    pub client: Option<str>,
+}
+
+pub fn encode_ext_handshake(
+    listen_port: u16,
+    metadata_size: Option<u64>,
+    allow_pex: bool,
+) -> Vec<u8> {
+    let m_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    m_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("ut_metadata"),
+        value: bitblood_proto.bencode.Value.from_int(LOCAL_EXT_UT_METADATA.to_i64()),
+    })
+    if allow_pex {
+        m_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("ut_pex"),
+            value: bitblood_proto.bencode.Value.from_int(LOCAL_EXT_UT_PEX.to_i64()),
+        })
+    }
+
+    let root: Vec<bitblood_proto.bencode.DictEntry> = []
+    root.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("m"),
+        value: bitblood_proto.bencode.Value.from_dict(move m_entries),
+    })
+    if listen_port > 0u16 {
+        root.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("p"),
+            value: bitblood_proto.bencode.Value.from_int(listen_port.to_i64()),
+        })
+    }
+    root.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("reqq"),
+        value: bitblood_proto.bencode.Value.from_int(250),
+    })
+    root.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("v"),
+        value: bitblood_proto.bencode.Value.from_str("BitBlood 0.1.0"),
+    })
+    if metadata_size is .Some(sz) {
+        root.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("metadata_size"),
+            value: bitblood_proto.bencode.Value.from_int(sz.to_i64()),
+        })
+    }
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root))
+}
+
+pub fn decode_ext_handshake(payload: [u8]) -> ExtensionHandshake fails { WireError } {
+    let val = try {
+        bitblood_proto.bencode.decode(payload)?
+    } catch {
+        _ => fail WireError.InvalidPayload,
+    }
+    let ut_metadata_id: Option<u8> = .None
+    let ut_pex_id: Option<u8> = .None
+    if val.dict_get("m") is .Some(m) {
+        if m.dict_get_int("ut_metadata") is .Some(id) {
+            if id > 0 && id <= 255 {
+                ut_metadata_id = .Some(id.to_u8())
+            }
+        }
+        if m.dict_get_int("ut_pex") is .Some(id) {
+            if id > 0 && id <= 255 {
+                ut_pex_id = .Some(id.to_u8())
+            }
+        }
+    }
+    let metadata_size: Option<u64> = if val.dict_get_int("metadata_size") is .Some(sz) {
+        if sz > 0 { .Some(sz.to_u64()) } else { .None }
+    } else {
+        .None
+    }
+    let listen_port: Option<u16> = if val.dict_get_int("p") is .Some(p) {
+        if p > 0 && p <= 65535 { .Some(p.to_u16()) } else { .None }
+    } else {
+        .None
+    }
+    ExtensionHandshake {
+        ut_metadata_id: ut_metadata_id,
+        ut_pex_id: ut_pex_id,
+        metadata_size: metadata_size,
+        listen_port: listen_port,
+        client: val.dict_get_str_lossy("v"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEP 9 ut_metadata (Magnet Metadata Exchange)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum MetadataMsg {
+    Request { piece: u64 },
+    Data { piece: u64, total_size: u64, payload: Vec<u8> },
+    Reject { piece: u64 },
+}
+
+pub fn encode_metadata_request(piece: u64) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("msg_type"),
+            value: bitblood_proto.bencode.Value.from_int(0),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece"),
+            value: bitblood_proto.bencode.Value.from_int(piece.to_i64()),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+pub fn encode_metadata_data(piece: u64, total_size: u64, raw_piece: [u8]) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("msg_type"),
+            value: bitblood_proto.bencode.Value.from_int(1),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece"),
+            value: bitblood_proto.bencode.Value.from_int(piece.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("total_size"),
+            value: bitblood_proto.bencode.Value.from_int(total_size.to_i64()),
+        },
+    ]
+    let out = std.bytes.Bytes.new()
+    bitblood_proto.bencode.encode_into(bitblood_proto.bencode.Value.from_dict(move entries), mut out)
+    out.push_bytes(raw_piece)
+    out.into_vec()
+}
+
+pub fn encode_metadata_reject(piece: u64) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("msg_type"),
+            value: bitblood_proto.bencode.Value.from_int(2),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece"),
+            value: bitblood_proto.bencode.Value.from_int(piece.to_i64()),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+pub fn decode_metadata_msg(raw: [u8]) -> MetadataMsg fails { WireError } {
+    let (dict, consumed) = try {
+        bitblood_proto.bencode.decode_prefix(raw)?
+    } catch {
+        _ => fail WireError.InvalidPayload,
+    }
+    let msg_type = dict.dict_get_int("msg_type") ?? -1
+    let piece_i = dict.dict_get_int("piece") ?? -1
+    if piece_i < 0 {
+        fail WireError.InvalidPayload
+    }
+    let piece = piece_i.to_u64()
+    if msg_type == 0 {
+        MetadataMsg.Request { piece: piece }
+    } else if msg_type == 1 {
+        let total_i = dict.dict_get_int("total_size") ?? -1
+        if total_i <= 0 {
+            fail WireError.InvalidPayload
+        }
+        MetadataMsg.Data {
+            piece: piece,
+            total_size: total_i.to_u64(),
+            payload: raw[consumed..raw.len()].to_vec(),
+        }
+    } else if msg_type == 2 {
+        MetadataMsg.Reject { piece: piece }
+    } else {
+        fail WireError.InvalidPayload
+    }
+}
+
+/// Assembles BEP 9 `ut_metadata` 16 KiB slices and verifies SHA-1 against the magnet `info_hash`.
+pub struct MetadataAssembler {
+    pub info_hash: [u8; 20],
+    pub total_size: u64,
+    pub piece_count: u64,
+    pub received: Vec<bool>,
+    pub buf: Vec<u8>,
+}
+
+pub fn MetadataAssembler.new(info_hash: [u8; 20], total_size: u64) -> MetadataAssembler {
+    let count = if total_size == 0 {
+        0u64
+    } else {
+        (total_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE
+    }
+    MetadataAssembler {
+        info_hash: info_hash,
+        total_size: total_size,
+        piece_count: count,
+        received: Vec.filled(count, false),
+        buf: Vec.filled(total_size, 0u8),
+    }
+}
+
+pub fn MetadataAssembler.missing_pieces(a: MetadataAssembler) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.received.len() {
+        if !a.received[i] {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn MetadataAssembler.is_complete(a: MetadataAssembler) -> bool {
+    if a.piece_count == 0 {
+        return false
+    }
+    for i in 0..a.received.len() {
+        if !a.received[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Insert one metadata piece. Returns `true` when all pieces are present.
+pub fn MetadataAssembler.put_piece(mut a: MetadataAssembler, piece: u64, data: [u8]) -> bool {
+    if piece >= a.piece_count {
+        return false
+    }
+    let start = piece * METADATA_PIECE_SIZE
+    let want = std.num.min(METADATA_PIECE_SIZE, a.total_size - start)
+    if data.len() != want {
+        return false
+    }
+    for i in 0..want {
+        a.buf[start + i] = data[i]
+    }
+    a.received[piece] = true
+    a.is_complete()
+}
+
+/// Verify assembled metadata SHA-1 matches `info_hash` and return raw `info` dict bytes.
+pub fn MetadataAssembler.finish(a: MetadataAssembler) -> Vec<u8> fails { WireError } {
+    if !a.is_complete() {
+        fail WireError.InvalidPayload
+    }
+    let h = std.crypto.sha1(a.buf)
+    if h != a.info_hash {
+        fail WireError.MetadataHashMismatch
+    }
+    a.buf.clone()
+}
+
+// ---------------------------------------------------------------------------
+// BEP 11 Peer Exchange (ut_pex)
+// ---------------------------------------------------------------------------
+
+pub fn encode_pex(added: [PeerAddr]) -> Vec<u8> {
+    let compact = encode_compact_peers_v4(added)
+    let flags = Vec.filled(added.len(), 0u8)
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added"),
+            value: bitblood_proto.bencode.Value.from_bytes(move compact),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added.f"),
+            value: bitblood_proto.bencode.Value.from_bytes(move flags),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+pub fn decode_pex(payload: [u8]) -> Vec<PeerAddr> fails { WireError } {
+    let val = try {
+        bitblood_proto.bencode.decode(payload)?
+    } catch {
+        _ => fail WireError.InvalidPayload,
+    }
+    if val.dict_get_bytes("added") is .Some(raw) {
+        decode_compact_peers_v4(raw)
+    } else {
+        []
+    }
+}
+
+priv fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}

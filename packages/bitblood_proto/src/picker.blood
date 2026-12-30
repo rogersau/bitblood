@@ -1,0 +1,304 @@
+namespace bitblood_proto.picker
+
+pub const BLOCK_SIZE: u32 = 16384u32
+
+@derive(Copy, Eq, Show)
+pub struct BlockReq {
+    pub piece: u32,
+    pub offset: u32,
+    pub length: u32,
+}
+
+@derive(Eq, Show)
+pub struct PieceProgress {
+    pub piece_len: u32,
+    pub block_count: u32,
+    pub received_count: u32,
+    /// 0 = missing, 1 = requested (in-flight), 2 = received
+    pub blocks: Vec<u8>,
+}
+
+pub fn PieceProgress.new(piece_len: u32) -> PieceProgress {
+    let count = if piece_len == 0u32 {
+        0u32
+    } else {
+        (piece_len + BLOCK_SIZE - 1u32) / BLOCK_SIZE
+    }
+    PieceProgress {
+        piece_len: piece_len,
+        block_count: count,
+        received_count: 0u32,
+        blocks: Vec.filled(count.to_u64(), 0u8),
+    }
+}
+
+pub fn PieceProgress.block_len(p: PieceProgress, block_idx: u32) -> u32 {
+    let offset = block_idx * BLOCK_SIZE
+    if offset >= p.piece_len {
+        return 0u32
+    }
+    let rem = p.piece_len - offset
+    if rem < BLOCK_SIZE { rem } else { BLOCK_SIZE }
+}
+
+/// Rarest-first, partial-priority, endgame-capable piece & block picker.
+pub struct PiecePicker {
+    pub have: bitblood_proto.bitfield.Bitfield,
+    pub availability: Vec<u32>,
+    pub piece_lengths: Vec<u32>,
+    pub in_progress: Map<u32, PieceProgress>,
+    pub sequential: bool,
+}
+
+pub fn PiecePicker.new(
+    total_length: u64,
+    piece_length: u64,
+    move have: bitblood_proto.bitfield.Bitfield,
+) -> PiecePicker {
+    let count = have.piece_count
+    let piece_lengths: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let sz = if total_length == 0 {
+            0u64
+        } else if i + 1 < count {
+            piece_length
+        } else {
+            let rem = total_length % piece_length
+            if rem == 0 { piece_length } else { rem }
+        }
+        piece_lengths.push(sz.to_u32())
+    }
+    PiecePicker {
+        have: move have,
+        availability: Vec.filled(count, 0u32),
+        piece_lengths: move piece_lengths,
+        in_progress: Map.new(),
+        sequential: false,
+    }
+}
+
+pub fn PiecePicker.on_peer_bitfield(mut p: PiecePicker, peer: bitblood_proto.bitfield.Bitfield) {
+    let n = std.num.min(p.availability.len(), peer.piece_count)
+    for i in 0..n {
+        if peer.has(i) {
+            p.availability[i] += 1u32
+        }
+    }
+}
+
+pub fn PiecePicker.on_peer_have(mut p: PiecePicker, piece: u32) {
+    let idx = piece.to_u64()
+    if idx < p.availability.len() {
+        p.availability[idx] += 1u32
+    }
+}
+
+pub fn PiecePicker.on_peer_disconnect(mut p: PiecePicker, peer: bitblood_proto.bitfield.Bitfield) {
+    let n = std.num.min(p.availability.len(), peer.piece_count)
+    for i in 0..n {
+        if peer.has(i) && p.availability[i] > 0u32 {
+            p.availability[i] -= 1u32
+        }
+    }
+}
+
+pub fn PiecePicker.is_complete(p: PiecePicker) -> bool {
+    p.have.is_complete()
+}
+
+pub fn PiecePicker.verified_bytes(p: PiecePicker) -> u64 {
+    let total: u64 = 0
+    for i in 0..p.piece_lengths.len() {
+        if p.have.has(i) {
+            total += p.piece_lengths[i].to_u64()
+        }
+    }
+    total
+}
+
+/// Select up to `max_blocks` blocks that `peer` possesses.
+/// Prioritizes completing in-progress pieces, then rarest-first (or sequential),
+/// and falls back to endgame duplicate requests when all remaining blocks are in-flight.
+pub fn PiecePicker.pick_blocks(
+    mut p: PiecePicker,
+    peer: bitblood_proto.bitfield.Bitfield,
+    max_blocks: u64,
+) -> Vec<BlockReq> {
+    let out: Vec<BlockReq> = []
+    if max_blocks == 0 || p.have.is_complete() {
+        return out
+    }
+
+    // 1. Pull unrequested blocks from already in-progress pieces that this peer has.
+    let active_keys: Vec<u32> = p.in_progress.keys_view().to_vec()
+    for i in 0..active_keys.len() {
+        if out.len() >= max_blocks {
+            return out
+        }
+        let piece_id = active_keys[i]
+        if !peer.has(piece_id.to_u64()) || p.have.has(piece_id.to_u64()) {
+            continue
+        }
+        if p.in_progress.remove(piece_id) is .Some(prog) {
+            let mut_prog = move prog
+            for b_idx in 0..mut_prog.blocks.len() {
+                if out.len() >= max_blocks {
+                    break
+                }
+                if mut_prog.blocks[b_idx] == 0u8 {
+                    mut_prog.blocks[b_idx] = 1u8
+                    let bi = b_idx.to_u32()
+                    out.push(BlockReq {
+                        piece: piece_id,
+                        offset: bi * BLOCK_SIZE,
+                        length: mut_prog.block_len(bi),
+                    })
+                }
+            }
+            p.in_progress.insert(piece_id, move mut_prog)
+        }
+    }
+
+    // 2. Start new pieces: sequential or rarest-first among pieces the peer has.
+    while out.len() < max_blocks {
+        let chosen: Option<u32> = .None
+        let best_avail: u32 = std.u32.MAX
+        for i in 0..p.have.piece_count {
+            let pid = i.to_u32()
+            if p.have.has(i) || !peer.has(i) || p.in_progress.contains(pid) {
+                continue
+            }
+            if p.sequential {
+                chosen = .Some(pid)
+                break
+            }
+            let avail = p.availability[i]
+            if avail < best_avail {
+                best_avail = avail
+                chosen = .Some(pid)
+            }
+        }
+        let .Some(piece_id) = chosen else {
+            break
+        }
+        let prog = PieceProgress.new(p.piece_lengths[piece_id.to_u64()])
+        for b_idx in 0..prog.blocks.len() {
+            if out.len() >= max_blocks {
+                break
+            }
+            prog.blocks[b_idx] = 1u8
+            let bi = b_idx.to_u32()
+            out.push(BlockReq {
+                piece: piece_id,
+                offset: bi * BLOCK_SIZE,
+                length: prog.block_len(bi),
+            })
+        }
+        p.in_progress.insert(piece_id, move prog)
+    }
+
+    // 3. Endgame: if nothing unrequested remains, allow duplicating in-flight blocks.
+    if out.len() < max_blocks {
+        let keys2: Vec<u32> = p.in_progress.keys_view().to_vec()
+        for i in 0..keys2.len() {
+            if out.len() >= max_blocks {
+                break
+            }
+            let piece_id = keys2[i]
+            if !peer.has(piece_id.to_u64()) || p.have.has(piece_id.to_u64()) {
+                continue
+            }
+            if p.in_progress.get_view(piece_id) is .Some(prog) {
+                for b_idx in 0..prog.blocks.len() {
+                    if out.len() >= max_blocks {
+                        break
+                    }
+                    if prog.blocks[b_idx] == 1u8 {
+                        let bi = b_idx.to_u32()
+                        let req = BlockReq {
+                            piece: piece_id,
+                            offset: bi * BLOCK_SIZE,
+                            length: prog.block_len(bi),
+                        }
+                        if !out.contains(req) {
+                            out.push(req)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Record a received block. Returns `true` if all blocks of `piece` are now received
+/// and the piece should be SHA-1 verified.
+pub fn PiecePicker.on_block_received(mut p: PiecePicker, piece: u32, offset: u32, length: u32) -> bool {
+    let idx = piece.to_u64()
+    if idx >= p.have.piece_count || p.have.has(idx) {
+        return false
+    }
+    if (offset % BLOCK_SIZE) != 0u32 {
+        return false
+    }
+    let block_idx = (offset / BLOCK_SIZE).to_u64()
+    let prog = if p.in_progress.remove(piece) is .Some(existing) {
+        move existing
+    } else {
+        PieceProgress.new(p.piece_lengths[idx])
+    }
+    if block_idx >= prog.blocks.len() {
+        p.in_progress.insert(piece, move prog)
+        return false
+    }
+    let expected_len = prog.block_len(block_idx.to_u32())
+    if length != expected_len {
+        p.in_progress.insert(piece, move prog)
+        return false
+    }
+    if prog.blocks[block_idx] != 2u8 {
+        prog.blocks[block_idx] = 2u8
+        prog.received_count += 1u32
+    }
+    let ready = prog.received_count == prog.block_count
+    p.in_progress.insert(piece, move prog)
+    ready
+}
+
+/// Release an in-flight block request (e.g. peer choked or disconnected) back to missing.
+pub fn PiecePicker.release_block(mut p: PiecePicker, req: BlockReq) {
+    if (req.offset % BLOCK_SIZE) != 0u32 {
+        return
+    }
+    let block_idx = (req.offset / BLOCK_SIZE).to_u64()
+    if p.in_progress.remove(req.piece) is .Some(prog) {
+        let mut_prog = move prog
+        if block_idx < mut_prog.blocks.len() && mut_prog.blocks[block_idx] == 1u8 {
+            mut_prog.blocks[block_idx] = 0u8
+        }
+        // Drop empty in_progress entries so rarest-first stays clean.
+        let any_active = for i in 0..mut_prog.blocks.len() {
+            if mut_prog.blocks[i] != 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_active {
+            p.in_progress.insert(req.piece, move mut_prog)
+        }
+    }
+}
+
+/// Mark a piece SHA-1 verified.
+pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
+    let _ = p.have.set(piece.to_u64())
+    let _ = p.in_progress.remove(piece)
+}
+
+/// Reset a piece after SHA-1 verification failure so it will be re-downloaded.
+pub fn PiecePicker.mark_hash_failed(mut p: PiecePicker, piece: u32) {
+    let _ = p.have.clear(piece.to_u64())
+    let _ = p.in_progress.remove(piece)
+}

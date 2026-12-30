@@ -1,0 +1,168 @@
+namespace bitblood.engine_tests
+
+test "Transmission settings.json config loader" {
+    let raw = """
+{
+    "download-dir": "/data/completed",
+    "incomplete-dir": "/data/incomplete",
+    "incomplete-dir-enabled": true,
+    "peer-port": 33022,
+    "rpc-port": 9091,
+    "speed-limit-up": 2500,
+    "speed-limit-up-enabled": true,
+    "dht-enabled": true,
+    "pex-enabled": true,
+    "download-queue-size": 5
+}
+"""
+    let cfg = bitblood.config.DaemonConfig.default()
+    bitblood.config.apply_settings_json_str(mut cfg, raw)
+    assert cfg.download_dir == "/data/completed"
+    assert cfg.incomplete_dir == "/data/incomplete"
+    assert cfg.peer_port == 33022u16
+    assert cfg.rpc_port == 9091u16
+    assert cfg.speed_limit_up_kbps == 2500
+    assert cfg.download_queue_size == 5
+}
+
+test "bsqlite state store persistence and reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_state_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+        }
+        let payload: Vec<u8> = Vec.filled(32768, 0x33u8)
+        let torrent = bitblood_proto.metainfo.build_single_file_torrent("movie.mkv", payload, 16384, .None)
+
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        let res = eng1.add_torrent_bytes(torrent, .None, false, ["movies"])?
+        assert !res.duplicate
+        assert res.name == "movie.mkv"
+
+        // Reload in a brand new EngineState from SQLite!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        assert eng2.torrents[0].name == "movie.mkv"
+        assert eng2.torrents[0].info_hash_hex == res.hash_string
+        assert eng2.torrents[0].labels.len() == 1
+        assert eng2.torrents[0].labels[0] == "movies"
+    }
+}
+
+test "end-to-end loopback TCP BitTorrent seed and download" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_e2e_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Create a 48 KiB test payload (3 pieces x 16 KiB).
+        let buf = std.bytes.Bytes.with_capacity(49152)
+        for i in 0..49152 {
+            buf.push_byte(((i * 73 + 19) % 256).to_u8())
+        }
+        let payload = buf.into_vec()
+        let raw_torrent = bitblood_proto.metainfo.build_single_file_torrent("test-iso.bin", payload, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_torrent)?
+
+        // Setup Seeder with completed file on disk.
+        let seed_done = tmp.join("seed_completed")?
+        std.sys.Fs.make_dir_all(seed_done)?
+        std.sys.Fs.write(std.path.join(seed_done, "test-iso.bin"), payload.clone())?
+
+        let seed_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("seed_cfg")?,
+            download_dir: seed_done,
+            incomplete_dir: tmp.join("seed_inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+        let seeder = bitblood.engine.EngineState.new(seed_cfg, "")
+        let seed_add = seeder.add_torrent_bytes(raw_torrent, .None, false, [])?
+        assert seeder.torrents[0].finalized
+
+        // Setup Leecher with empty directories (incomplete -> completed move enabled!).
+        let leech_done = tmp.join("leech_completed")?
+        let leech_inc = tmp.join("leech_incomplete")?
+        let leech_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("leech_cfg")?,
+            download_dir: leech_done.clone(),
+            incomplete_dir: leech_inc,
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+        let leecher = bitblood.engine.EngineState.new(leech_cfg, "")
+        let leech_add = leecher.add_torrent_bytes(raw_torrent, .None, false, [])?
+        assert !leecher.torrents[0].finalized
+
+        // Bind seeder TCP listener on loopback ephemeral port.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let seed_port = std.sys.Net.local_port(listener)?
+
+        let shared_seeder = std.sync.Shared.new_mutex(move seeder)
+        defer std.sync.Shared.release_mutex(move shared_seeder)
+        let shared_leecher = std.sync.Shared.new_mutex(move leecher)
+        defer std.sync.Shared.release_mutex(move shared_leecher)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let accept_task = fork {
+                let s_eng = shared_seeder.share()
+                defer std.sync.Shared.release_mutex(move s_eng)
+                let s_stop = stop.share()
+                defer std.sync.Shared.release_atomic(move s_stop)
+                let conn = std.sys.Net.accept(listener)?
+                bitblood.peer.run_inbound_peer(move conn, s_eng, s_stop)
+            }
+
+            let peer_task = fork {
+                let l_eng = shared_leecher.share()
+                defer std.sync.Shared.release_mutex(move l_eng)
+                let l_stop = stop.share()
+                defer std.sync.Shared.release_atomic(move l_stop)
+                bitblood.peer.run_outbound_peer(
+                    l_eng,
+                    leech_add.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: seed_port },
+                    l_stop,
+                )
+            }
+
+            // Poll until leecher finalizes all 3 pieces (max 5 seconds).
+            let done = false
+            for _ in 0..100 {
+                done = std.sync.Shared.with_mutex(shared_leecher) { eng =>
+                    eng.torrents[0].finalized
+                }
+                if done {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move accept_task)
+            let _ = std.tasks.Task.join(move peer_task)
+            assert done
+        }
+
+        // Verify the finalized file matches the original payload byte-for-byte!
+        let downloaded = std.sys.Fs.read(std.path.join(leech_done, "test-iso.bin"))?
+        assert downloaded == payload
+        assert std.crypto.sha1(downloaded) == std.crypto.sha1(payload)
+        let _ = seed_add
+        let _ = meta
+    }
+}

@@ -1,0 +1,181 @@
+namespace bitblood.webui
+
+/// Minimal, zero-dependency built-in dark Web UI served at `/` and `/transmission/web/`.
+/// Talks directly to `/transmission/rpc` using the standard Transmission CSRF session handshake.
+pub fn index_html() -> str {
+    r#"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BitBlood</title>
+<style>
+  :root {
+    --bg: #0e0f12; --panel: #16181e; --border: #262934;
+    --text: #e6e8ef; --muted: #8b91a1; --accent: #e13b4b;
+    --ok: #38c172; --warn: #f6ad55; --info: #4da3ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: 0.3px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+  .stats { display: flex; gap: 16px; font-size: 13px; color: var(--muted); }
+  .stats b { color: var(--text); }
+  main { max-width: 1120px; margin: 20px auto; padding: 0 16px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  input[type=text], input[type=file] { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+  input[type=text] { flex: 1; min-width: 240px; }
+  button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 13px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:hover { filter: brightness(1.12); }
+  .list { display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .name { font-weight: 600; font-size: 14px; word-break: break-word; }
+  .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; }
+  .bar { height: 6px; background: #222530; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; background: var(--accent); transition: width 0.25s; }
+  .bar.seed > div { background: var(--ok); }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #232734; color: var(--muted); }
+  .pill.dl { color: var(--info); }
+  .pill.seed { color: var(--ok); }
+  .pill.stop { color: var(--warn); }
+  .actions { display: flex; gap: 6px; }
+  .actions button { padding: 4px 8px; font-size: 12px; }
+  .empty { text-align: center; padding: 48px 16px; color: var(--muted); border: 1px dashed var(--border); border-radius: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>BitBlood <span style="font-weight:400;font-size:12px;color:var(--muted)">Blood BitTorrent Daemon</span></div>
+  <div class="stats" id="stats">Connecting...</div>
+</header>
+<main>
+  <div class="toolbar">
+    <input id="magnet" type="text" placeholder="Paste magnet:?xt=urn:btih:... URI">
+    <input id="dldir" type="text" style="flex:0 1 200px;min-width:140px" placeholder="Download dir (optional)">
+    <button class="primary" onclick="addMagnet()">Add Magnet</button>
+    <input id="file" type="file" accept=".torrent" onchange="addFile(this)">
+    <button onclick="refresh()">Refresh</button>
+  </div>
+  <div id="list" class="list"></div>
+</main>
+<script>
+let sessionId = "";
+const STATUS = {0:"Stopped",1:"CheckWait",2:"Checking",3:"Queued",4:"Downloading",5:"SeedWait",6:"Seeding"};
+
+async function rpc(method, args = {}) {
+  const send = () => fetch("/transmission/rpc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Transmission-Session-Id": sessionId },
+    body: JSON.stringify({ method, arguments: args })
+  });
+  let r = await send();
+  if (r.status === 409) {
+    sessionId = r.headers.get("X-Transmission-Session-Id") || "";
+    r = await send();
+  }
+  return r.json();
+}
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B","KiB","MiB","GiB","TiB"];
+  let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function refresh() {
+  try {
+    const [st, tr] = await Promise.all([
+      rpc("session-stats"),
+      rpc("torrent-get", { fields: ["id","name","status","totalSize","leftUntilDone","percentDone","metadataPercentComplete","rateDownload","rateUpload","uploadedEver","downloadedEver","peersConnected","downloadDir","labels","errorString"] })
+    ]);
+    const sa = st.arguments || {};
+    document.getElementById("stats").innerHTML =
+      `<span>Torrents: <b>${sa.torrentCount || 0}</b></span>` +
+      `<span>Active: <b>${sa.activeTorrentCount || 0}</b></span>` +
+      `<span>Down: <b>${fmtBytes(sa.downloadSpeed || 0)}/s</b></span>` +
+      `<span>Up: <b>${fmtBytes(sa.uploadSpeed || 0)}/s</b></span>`;
+    const items = (tr.arguments && tr.arguments.torrents) || [];
+    const el = document.getElementById("list");
+    if (!items.length) {
+      el.innerHTML = '<div class="empty">No torrents yet. Paste a magnet link, upload a .torrent, or point Sonarr/Radarr at <code>/transmission/rpc</code>.</div>';
+      return;
+    }
+    el.innerHTML = items.map(t => {
+      const pct = Math.round((t.percentDone || 0) * 1000) / 10;
+      const cls = t.status === 6 ? "seed" : (t.status === 4 ? "dl" : "stop");
+      const lbls = (t.labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join(" ");
+      return `<div class="card">
+        <div class="row">
+          <div class="name">${esc(t.name)} <span class="pill ${cls}">${STATUS[t.status] || t.status}</span> ${lbls}</div>
+          <div class="actions">
+            ${t.status === 0
+              ? `<button onclick="act('torrent-start', ${t.id})">Start</button>`
+              : `<button onclick="act('torrent-stop', ${t.id})">Stop</button>`}
+            <button onclick="act('torrent-verify', ${t.id})">Verify</button>
+            <button onclick="rm(${t.id}, false)">Remove</button>
+            <button onclick="rm(${t.id}, true)">Delete Data</button>
+          </div>
+        </div>
+        <div class="bar ${cls}"><div style="width:${pct}%"></div></div>
+        <div class="meta">
+          <span>${pct}% of ${fmtBytes(t.totalSize)}</span>
+          <span>Peers: ${t.peersConnected || 0}</span>
+          <span>Down: ${fmtBytes(t.downloadedEver || 0)}</span>
+          <span>Up: ${fmtBytes(t.uploadedEver || 0)}</span>
+          <span>Dir: ${esc(t.downloadDir)}</span>
+          ${t.errorString ? `<span style="color:var(--accent)">${esc(t.errorString)}</span>` : ""}
+        </div>
+      </div>`;
+    }).join("");
+  } catch (e) {
+    document.getElementById("stats").textContent = "RPC error: " + e;
+  }
+}
+
+async function addMagnet() {
+  const inp = document.getElementById("magnet");
+  const dir = document.getElementById("dldir").value.trim();
+  const uri = inp.value.trim();
+  if (!uri) return;
+  const args = { filename: uri };
+  if (dir) args["download-dir"] = dir;
+  await rpc("torrent-add", args);
+  inp.value = "";
+  refresh();
+}
+
+async function addFile(el) {
+  const f = el.files && el.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  let bin = "";
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin);
+  const dir = document.getElementById("dldir").value.trim();
+  const args = { metainfo: b64 };
+  if (dir) args["download-dir"] = dir;
+  await rpc("torrent-add", args);
+  el.value = "";
+  refresh();
+}
+
+async function act(method, id) { await rpc(method, { ids: [id] }); refresh(); }
+async function rm(id, del) { await rpc("torrent-remove", { ids: [id], "delete-local-data": del }); refresh(); }
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""#
+}

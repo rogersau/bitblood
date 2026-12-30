@@ -1,0 +1,354 @@
+namespace bitblood_proto.metainfo
+
+@derive(Eq, Show)
+pub enum MetainfoError {
+    BadBencode { err: bitblood_proto.bencode.BencodeError },
+    MissingField { name: str },
+    InvalidField { name: str },
+    UnsafePath { segment: str },
+    HashMismatch,
+}
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: Vec<str>,
+    pub length: u64,
+    pub offset: u64,
+}
+
+@derive(Eq)
+pub struct Metainfo {
+    pub info_hash: [u8; 20],
+    pub info_hash_hex: str,
+    pub raw_info: Vec<u8>,
+    pub name: str,
+    pub piece_length: u64,
+    pub pieces: Vec<[u8; 20]>,
+    pub total_length: u64,
+    pub files: Vec<FileEntry>,
+    pub is_multi_file: bool,
+    pub announce: Option<str>,
+    pub announce_list: Vec<Vec<str>>,
+    pub is_private: bool,
+    pub comment: Option<str>,
+    pub created_by: Option<str>,
+    pub creation_date: Option<i64>,
+}
+
+pub fn Metainfo.piece_count(m: Metainfo) -> u64 {
+    m.pieces.len()
+}
+
+pub fn Metainfo.piece_size(m: Metainfo, piece_index: u64) -> u64 {
+    let count = m.pieces.len()
+    if piece_index >= count || m.total_length == 0 {
+        return 0
+    }
+    if piece_index + 1 < count {
+        m.piece_length
+    } else {
+        let rem = m.total_length % m.piece_length
+        if rem == 0 { m.piece_length } else { rem }
+    }
+}
+
+pub fn Metainfo.all_trackers(m: Metainfo) -> Vec<str> {
+    let out: Vec<str> = []
+    for t_idx in 0..m.announce_list.len() {
+        let tier = m.announce_list[t_idx]
+        for u_idx in 0..tier.len() {
+            let u = tier[u_idx]
+            if !out.contains(u) {
+                out.push(u.clone())
+            }
+        }
+    }
+    if m.announce is .Some(a) {
+        if !out.contains(a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_torrent(raw: [u8]) -> Metainfo fails { MetainfoError } {
+    let root = try {
+        bitblood_proto.bencode.decode(raw)?
+    } catch {
+        err => fail MetainfoError.BadBencode { err: err },
+    }
+    let (info_start, info_end) = try {
+        bitblood_proto.bencode.extract_info_span(raw)?
+    } catch {
+        err => fail MetainfoError.BadBencode { err: err },
+    }
+    let raw_info = raw[info_start..info_end]
+    let meta = parse_info_dict(raw_info, .None)?
+
+    let announce = root.dict_get_str("announce")
+    let announce_list: Vec<Vec<str>> = []
+    if root.dict_get("announce-list") is .Some(al_val) {
+        if al_val.as_list_view() is .Some(tiers) {
+            for i in 0..tiers.len() {
+                if tiers[i].as_list_view() is .Some(urls) {
+                    let tier: Vec<str> = []
+                    for j in 0..urls.len() {
+                        if urls[j].as_str() is .Some(u) {
+                            tier.push(u)
+                        }
+                    }
+                    if tier.len() > 0 {
+                        announce_list.push(move tier)
+                    }
+                }
+            }
+        }
+    }
+    let comment = root.dict_get_str_lossy("comment")
+    let created_by = root.dict_get_str_lossy("created by")
+    let creation_date = root.dict_get_int("creation date")
+
+    Metainfo {
+        info_hash: meta.info_hash,
+        info_hash_hex: meta.info_hash_hex,
+        raw_info: meta.raw_info,
+        name: meta.name,
+        piece_length: meta.piece_length,
+        pieces: meta.pieces,
+        total_length: meta.total_length,
+        files: meta.files,
+        is_multi_file: meta.is_multi_file,
+        announce: announce,
+        announce_list: move announce_list,
+        is_private: meta.is_private,
+        comment: comment,
+        created_by: created_by,
+        creation_date: creation_date,
+    }
+}
+
+pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metainfo fails { MetainfoError } {
+    let hash = std.crypto.sha1(raw_info)
+    if expected_hash is .Some(want) {
+        if hash != want {
+            fail MetainfoError.HashMismatch
+        }
+    }
+    let info = try {
+        bitblood_proto.bencode.decode(raw_info)?
+    } catch {
+        err => fail MetainfoError.BadBencode { err: err },
+    }
+    let name_opt = info.dict_get_str_lossy("name.utf-8")
+    let name = if name_opt is .Some(n) {
+        n
+    } else if info.dict_get_str_lossy("name") is .Some(n) {
+        n
+    } else {
+        fail MetainfoError.MissingField { name: "name" }
+    }
+    validate_segment(name)?
+
+    let pl_i64 = info.dict_get_int("piece length") ?? -1
+    if pl_i64 <= 0 {
+        fail MetainfoError.InvalidField { name: "piece length" }
+    }
+    let piece_length = pl_i64.to_u64()
+
+    let pieces_bytes = info.dict_get_bytes("pieces") ?? []
+    if pieces_bytes.len() == 0 || (pieces_bytes.len() % 20) != 0 {
+        fail MetainfoError.InvalidField { name: "pieces" }
+    }
+    let piece_count = pieces_bytes.len() / 20
+    let pieces: Vec<[u8; 20]> = Vec.with_capacity(piece_count)
+    for i in 0..piece_count {
+        let base = i * 20
+        let h: [u8; 20] = [0u8; 20]
+        for j in 0..20 {
+            h[j] = pieces_bytes[base + j]
+        }
+        pieces.push(h)
+    }
+
+    let files: Vec<FileEntry> = []
+    let total_length: u64 = 0
+    let is_multi_file = false
+
+    if info.dict_get("files") is .Some(files_val) {
+        is_multi_file = true
+        let .Some(file_list) = files_val.as_list_view() else {
+            fail MetainfoError.InvalidField { name: "files" }
+        }
+        if file_list.len() == 0 {
+            fail MetainfoError.InvalidField { name: "files" }
+        }
+        for i in 0..file_list.len() {
+            let f = file_list[i]
+            let flen_i64 = f.dict_get_int("length") ?? -1
+            if flen_i64 < 0 {
+                fail MetainfoError.InvalidField { name: "files.length" }
+            }
+            let flen = flen_i64.to_u64()
+            let path_val_opt = f.dict_get("path.utf-8")
+            let path_val = if path_val_opt is .Some(pv) {
+                pv
+            } else if f.dict_get("path") is .Some(pv) {
+                pv
+            } else {
+                fail MetainfoError.MissingField { name: "files.path" }
+            }
+            let .Some(segs) = path_val.as_list_view() else {
+                fail MetainfoError.InvalidField { name: "files.path" }
+            }
+            if segs.len() == 0 {
+                fail MetainfoError.InvalidField { name: "files.path" }
+            }
+            let rel_path: Vec<str> = Vec.with_capacity(segs.len())
+            for s_idx in 0..segs.len() {
+                let seg = segs[s_idx].as_str_lossy() ?? ""
+                validate_segment(seg)?
+                rel_path.push(seg)
+            }
+            files.push(FileEntry {
+                path: move rel_path,
+                length: flen,
+                offset: total_length,
+            })
+            total_length += flen
+        }
+    } else {
+        let len_i64 = info.dict_get_int("length") ?? -1
+        if len_i64 < 0 {
+            fail MetainfoError.MissingField { name: "length" }
+        }
+        total_length = len_i64.to_u64()
+        let p: Vec<str> = []
+        p.push(name.clone())
+        files.push(FileEntry {
+            path: move p,
+            length: total_length,
+            offset: 0,
+        })
+    }
+
+    // Verify piece count matches total_length (allowing 0-byte edge case).
+    if total_length > 0 {
+        let expected_pieces = (total_length + piece_length - 1) / piece_length
+        if expected_pieces != pieces.len() {
+            fail MetainfoError.InvalidField { name: "pieces" }
+        }
+    }
+
+    let is_private = (info.dict_get_int("private") ?? 0) == 1
+    let hex = hash_to_hex(hash)
+
+    Metainfo {
+        info_hash: hash,
+        info_hash_hex: hex,
+        raw_info: raw_info.to_vec(),
+        name: name,
+        piece_length: piece_length,
+        pieces: move pieces,
+        total_length: total_length,
+        files: move files,
+        is_multi_file: is_multi_file,
+        announce: .None,
+        announce_list: [],
+        is_private: is_private,
+        comment: .None,
+        created_by: .None,
+        creation_date: .None,
+    }
+}
+
+pub fn hash_to_hex(hash: [u8; 20]) -> str {
+    std.enc.hex_str(hash)
+}
+
+pub fn hex_to_hash(hex: str) -> [u8; 20] fails { MetainfoError } {
+    if hex.len() != 40 {
+        fail MetainfoError.InvalidField { name: "info_hash" }
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        let hi = hex_nibble(hex.byte(i * 2))?
+        let lo = hex_nibble(hex.byte(i * 2 + 1))?
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> u8 fails { MetainfoError } {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a') + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A') + 10u8
+    } else {
+        fail MetainfoError.InvalidField { name: "hex" }
+    }
+}
+
+priv fn validate_segment(seg: str) fails { MetainfoError } {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("/") || seg.contains("\\") {
+        fail MetainfoError.UnsafePath { segment: seg.clone() }
+    }
+    for i in 0..seg.len() {
+        if seg.byte(i) == 0u8 {
+            fail MetainfoError.UnsafePath { segment: seg.clone() }
+        }
+    }
+}
+
+/// Build a canonical single-file `.torrent` byte buffer (used by tests & torrent creation).
+pub fn build_single_file_torrent(
+    name: str,
+    data: [u8],
+    piece_length: u64,
+    announce: Option<str>,
+) -> Vec<u8> {
+    let pieces_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < data.len() {
+        let end = std.num.min(offset + piece_length, data.len())
+        let h = std.crypto.sha1(data[offset..end])
+        pieces_buf.push_bytes(h)
+        offset = end
+    }
+    if data.len() == 0 {
+        let h = std.crypto.sha1(data)
+        pieces_buf.push_bytes(h)
+    }
+
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("length"),
+        value: bitblood_proto.bencode.Value.from_int(data.len().to_i64()),
+    })
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("name"),
+        value: bitblood_proto.bencode.Value.from_str(name),
+    })
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("piece length"),
+        value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+    })
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("pieces"),
+        value: bitblood_proto.bencode.Value.from_bytes(pieces_buf.into_vec()),
+    })
+
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    if announce is .Some(url) {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("announce"),
+            value: bitblood_proto.bencode.Value.from_str(url),
+        })
+    }
+    root_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("info"),
+        value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+    })
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}

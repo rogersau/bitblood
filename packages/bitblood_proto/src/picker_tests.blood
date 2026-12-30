@@ -1,0 +1,112 @@
+namespace bitblood_proto.picker_tests
+
+test "bitfield set clear spare bits and needed check" {
+    let bf = bitblood_proto.bitfield.Bitfield.new(10)
+    assert bf.bytes.len() == 2
+    assert !bf.is_complete()
+    assert bf.missing_count() == 10
+
+    assert bf.set(0)
+    assert !bf.set(0) // already set
+    assert bf.set(9)
+    assert bf.has(0)
+    assert !bf.has(1)
+    assert bf.has(9)
+    assert bf.have_count == 2
+
+    let parsed = bitblood_proto.bitfield.Bitfield.from_bytes(bf.bytes, 10)?
+    assert parsed == bf
+
+    // Spare trailing bit set must be rejected per BEP 3.
+    let bad: Vec<u8> = [0u8, 0x01u8]
+    let res = try bitblood_proto.bitfield.Bitfield.from_bytes(bad, 10)
+    assert res.is_err()
+
+    let peer = bitblood_proto.bitfield.Bitfield.new(10)
+    let _ = peer.set(3)
+    assert bitblood_proto.bitfield.Bitfield.has_any_needed(peer, bf)
+    assert !bitblood_proto.bitfield.Bitfield.has_any_needed(bf, bitblood_proto.bitfield.Bitfield.full(10))
+}
+
+test "picker rarest-first, partial completion, and endgame" {
+    // 3 pieces of 32 KiB (2 blocks each), total 96 KiB.
+    let have = bitblood_proto.bitfield.Bitfield.new(3)
+    let picker = bitblood_proto.picker.PiecePicker.new(98304, 32768, move have)
+
+    // Peer A has all 3; Peer B has 0 and 2 -> piece 1 is rarest (avail=1).
+    let pa = bitblood_proto.bitfield.Bitfield.full(3)
+    let pb = bitblood_proto.bitfield.Bitfield.new(3)
+    let _ = pb.set(0)
+    let _ = pb.set(2)
+    picker.on_peer_bitfield(pa)
+    picker.on_peer_bitfield(pb)
+
+    let reqs = picker.pick_blocks(pa, 2)
+    assert reqs.len() == 2
+    assert reqs[0].piece == 1u32
+    assert reqs[0].offset == 0u32
+    assert reqs[0].length == 16384u32
+    assert reqs[1].piece == 1u32
+    assert reqs[1].offset == 16384u32
+    assert reqs[1].length == 16384u32
+
+    // Receive blocks of piece 1 -> signals ready on second block.
+    assert !picker.on_block_received(1u32, 0u32, 16384u32)
+    assert picker.on_block_received(1u32, 16384u32, 16384u32)
+    picker.mark_verified(1u32)
+    assert picker.verified_bytes() == 32768
+
+    // Request remaining 4 blocks (pieces 0 and 2), then verify endgame duplicates them.
+    let rest = picker.pick_blocks(pa, 4)
+    assert rest.len() == 4
+    let eg = picker.pick_blocks(pb, 2)
+    assert eg.len() == 2
+}
+
+test "picker property: complete sequence always finishes with zero missing" {
+    verify.property(seed: 2026, trials: 100) { mut t =>
+        let piece_count = t.uint_span(1, 8)
+        let piece_len: u64 = 32768
+        let tail = t.uint_span(1, piece_len)
+        let total = (piece_count - 1) * piece_len + tail
+
+        let have = bitblood_proto.bitfield.Bitfield.new(piece_count)
+        let picker = bitblood_proto.picker.PiecePicker.new(total, piece_len, move have)
+        let full_peer = bitblood_proto.bitfield.Bitfield.full(piece_count)
+        picker.on_peer_bitfield(full_peer)
+
+        let guard: u64 = 0
+        while !picker.is_complete() && guard < 128 {
+            guard += 1
+            let reqs = picker.pick_blocks(full_peer, 3)
+            if reqs.len() == 0 {
+                break
+            }
+            for i in 0..reqs.len() {
+                let r = reqs[i]
+                if picker.on_block_received(r.piece, r.offset, r.length) {
+                    picker.mark_verified(r.piece)
+                }
+            }
+        }
+        picker.is_complete() && picker.verified_bytes() == total
+    }
+}
+
+test "choker tit-for-tat and optimistic unchoke" {
+    let peers: Vec<bitblood_proto.choker.PeerStats> = [
+        bitblood_proto.choker.PeerStats { peer_id: 1, peer_interested: true, download_rate_bps: 100, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 2, peer_interested: true, download_rate_bps: 500, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 3, peer_interested: true, download_rate_bps: 300, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 4, peer_interested: false, download_rate_bps: 999, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 5, peer_interested: true, download_rate_bps: 50, upload_rate_bps: 0, is_snubbed: false },
+    ]
+    let unchoked0 = bitblood_proto.choker.select_unchoked(peers, 3, false, 0)
+    assert unchoked0.len() == 3
+    assert unchoked0[0] == 2
+    assert unchoked0[1] == 3
+    assert unchoked0[2] == 1
+
+    let unchoked1 = bitblood_proto.choker.select_unchoked(peers, 3, false, 1)
+    assert unchoked1[2] == 5
+}

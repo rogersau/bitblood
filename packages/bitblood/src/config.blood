@@ -1,0 +1,101 @@
+namespace bitblood.config
+
+/// Daemon configuration — compatible with Transmission's `settings.json` keys
+/// so BitBlood can mount an existing `/config` volume directly.
+@derive(Eq, Show)
+pub struct DaemonConfig {
+    pub config_dir: str = "/config",
+    pub download_dir: str = "/data/completed",
+    pub incomplete_dir: str = "/data/incomplete",
+    pub incomplete_dir_enabled: bool = true,
+    pub rename_partial_files: bool = true,
+    pub watch_dir: str = "/data/watch",
+    pub watch_dir_enabled: bool = true,
+    pub peer_port: u16 = 33022u16,
+    pub rpc_port: u16 = 9091u16,
+    pub rpc_bind_address: str = "0.0.0.0",
+    pub rpc_url: str = "/transmission/",
+    pub dht_enabled: bool = true,
+    pub pex_enabled: bool = true,
+    pub download_queue_enabled: bool = true,
+    pub download_queue_size: u64 = 5,
+    pub peer_limit_global: u64 = 240,
+    pub peer_limit_per_torrent: u64 = 60,
+    pub speed_limit_up_kbps: u64 = 2500,
+    pub speed_limit_up_enabled: bool = true,
+    pub speed_limit_down_kbps: u64 = 0,
+    pub speed_limit_down_enabled: bool = false,
+    pub start_added_torrents: bool = true,
+    pub upload_slots_per_torrent: u64 = 14,
+}
+
+pub fn DaemonConfig.default() -> DaemonConfig {
+    DaemonConfig {}
+}
+
+/// Load Transmission-compatible `settings.json` if present, applying any keys found
+/// on top of sensible defaults.
+pub fn load_settings_json(config_dir: str) -> DaemonConfig needs { std.sys.Fs } {
+    let cfg = DaemonConfig.default()
+    cfg.config_dir = config_dir.clone()
+    let path = std.path.join(config_dir, "settings.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return cfg
+    }
+    apply_settings_json_str(mut cfg, raw)
+    cfg
+}
+
+pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(raw)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = root_opt else {
+        return
+    }
+    if json_str(root, "download-dir") is .Some(v) { cfg.download_dir = v }
+    if json_str(root, "incomplete-dir") is .Some(v) { cfg.incomplete_dir = v }
+    if json_bool(root, "incomplete-dir-enabled") is .Some(v) { cfg.incomplete_dir_enabled = v }
+    if json_bool(root, "rename-partial-files") is .Some(v) { cfg.rename_partial_files = v }
+    if json_str(root, "watch-dir") is .Some(v) { cfg.watch_dir = v }
+    if json_bool(root, "watch-dir-enabled") is .Some(v) { cfg.watch_dir_enabled = v }
+    if json_u64(root, "peer-port") is .Some(v) {
+        if v <= 65535 { cfg.peer_port = v.to_u16() }
+    }
+    if json_u64(root, "rpc-port") is .Some(v) {
+        if v <= 65535 { cfg.rpc_port = v.to_u16() }
+    }
+    if json_str(root, "rpc-bind-address") is .Some(v) { cfg.rpc_bind_address = v }
+    if json_str(root, "rpc-url") is .Some(v) { cfg.rpc_url = v }
+    if json_bool(root, "dht-enabled") is .Some(v) { cfg.dht_enabled = v }
+    if json_bool(root, "pex-enabled") is .Some(v) { cfg.pex_enabled = v }
+    if json_bool(root, "download-queue-enabled") is .Some(v) { cfg.download_queue_enabled = v }
+    if json_u64(root, "download-queue-size") is .Some(v) { cfg.download_queue_size = v }
+    if json_u64(root, "peer-limit-global") is .Some(v) { cfg.peer_limit_global = v }
+    if json_u64(root, "peer-limit-per-torrent") is .Some(v) { cfg.peer_limit_per_torrent = v }
+    if json_u64(root, "speed-limit-up") is .Some(v) { cfg.speed_limit_up_kbps = v }
+    if json_bool(root, "speed-limit-up-enabled") is .Some(v) { cfg.speed_limit_up_enabled = v }
+    if json_u64(root, "speed-limit-down") is .Some(v) { cfg.speed_limit_down_kbps = v }
+    if json_bool(root, "speed-limit-down-enabled") is .Some(v) { cfg.speed_limit_down_enabled = v }
+    if json_bool(root, "start-added-torrents") is .Some(v) { cfg.start_added_torrents = v }
+    if json_u64(root, "upload-slots-per-torrent") is .Some(v) { cfg.upload_slots_per_torrent = v }
+}
+
+priv fn json_str(root: std.json.Value, key: str) -> Option<str> {
+    if root.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn json_bool(root: std.json.Value, key: str) -> Option<bool> {
+    if root.get_view(key) is .Some(v) { v.as_bool() } else { .None }
+}
+
+priv fn json_u64(root: std.json.Value, key: str) -> Option<u64> {
+    if root.get_view(key) is .Some(v) { v.as_u64() } else { .None }
+}

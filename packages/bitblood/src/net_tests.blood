@@ -1,0 +1,42 @@
+namespace bitblood.net_tests
+
+test "DHT two-node loopback ping, announce_peer, and get_peers" {
+    provide { std.sys.Host } {
+        let node_a = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_a)
+
+        let node_b = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_b)
+
+        // Seed node_b into node_a's routing table.
+        let b_peer = bitblood_proto.wire.PeerAddr {
+            ip: [127u8, 0u8, 0u8, 1u8],
+            port: node_b.port,
+        }
+        let _ = node_a.table.insert(bitblood_proto.dht.CompactNode {
+            id: node_b.table.self_id,
+            addr: b_peer,
+        })
+
+        // Pre-store a peer on node_b for a target info_hash.
+        let ih: [u8; 20] = [0x99u8; 20]
+        let ih_hex = bitblood_proto.metainfo.hash_to_hex(ih)
+        let target_peer = bitblood_proto.wire.PeerAddr {
+            ip: [192u8, 168u8, 88u8, 9u8],
+            port: 33022u16,
+        }
+        node_b.peer_store.insert(ih_hex, [target_peer])
+
+        // node_a sends get_peers to node_b.
+        let pkt = bitblood_proto.dht.encode_get_peers(b"t1", node_a.table.self_id, ih)
+        let _ = std.sys.Net.send_to(node_a.sock, std.sys.SocketAddr.localhost(node_b.port), pkt)?
+
+        // node_b pumps and replies with values.
+        let _ = node_b.pump_for(100, .None)
+
+        // node_a pumps and discovers target_peer!
+        let found = node_a.pump_for(100, .None)
+        assert found.len() == 1
+        assert found[0] == target_peer
+    }
+}

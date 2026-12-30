@@ -1,0 +1,102 @@
+namespace bitblood_proto.tracker_dht_tests
+
+test "HTTP and UDP tracker encode/decode roundtrip" {
+    let req = bitblood_proto.tracker.AnnounceRequest {
+        info_hash: [0xABu8; 20],
+        peer_id: [0x2Du8; 20],
+        port: 33022u16,
+        uploaded: 100,
+        downloaded: 200,
+        left: 300,
+        numwant: 50u32,
+        event: bitblood_proto.tracker.AnnounceEvent.Started,
+    }
+    let url = bitblood_proto.tracker.build_http_announce_url("http://t.example:6969/announce", req)
+    assert url.contains("compact=1")
+    assert url.contains("port=33022")
+    assert url.contains("event=started")
+
+    let peer = bitblood_proto.wire.PeerAddr { ip: [192u8, 168u8, 88u8, 9u8], port: 33022u16 }
+    let compact_peers = bitblood_proto.wire.encode_compact_peers_v4([peer])
+    let resp_val = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("complete"), value: bitblood_proto.bencode.Value.from_int(12) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("incomplete"), value: bitblood_proto.bencode.Value.from_int(3) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("interval"), value: bitblood_proto.bencode.Value.from_int(900) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers"), value: bitblood_proto.bencode.Value.from_bytes(move compact_peers) },
+    ])
+    let parsed = bitblood_proto.tracker.parse_http_announce_response(bitblood_proto.bencode.encode(resp_val))?
+    assert parsed.interval == 900
+    assert parsed.complete == 12u32
+    assert parsed.incomplete == 3u32
+    assert parsed.peers.len() == 1
+    assert parsed.peers[0] == peer
+
+    // UDP tracker URL & packets.
+    let (host, port) = bitblood_proto.tracker.parse_udp_tracker_url("udp://tracker.opentrackr.org:1337/announce")?
+    assert host == "tracker.opentrackr.org"
+    assert port == 1337u16
+
+    let conn_pkt = bitblood_proto.tracker.encode_udp_connect(0x12345678u32)
+    assert conn_pkt.len() == 16
+    let ann_pkt = bitblood_proto.tracker.encode_udp_announce(0xCAFEBABEu64, 0x12345678u32, 7u32, req)
+    assert ann_pkt.len() == 98
+
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_be(1u32)
+    reply.push_u32_be(0x12345678u32)
+    reply.push_u32_be(600u32)
+    reply.push_u32_be(4u32)
+    reply.push_u32_be(9u32)
+    reply.push_bytes(bitblood_proto.wire.encode_compact_peers_v4([peer]))
+    let udp_resp = bitblood_proto.tracker.decode_udp_announce(reply.into_vec(), 0x12345678u32)?
+    assert udp_resp.interval == 600
+    assert udp_resp.complete == 9u32
+    assert udp_resp.incomplete == 4u32
+    assert udp_resp.peers[0] == peer
+}
+
+test "DHT KRPC codec and Kademlia routing table" {
+    let self_id: [u8; 20] = [0u8; 20]
+    let n1_id: [u8; 20] = [0u8; 20]
+    n1_id[19] = 0x01u8 // closest
+    let n2_id: [u8; 20] = [0u8; 20]
+    n2_id[0] = 0x80u8  // farthest
+
+    let rt = bitblood_proto.dht.RoutingTable.new(self_id)
+    let c1 = bitblood_proto.dht.CompactNode {
+        id: n1_id,
+        addr: bitblood_proto.wire.PeerAddr { ip: [1u8, 2u8, 3u8, 4u8], port: 6881u16 },
+    }
+    let c2 = bitblood_proto.dht.CompactNode {
+        id: n2_id,
+        addr: bitblood_proto.wire.PeerAddr { ip: [5u8, 6u8, 7u8, 8u8], port: 6882u16 },
+    }
+    assert rt.insert(c2)
+    assert rt.insert(c1)
+    assert rt.node_count() == 2
+
+    let closest = rt.closest(self_id, 2)
+    assert closest.len() == 2
+    assert closest[0].id == n1_id
+    assert closest[1].id == n2_id
+
+    let gp = bitblood_proto.dht.encode_get_peers(b"aa", self_id, n1_id)
+    let dec = bitblood_proto.dht.decode_packet(gp)?
+    if dec is bitblood_proto.dht.DhtPacket.Query { method, info_hash, .. } {
+        assert method == "get_peers"
+        assert info_hash == .Some(n1_id)
+    } else {
+        assert false
+    }
+
+    let reply = bitblood_proto.dht.encode_nodes_reply(b"aa", n2_id, [c1], .Some(std.bytes.of_str("tok")))
+    let dec_r = bitblood_proto.dht.decode_packet(reply)?
+    if dec_r is bitblood_proto.dht.DhtPacket.Response { sender_id, nodes, token, .. } {
+        assert sender_id == n2_id
+        assert nodes.len() == 1
+        assert nodes[0] == c1
+        assert token == .Some(std.bytes.of_str("tok"))
+    } else {
+        assert false
+    }
+}

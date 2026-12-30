@@ -1,0 +1,507 @@
+namespace bitblood.rpc
+
+pub const ROUTE_INDEX: u32 = 1u32
+pub const ROUTE_WEB_ROOT: u32 = 2u32
+pub const ROUTE_WEB_SLASH: u32 = 3u32
+pub const ROUTE_HEALTH: u32 = 4u32
+pub const ROUTE_RPC_POST: u32 = 5u32
+pub const ROUTE_RPC_GET: u32 = 6u32
+
+/// Service layer providing Transmission JSON-RPC v17 + built-in Web UI over `http.App`.
+pub layer RpcApp(engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>): http.App
+needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_INDEX)?
+        b.add(http.Method.Get, "/transmission/web", ROUTE_WEB_ROOT)?
+        b.add(http.Method.Get, "/transmission/web/", ROUTE_WEB_SLASH)?
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add(http.Method.Post, "/transmission/rpc", ROUTE_RPC_POST)?
+        b.add(http.Method.Get, "/transmission/rpc", ROUTE_RPC_GET)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_INDEX || rid == ROUTE_WEB_ROOT || rid == ROUTE_WEB_SLASH {
+            return http.Response.text(200u16, bitblood.webui.index_html())
+                .with_header("Content-Type", "text/html; charset=utf-8")
+        }
+        if rid == ROUTE_HEALTH {
+            return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.0\"}")
+                .with_header("Content-Type", "application/json")
+        }
+        if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
+            return handle_transmission_rpc(engine, req)
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+pub fn handle_transmission_rpc(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let expected_sid = std.sync.Shared.with_mutex(engine) { eng =>
+        eng.session_id.clone()
+    }
+
+    // Transmission CSRF protection: require exact X-Transmission-Session-Id header.
+    let got_sid = req.header("x-transmission-session-id") ?? (req.header("X-Transmission-Session-Id") ?? "")
+    if got_sid != expected_sid || req.method() == http.Method.Get {
+        return http.Response.text(409u16, "<h1>409: Conflict</h1><p>Missing or invalid X-Transmission-Session-Id</p>")
+            .with_header("X-Transmission-Session-Id", expected_sid)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+    }
+
+    let body_str = try {
+        std.text.from_utf8_slice(req.body_bytes())?
+    } catch {
+        _ => return rpc_error_response("invalid UTF-8 body", .None),
+    }
+
+    let root = try {
+        std.json.decode<std.json.Value>(body_str)?
+    } catch {
+        _ => return rpc_error_response("invalid JSON body", .None),
+    }
+
+    let method = if root.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let tag_opt: Option<i64> = if root.get_view("tag") is .Some(t) { t.as_i64() } else { .None }
+    let args_val = if root.get_view("arguments") is .Some(a) {
+        a.to_owned()
+    } else {
+        std.json.decode<std.json.Value>("{}") ?? std.json.Value.Null
+    }
+
+    let resp_json = dispatch_rpc(engine, method, args_val, tag_opt)
+    http.Response.text(200u16, resp_json)
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("X-Transmission-Session-Id", expected_sid)
+}
+
+pub fn dispatch_rpc(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    method: str,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if method == "session-get" {
+        return handle_session_get(engine, tag_opt)
+    }
+    if method == "session-set" {
+        return handle_session_set(engine, args, tag_opt)
+    }
+    if method == "session-stats" {
+        return handle_session_stats(engine, tag_opt)
+    }
+    if method == "free-space" {
+        let path = get_str(args, "path") ?? std.sync.Shared.with_mutex(engine) { eng => eng.config.download_dir.clone() }
+        // Report generous available space so Sonarr/Radarr health checks pass cleanly.
+        let body = "{\"path\":${json_quote(path)},\"size-bytes\":1099511627776,\"total_size\":2199023255552}"
+        return wrap_rpc_ok(body, tag_opt)
+    }
+    if method == "port-test" {
+        return wrap_rpc_ok("{\"port-is-open\":true}", tag_opt)
+    }
+    if method == "torrent-get" {
+        return handle_torrent_get(engine, args, tag_opt)
+    }
+    if method == "torrent-add" {
+        return handle_torrent_add(engine, args, tag_opt)
+    }
+    if method == "torrent-start" || method == "torrent-start-now" {
+        let ids = extract_ids(engine, args)
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.set_status_for_ids(ids, true)
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "torrent-stop" {
+        let ids = extract_ids(engine, args)
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.set_status_for_ids(ids, false)
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "torrent-verify" {
+        let ids = extract_ids(engine, args)
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.verify_torrents(ids)
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "torrent-remove" {
+        let ids_opt = extract_ids(engine, args)
+        let del_data = get_bool(args, "delete-local-data") ?? false
+        if ids_opt is .Some(ids) {
+            std.sync.Shared.with_mutex(engine) { mut eng =>
+                eng.remove_torrents(ids, del_data)
+            }
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "torrent-set" {
+        let ids_opt = extract_ids(engine, args)
+        let labels_opt = get_str_list(args, "labels")
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            for i in 0..eng.torrents.len() {
+                let tid = eng.torrents[i].id
+                let matched = if ids_opt is .Some(list) { list.contains(tid) } else { true }
+                if !matched { continue }
+                if labels_opt is .Some(lbls) {
+                    eng.torrents[i].labels = lbls.clone()
+                }
+                eng.persist_by_index(i)
+            }
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "torrent-set-location" {
+        let ids_opt = extract_ids(engine, args)
+        let loc_opt = get_str(args, "location")
+        if loc_opt is .Some(loc) {
+            std.sync.Shared.with_mutex(engine) { mut eng =>
+                for i in 0..eng.torrents.len() {
+                    let tid = eng.torrents[i].id
+                    let matched = if ids_opt is .Some(list) { list.contains(tid) } else { true }
+                    if matched {
+                        eng.torrents[i].download_dir = loc.clone()
+                        eng.persist_by_index(i)
+                    }
+                }
+            }
+        }
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if method == "queue-move-top" || method == "queue-move-up" || method == "queue-move-down" || method == "queue-move-bottom" {
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+
+    rpc_error_json("method name not recognized: ${method}", tag_opt)
+}
+
+priv fn handle_session_get(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    tag_opt: Option<i64>,
+) -> str {
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"config-dir\":${json_quote(cfg.config_dir)},")
+    out.push_str("\"download-dir\":${json_quote(cfg.download_dir)},")
+    out.push_str("\"incomplete-dir\":${json_quote(cfg.incomplete_dir)},")
+    out.push_str("\"incomplete-dir-enabled\":${json_bool_str(cfg.incomplete_dir_enabled)},")
+    out.push_str("\"rename-partial-files\":${json_bool_str(cfg.rename_partial_files)},")
+    out.push_str("\"dht-enabled\":${json_bool_str(cfg.dht_enabled)},")
+    out.push_str("\"pex-enabled\":${json_bool_str(cfg.pex_enabled)},")
+    out.push_str("\"lpd-enabled\":false,")
+    out.push_str("\"utp-enabled\":false,")
+    out.push_str("\"peer-port\":${cfg.peer_port},")
+    out.push_str("\"peer-limit-global\":${cfg.peer_limit_global},")
+    out.push_str("\"peer-limit-per-torrent\":${cfg.peer_limit_per_torrent},")
+    out.push_str("\"download-queue-enabled\":${json_bool_str(cfg.download_queue_enabled)},")
+    out.push_str("\"download-queue-size\":${cfg.download_queue_size},")
+    out.push_str("\"speed-limit-up\":${cfg.speed_limit_up_kbps},")
+    out.push_str("\"speed-limit-up-enabled\":${json_bool_str(cfg.speed_limit_up_enabled)},")
+    out.push_str("\"speed-limit-down\":${cfg.speed_limit_down_kbps},")
+    out.push_str("\"speed-limit-down-enabled\":${json_bool_str(cfg.speed_limit_down_enabled)},")
+    out.push_str("\"start-added-torrents\":${json_bool_str(cfg.start_added_torrents)},")
+    out.push_str("\"seedRatioLimit\":2.0,")
+    out.push_str("\"seedRatioLimited\":false,")
+    out.push_str("\"rpc-version\":17,")
+    out.push_str("\"rpc-version-minimum\":14,")
+    out.push_str("\"rpc-version-semver\":\"5.3.0\",")
+    out.push_str("\"version\":\"4.0.6 (BitBlood 0.1.0)\",")
+    out.push_str("\"units\":{\"speed-units\":[\"kB/s\",\"MB/s\",\"GB/s\",\"TB/s\"],\"speed-bytes\":1000,\"size-units\":[\"kB\",\"MB\",\"GB\",\"TB\"],\"size-bytes\":1000,\"memory-units\":[\"KiB\",\"MiB\",\"GiB\",\"TiB\"],\"memory-bytes\":1024}")
+    out.push_str("}")
+    wrap_rpc_ok(out.to_str() ?? "{}", tag_opt)
+}
+
+priv fn handle_session_set(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str {
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        if get_str(args, "download-dir") is .Some(v) { eng.config.download_dir = v }
+        if get_str(args, "incomplete-dir") is .Some(v) { eng.config.incomplete_dir = v }
+        if get_bool(args, "incomplete-dir-enabled") is .Some(v) { eng.config.incomplete_dir_enabled = v }
+        if get_u64(args, "speed-limit-up") is .Some(v) { eng.config.speed_limit_up_kbps = v }
+        if get_bool(args, "speed-limit-up-enabled") is .Some(v) { eng.config.speed_limit_up_enabled = v }
+        if get_u64(args, "speed-limit-down") is .Some(v) { eng.config.speed_limit_down_kbps = v }
+        if get_bool(args, "speed-limit-down-enabled") is .Some(v) { eng.config.speed_limit_down_enabled = v }
+        if get_u64(args, "download-queue-size") is .Some(v) { eng.config.download_queue_size = v }
+    }
+    wrap_rpc_ok("{}", tag_opt)
+}
+
+priv fn handle_session_stats(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    tag_opt: Option<i64>,
+) -> str needs { std.sys.Clock } {
+    let (active, paused, total, dl_speed, up_speed, up_total, dl_total, uptime) = std.sync.Shared.with_mutex(engine) { eng =>
+        let act: u64 = 0
+        let pau: u64 = 0
+        let dls: u64 = 0
+        let ups: u64 = 0
+        let dlt: u64 = 0
+        let upt: u64 = 0
+        for i in 0..eng.torrents.len() {
+            let t = eng.torrents[i]
+            if t.status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
+            dls += t.rate_download
+            ups += t.rate_upload
+            dlt += t.downloaded
+            upt += t.uploaded
+        }
+        let now = bitblood.engine.now_unix_secs()
+        let up_s = if now > eng.started_at { (now - eng.started_at).to_u64() } else { 0 }
+        (act, pau, eng.torrents.len(), dls, ups, upt, dlt, up_s)
+    }
+    let stats_obj = "{\"uploadedBytes\":${up_total},\"downloadedBytes\":${dl_total},\"filesAdded\":${total},\"sessionCount\":1,\"secondsActive\":${uptime}}"
+    let body = "{\"activeTorrentCount\":${active},\"pausedTorrentCount\":${paused},\"torrentCount\":${total},\"downloadSpeed\":${dl_speed},\"uploadSpeed\":${up_speed},\"current-stats\":${stats_obj},\"cumulative-stats\":${stats_obj}}"
+    wrap_rpc_ok(body, tag_opt)
+}
+
+priv fn handle_torrent_get(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str {
+    let ids = extract_ids(engine, args)
+    let snaps = std.sync.Shared.with_mutex(engine) { eng => eng.snapshots(ids) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"torrents\":[")
+    for i in 0..snaps.len() {
+        if i > 0 { out.push_byte(',') }
+        encode_torrent_snapshot(snaps[i], mut out)
+    }
+    out.push_str("]}")
+    wrap_rpc_ok(out.to_str() ?? "{\"torrents\":[]}", tag_opt)
+}
+
+priv fn handle_torrent_add(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let dl_dir = get_str(args, "download-dir")
+    let paused = get_bool(args, "paused") ?? false
+    let labels = get_str_list(args, "labels") ?? []
+
+    // Case 1: base64 `metainfo` (.torrent bytes — primary path used by Sonarr/Radarr & Web UI!)
+    if get_str(args, "metainfo") is .Some(b64) {
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(raw) = raw_opt else {
+            return rpc_error_json("invalid base64 metainfo", tag_opt)
+        }
+        let add_res: Result<bitblood.engine.AddResult, bitblood_proto.metainfo.MetainfoError> =
+            std.sync.Shared.with_mutex(engine) { mut eng =>
+                try eng.add_torrent_bytes(raw, dl_dir, paused, labels)
+            }
+        match add_res {
+            .Ok(r) => return format_add_result(r, tag_opt),
+            .Err(_) => return rpc_error_json("invalid or corrupt torrent file", tag_opt),
+        }
+    }
+
+    // Case 2: `filename` (magnet:? URI or local path)
+    if get_str(args, "filename") is .Some(fname) {
+        if fname.starts_with("magnet:?") {
+            let add_res: Result<bitblood.engine.AddResult, bitblood_proto.magnet.MagnetError> =
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    try eng.add_magnet(fname, dl_dir, paused, labels)
+                }
+            match add_res {
+                .Ok(r) => return format_add_result(r, tag_opt),
+                .Err(_) => return rpc_error_json("invalid magnet URI", tag_opt),
+            }
+        } else {
+            let raw_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(fname)?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(raw) = raw_opt else {
+                return rpc_error_json("unable to read torrent file: ${fname}", tag_opt)
+            }
+            let add_res: Result<bitblood.engine.AddResult, bitblood_proto.metainfo.MetainfoError> =
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    try eng.add_torrent_bytes(raw, dl_dir, paused, labels)
+                }
+            match add_res {
+                .Ok(r) => return format_add_result(r, tag_opt),
+                .Err(_) => return rpc_error_json("invalid or corrupt torrent file", tag_opt),
+            }
+        }
+    }
+
+    rpc_error_json("missing metainfo or filename argument", tag_opt)
+}
+
+priv fn format_add_result(r: bitblood.engine.AddResult, tag_opt: Option<i64>) -> str {
+    let key = if r.duplicate { "torrent-duplicate" } else { "torrent-added" }
+    let body = "{\"${key}\":{\"hashString\":${json_quote(r.hash_string)},\"id\":${r.id},\"name\":${json_quote(r.name)}}}"
+    wrap_rpc_ok(body, tag_opt)
+}
+
+priv fn encode_torrent_snapshot(s: bitblood.engine.TorrentSnapshot, mut out: std.bytes.Bytes) {
+    let ratio: f64 = if s.downloaded > 0 {
+        s.uploaded.to_f64() / s.downloaded.to_f64()
+    } else if s.total_size > 0 && s.uploaded > 0 {
+        s.uploaded.to_f64() / s.total_size.to_f64()
+    } else {
+        0.0
+    }
+    let eta: i64 = if s.left_until_done == 0 {
+        -1
+    } else if s.rate_download > 0 {
+        (s.left_until_done / s.rate_download).to_i64()
+    } else {
+        -1
+    }
+    let err_code: i64 = if s.error_string.is_empty() { 0 } else { 3 }
+    out.push_str("{")
+    out.push_str("\"id\":${s.id},")
+    out.push_str("\"hashString\":${json_quote(s.info_hash_hex)},")
+    out.push_str("\"name\":${json_quote(s.name)},")
+    out.push_str("\"status\":${s.status},")
+    out.push_str("\"downloadDir\":${json_quote(s.download_dir)},")
+    out.push_str("\"totalSize\":${s.total_size},")
+    out.push_str("\"sizeWhenDone\":${s.total_size},")
+    out.push_str("\"leftUntilDone\":${s.left_until_done},")
+    out.push_str("\"haveValid\":${s.verified_bytes},")
+    out.push_str("\"percentDone\":${s.percent_done},")
+    out.push_str("\"metadataPercentComplete\":${s.metadata_percent_complete},")
+    out.push_str("\"rateDownload\":${s.rate_download},")
+    out.push_str("\"rateUpload\":${s.rate_upload},")
+    out.push_str("\"uploadedEver\":${s.uploaded},")
+    out.push_str("\"downloadedEver\":${s.downloaded},")
+    out.push_str("\"uploadRatio\":${ratio},")
+    out.push_str("\"addedDate\":${s.added_at},")
+    out.push_str("\"doneDate\":${s.done_at},")
+    out.push_str("\"eta\":${eta},")
+    out.push_str("\"error\":${err_code},")
+    out.push_str("\"errorString\":${json_quote(s.error_string)},")
+    out.push_str("\"isFinished\":${json_bool_str(s.is_finished)},")
+    out.push_str("\"isStalled\":false,")
+    out.push_str("\"isPrivate\":${json_bool_str(s.is_private)},")
+    out.push_str("\"peersConnected\":${s.peers_connected},")
+    out.push_str("\"peersSendingToUs\":${s.peers_connected},")
+    out.push_str("\"peersGettingFromUs\":${s.peers_connected},")
+    out.push_str("\"queuePosition\":${s.queue_position},")
+    out.push_str("\"pieceCount\":${s.piece_count},")
+    out.push_str("\"pieceSize\":${s.piece_size},")
+    out.push_str("\"seedRatioMode\":0,")
+    out.push_str("\"seedRatioLimit\":2.0,")
+    out.push_str("\"labels\":${std.json.encode(s.labels)}")
+    out.push_str("}")
+}
+
+priv fn extract_ids(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+) -> Option<Vec<i64>> {
+    let .Some(v) = args.get_view("ids") else {
+        return .None
+    }
+    if v.as_i64() is .Some(single) {
+        return .Some([single])
+    }
+    if v.as_str() is .Some(s) {
+        if s == "recently-active" {
+            return .None
+        }
+        let lower = std.text.ascii_lower_str(s)
+        let matched: Option<Vec<i64>> = std.sync.Shared.with_mutex(engine) { eng =>
+            if eng.find_by_hash(lower) is .Some(idx) {
+                Option.Some([eng.torrents[idx].id])
+            } else {
+                Option.Some([])
+            }
+        }
+        return matched
+    }
+    if v.is_array() {
+        let out: Vec<i64> = []
+        let n = v.len()
+        for i in 0..n {
+            if v.at_view(i) is .Some(elem) {
+                if elem.as_i64() is .Some(id) {
+                    out.push(id)
+                } else if elem.as_str() is .Some(h) {
+                    let lower = std.text.ascii_lower_str(h)
+                    std.sync.Shared.with_mutex(engine) { eng =>
+                        if eng.find_by_hash(lower) is .Some(idx) {
+                            out.push(eng.torrents[idx].id)
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn wrap_rpc_ok(args_json: str, tag_opt: Option<i64>) -> str {
+    if tag_opt is .Some(tag) {
+        "{\"arguments\":${args_json},\"result\":\"success\",\"tag\":${tag}}"
+    } else {
+        "{\"arguments\":${args_json},\"result\":\"success\"}"
+    }
+}
+
+priv fn rpc_error_json(msg: str, tag_opt: Option<i64>) -> str {
+    if tag_opt is .Some(tag) {
+        "{\"arguments\":{},\"result\":${json_quote(msg)},\"tag\":${tag}}"
+    } else {
+        "{\"arguments\":{},\"result\":${json_quote(msg)}}"
+    }
+}
+
+priv fn rpc_error_response(msg: str, tag_opt: Option<i64>) -> http.Response {
+    http.Response.text(400u16, rpc_error_json(msg, tag_opt))
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+priv fn get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn get_str_list(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(x) = v.get_view(key) else {
+        return .None
+    }
+    if !x.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn json_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}

@@ -1,0 +1,71 @@
+namespace bitblood_proto.choker
+
+/// Peer throughput snapshot for BEP 3 tit-for-tat + optimistic unchoking.
+@derive(Copy, Eq, Show)
+pub struct PeerStats {
+    pub peer_id: u64,
+    pub peer_interested: bool,
+    pub download_rate_bps: u64,
+    pub upload_rate_bps: u64,
+    pub is_snubbed: bool,
+}
+
+/// Selects up to `max_slots` peers to unchoke.
+/// Reserves 1 slot for an optimistic unchoke (rotated by `optimistic_round`)
+/// and fills remaining slots by highest rate (download rate when leeching, upload rate when seeding).
+pub fn select_unchoked(
+    peers: [PeerStats],
+    max_slots: u64,
+    is_seeding: bool,
+    optimistic_round: u64,
+) -> Vec<u64> {
+    if max_slots == 0 || peers.len() == 0 {
+        return []
+    }
+    let interested: Vec<PeerStats> = []
+    for i in 0..peers.len() {
+        if peers[i].peer_interested {
+            interested.push(peers[i])
+        }
+    }
+    if interested.len() == 0 {
+        return []
+    }
+
+    // Sort descending by relevant rate, tie-breaking by peer_id for determinism.
+    interested.sort_by { a, b =>
+        let ra = if is_seeding { a.upload_rate_bps } else { a.download_rate_bps }
+        let rb = if is_seeding { b.upload_rate_bps } else { b.download_rate_bps }
+        if ra > rb {
+            Ordering.Less
+        } else if ra < rb {
+            Ordering.Greater
+        } else if a.peer_id < b.peer_id {
+            Ordering.Less
+        } else if a.peer_id > b.peer_id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let regular_slots = if max_slots > 1 && interested.len() > max_slots {
+        max_slots - 1
+    } else {
+        std.num.min(max_slots, interested.len())
+    }
+
+    let chosen: Vec<u64> = Vec.with_capacity(std.num.min(max_slots, interested.len()))
+    for i in 0..regular_slots {
+        chosen.push(interested[i].peer_id)
+    }
+
+    // Optimistic unchoke from remaining interested peers.
+    if chosen.len() < max_slots && interested.len() > regular_slots {
+        let rem = interested.len() - regular_slots
+        let pick_idx = regular_slots + (optimistic_round % rem)
+        chosen.push(interested[pick_idx].peer_id)
+    }
+
+    chosen
+}

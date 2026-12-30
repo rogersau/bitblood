@@ -1,0 +1,635 @@
+namespace bitblood.engine
+
+pub const STATUS_STOPPED: i64 = 0
+pub const STATUS_CHECK_WAIT: i64 = 1
+pub const STATUS_CHECK: i64 = 2
+pub const STATUS_DOWNLOAD_WAIT: i64 = 3
+pub const STATUS_DOWNLOAD: i64 = 4
+pub const STATUS_SEED_WAIT: i64 = 5
+pub const STATUS_SEED: i64 = 6
+
+pub struct TorrentState {
+    pub id: i64,
+    pub info_hash: [u8; 20],
+    pub info_hash_hex: str,
+    pub name: str,
+    pub status: i64,
+    pub download_dir: str,
+    pub meta: Option<bitblood_proto.metainfo.Metainfo>,
+    pub picker: Option<bitblood_proto.picker.PiecePicker>,
+    pub metadata_asm: Option<bitblood_proto.wire.MetadataAssembler>,
+    pub trackers: Vec<str>,
+    pub labels: Vec<str>,
+    pub known_peers: Vec<bitblood_proto.wire.PeerAddr>,
+    pub connected_peers: Vec<bitblood_proto.wire.PeerAddr>,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub rate_download: u64,
+    pub rate_upload: u64,
+    pub added_at: i64,
+    pub done_at: i64,
+    pub queue_position: i64,
+    pub is_private: bool,
+    pub error_string: str,
+    pub finalized: bool,
+    pub last_announce_s: i64,
+}
+
+/// Lightweight read-only snapshot used by Transmission RPC & Web UI without holding the engine lock.
+pub struct TorrentSnapshot {
+    pub id: i64,
+    pub info_hash_hex: str,
+    pub name: str,
+    pub status: i64,
+    pub download_dir: str,
+    pub total_size: u64,
+    pub left_until_done: u64,
+    pub verified_bytes: u64,
+    pub percent_done: f64,
+    pub metadata_percent_complete: f64,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub rate_download: u64,
+    pub rate_upload: u64,
+    pub peers_connected: u64,
+    pub peers_known: u64,
+    pub added_at: i64,
+    pub done_at: i64,
+    pub queue_position: i64,
+    pub is_finished: bool,
+    pub is_private: bool,
+    pub labels: Vec<str>,
+    pub trackers: Vec<str>,
+    pub error_string: str,
+    pub piece_count: u64,
+    pub piece_size: u64,
+}
+
+pub struct AddResult {
+    pub id: i64,
+    pub name: str,
+    pub hash_string: str,
+    pub duplicate: bool,
+}
+
+pub struct EngineState {
+    pub config: bitblood.config.DaemonConfig,
+    pub db_path: str,
+    pub peer_id: [u8; 20],
+    pub next_id: i64,
+    pub session_id: str,
+    pub started_at: i64,
+    pub torrents: Vec<TorrentState>,
+}
+
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+pub fn EngineState.new(
+    cfg: bitblood.config.DaemonConfig,
+    db_path: str,
+) -> EngineState needs { std.sys.Random, std.sys.Clock } {
+    let pid = bitblood.tracker.generate_peer_id()
+    let sid_raw = try {
+        std.sys.Random.bytes(24)?
+    } catch {
+        _ => Vec.filled(24, 0x42u8),
+    }
+    EngineState {
+        config: cfg.clone(),
+        db_path: db_path.clone(),
+        peer_id: pid,
+        next_id: 1,
+        session_id: std.enc.hex_str(sid_raw),
+        started_at: now_unix_secs(),
+        torrents: [],
+    }
+}
+
+pub fn TorrentState.active_dir(t: TorrentState, cfg: bitblood.config.DaemonConfig) -> (str, bool) {
+    if t.finalized {
+        (t.download_dir.clone(), false)
+    } else if cfg.incomplete_dir_enabled {
+        (cfg.incomplete_dir.clone(), cfg.rename_partial_files)
+    } else {
+        (t.download_dir.clone(), cfg.rename_partial_files)
+    }
+}
+
+pub fn TorrentState.to_saved(t: TorrentState) -> bitblood.state.SavedTorrent {
+    let raw_info: Vec<u8> = if t.meta is .Some(m) { m.raw_info.clone() } else { [] }
+    let bf: Vec<u8> = if t.picker is .Some(p) { p.have.bytes.clone() } else { [] }
+    let total_size: i64 = if t.meta is .Some(m) { m.total_length.to_i64() } else { 0 }
+    bitblood.state.SavedTorrent {
+        id: t.id,
+        info_hash_hex: t.info_hash_hex.clone(),
+        name: t.name.clone(),
+        status: t.status,
+        download_dir: t.download_dir.clone(),
+        raw_info: move raw_info,
+        trackers: t.trackers.clone(),
+        labels: t.labels.clone(),
+        bitfield: move bf,
+        total_size: total_size,
+        uploaded: t.uploaded.to_i64(),
+        downloaded: t.downloaded.to_i64(),
+        added_at: t.added_at,
+        done_at: t.done_at,
+        queue_position: t.queue_position,
+        is_private: t.is_private,
+        error_string: t.error_string.clone(),
+    }
+}
+
+pub fn TorrentState.snapshot(t: TorrentState) -> TorrentSnapshot {
+    let total_size: u64 = if t.meta is .Some(m) { m.total_length } else { 0 }
+    let verified: u64 = if t.picker is .Some(p) { p.verified_bytes() } else { 0 }
+    let left: u64 = if total_size >= verified { total_size - verified } else { 0 }
+    let pct: f64 = if t.meta.is_none() {
+        0.0
+    } else if total_size == 0 {
+        1.0
+    } else {
+        verified.to_f64() / total_size.to_f64()
+    }
+    let meta_pct: f64 = if t.meta.is_some() { 1.0 } else { 0.0 }
+    let piece_count: u64 = if t.meta is .Some(m) { m.piece_count() } else { 0 }
+    let piece_size: u64 = if t.meta is .Some(m) { m.piece_length } else { 0 }
+    TorrentSnapshot {
+        id: t.id,
+        info_hash_hex: t.info_hash_hex.clone(),
+        name: t.name.clone(),
+        status: t.status,
+        download_dir: t.download_dir.clone(),
+        total_size: total_size,
+        left_until_done: left,
+        verified_bytes: verified,
+        percent_done: pct,
+        metadata_percent_complete: meta_pct,
+        uploaded: t.uploaded,
+        downloaded: t.downloaded,
+        rate_download: t.rate_download,
+        rate_upload: t.rate_upload,
+        peers_connected: t.connected_peers.len(),
+        peers_known: t.known_peers.len(),
+        added_at: t.added_at,
+        done_at: t.done_at,
+        queue_position: t.queue_position,
+        is_finished: t.finalized && left == 0 && t.meta.is_some(),
+        is_private: t.is_private,
+        labels: t.labels.clone(),
+        trackers: t.trackers.clone(),
+        error_string: t.error_string.clone(),
+        piece_count: piece_count,
+        piece_size: piece_size,
+    }
+}
+
+/// Restore persisted torrents from SQLite (`bsqlite`).
+pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
+    if eng.db_path.is_empty() {
+        return
+    }
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(eng.db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+
+    let rows: Vec<bitblood.state.SavedTorrent> = try {
+        store.load_all()?
+    } catch {
+        _ => [],
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let hash_opt: Option<[u8; 20]> = try {
+            .Some(bitblood_proto.metainfo.hex_to_hash(row.info_hash_hex)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(info_hash) = hash_opt else {
+            continue
+        }
+        let meta_opt: Option<bitblood_proto.metainfo.Metainfo> = if row.raw_info.len() > 0 {
+            try {
+                .Some(bitblood_proto.metainfo.parse_info_dict(row.raw_info, .Some(info_hash))?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let picker_opt: Option<bitblood_proto.picker.PiecePicker> = if meta_opt is .Some(m) {
+            let bf = try {
+                bitblood_proto.bitfield.Bitfield.from_bytes(row.bitfield, m.piece_count())?
+            } catch {
+                _ => bitblood_proto.bitfield.Bitfield.new(m.piece_count()),
+            }
+            .Some(bitblood_proto.picker.PiecePicker.new(m.total_length, m.piece_length, move bf))
+        } else {
+            .None
+        }
+        let finalized = if picker_opt is .Some(p) { p.is_complete() } else { false }
+        if row.id >= eng.next_id {
+            eng.next_id = row.id + 1
+        }
+        eng.torrents.push(TorrentState {
+            id: row.id,
+            info_hash: info_hash,
+            info_hash_hex: row.info_hash_hex.clone(),
+            name: row.name.clone(),
+            status: row.status,
+            download_dir: row.download_dir.clone(),
+            meta: move meta_opt,
+            picker: move picker_opt,
+            metadata_asm: .None,
+            trackers: row.trackers.clone(),
+            labels: row.labels.clone(),
+            known_peers: [],
+            connected_peers: [],
+            uploaded: if row.uploaded > 0 { row.uploaded.to_u64() } else { 0 },
+            downloaded: if row.downloaded > 0 { row.downloaded.to_u64() } else { 0 },
+            rate_download: 0,
+            rate_upload: 0,
+            added_at: row.added_at,
+            done_at: row.done_at,
+            queue_position: row.queue_position,
+            is_private: row.is_private,
+            error_string: row.error_string.clone(),
+            finalized: finalized,
+            last_announce_s: 0,
+        })
+    }
+}
+
+pub fn EngineState.persist_by_index(eng: EngineState, idx: u64) needs { std.sys.Fs } {
+    if eng.db_path.is_empty() || idx >= eng.torrents.len() {
+        return
+    }
+    let saved = eng.torrents[idx].to_saved()
+    let store_opt: Option<bitblood.state.StateStore> = try {
+        .Some(bitblood.state.StateStore.open(eng.db_path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(store) = store_opt else {
+        return
+    }
+    defer bitblood.state.StateStore.close(move store)
+    try {
+        store.save_torrent(saved)?
+    } catch {
+        _ => (),
+    }
+}
+
+pub fn EngineState.find_by_hash(eng: EngineState, hash_hex: str) -> Option<u64> {
+    for i in 0..eng.torrents.len() {
+        if eng.torrents[i].info_hash_hex == hash_hex {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn EngineState.find_by_id(eng: EngineState, id: i64) -> Option<u64> {
+    for i in 0..eng.torrents.len() {
+        if eng.torrents[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn EngineState.add_torrent_bytes(
+    mut eng: EngineState,
+    raw: [u8],
+    download_dir_opt: Option<str>,
+    paused: bool,
+    labels: Vec<str>,
+) -> AddResult needs { std.sys.Fs, std.sys.Clock } fails { bitblood_proto.metainfo.MetainfoError } {
+    let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+    if eng.find_by_hash(meta.info_hash_hex) is .Some(idx) {
+        return AddResult {
+            id: eng.torrents[idx].id,
+            name: eng.torrents[idx].name.clone(),
+            hash_string: eng.torrents[idx].info_hash_hex.clone(),
+            duplicate: true,
+        }
+    }
+
+    let dl_dir = if download_dir_opt is .Some(d) { d.clone() } else { eng.config.download_dir.clone() }
+    let now = now_unix_secs()
+
+    // Check if completed files already exist on disk (fast seeding / resume).
+    let bf_done = bitblood.storage.verify_all(meta, dl_dir, false)
+    let finalized = bf_done.is_complete()
+    let have_bf = if finalized {
+        move bf_done
+    } else if eng.config.incomplete_dir_enabled {
+        bitblood.storage.verify_all(meta, eng.config.incomplete_dir, eng.config.rename_partial_files)
+    } else {
+        move bf_done
+    }
+
+    let status = if paused {
+        STATUS_STOPPED
+    } else if finalized {
+        STATUS_SEED
+    } else {
+        STATUS_DOWNLOAD
+    }
+    let trackers = meta.all_trackers()
+    let id = eng.next_id
+    eng.next_id += 1
+    let qpos = eng.torrents.len().to_i64()
+    let name = meta.name.clone()
+    let hash_hex = meta.info_hash_hex.clone()
+    let is_priv = meta.is_private
+    let picker = bitblood_proto.picker.PiecePicker.new(meta.total_length, meta.piece_length, move have_bf)
+
+    let entry = TorrentState {
+        id: id,
+        info_hash: meta.info_hash,
+        info_hash_hex: hash_hex.clone(),
+        name: name.clone(),
+        status: status,
+        download_dir: dl_dir,
+        meta: .Some(move meta),
+        picker: .Some(move picker),
+        metadata_asm: .None,
+        trackers: move trackers,
+        labels: labels.clone(),
+        known_peers: [],
+        connected_peers: [],
+        uploaded: 0,
+        downloaded: 0,
+        rate_download: 0,
+        rate_upload: 0,
+        added_at: now,
+        done_at: if finalized { now } else { 0 },
+        queue_position: qpos,
+        is_private: is_priv,
+        error_string: "",
+        finalized: finalized,
+        last_announce_s: 0,
+    }
+
+    let saved = entry.to_saved()
+    if !eng.db_path.is_empty() {
+        try {
+            let store = bitblood.state.StateStore.open(eng.db_path)?
+            defer bitblood.state.StateStore.close(move store)
+            let db_id = store.insert_torrent(saved)?
+            entry.id = db_id
+            if db_id >= eng.next_id {
+                eng.next_id = db_id + 1
+            }
+        } catch {
+            _ => (),
+        }
+    }
+    let final_id = entry.id
+    eng.torrents.push(move entry)
+    AddResult {
+        id: final_id,
+        name: name,
+        hash_string: hash_hex,
+        duplicate: false,
+    }
+}
+
+pub fn EngineState.add_magnet(
+    mut eng: EngineState,
+    uri: str,
+    download_dir_opt: Option<str>,
+    paused: bool,
+    labels: Vec<str>,
+) -> AddResult needs { std.sys.Fs, std.sys.Clock } fails { bitblood_proto.magnet.MagnetError } {
+    let mag = bitblood_proto.magnet.parse_magnet(uri)?
+    if eng.find_by_hash(mag.info_hash_hex) is .Some(idx) {
+        return AddResult {
+            id: eng.torrents[idx].id,
+            name: eng.torrents[idx].name.clone(),
+            hash_string: eng.torrents[idx].info_hash_hex.clone(),
+            duplicate: true,
+        }
+    }
+
+    let dl_dir = if download_dir_opt is .Some(d) { d.clone() } else { eng.config.download_dir.clone() }
+    let now = now_unix_secs()
+    let id = eng.next_id
+    eng.next_id += 1
+    let qpos = eng.torrents.len().to_i64()
+    let name = mag.display_name ?? mag.info_hash_hex.clone()
+    let hash_hex = mag.info_hash_hex.clone()
+
+    let entry = TorrentState {
+        id: id,
+        info_hash: mag.info_hash,
+        info_hash_hex: hash_hex.clone(),
+        name: name.clone(),
+        status: if paused { STATUS_STOPPED } else { STATUS_DOWNLOAD },
+        download_dir: dl_dir,
+        meta: .None,
+        picker: .None,
+        metadata_asm: .None,
+        trackers: mag.trackers,
+        labels: labels.clone(),
+        known_peers: [],
+        connected_peers: [],
+        uploaded: 0,
+        downloaded: 0,
+        rate_download: 0,
+        rate_upload: 0,
+        added_at: now,
+        done_at: 0,
+        queue_position: qpos,
+        is_private: false,
+        error_string: "",
+        finalized: false,
+        last_announce_s: 0,
+    }
+
+    let saved = entry.to_saved()
+    if !eng.db_path.is_empty() {
+        try {
+            let store = bitblood.state.StateStore.open(eng.db_path)?
+            defer bitblood.state.StateStore.close(move store)
+            let db_id = store.insert_torrent(saved)?
+            entry.id = db_id
+            if db_id >= eng.next_id {
+                eng.next_id = db_id + 1
+            }
+        } catch {
+            _ => (),
+        }
+    }
+    let final_id = entry.id
+    eng.torrents.push(move entry)
+    AddResult {
+        id: final_id,
+        name: name,
+        hash_string: hash_hex,
+        duplicate: false,
+    }
+}
+
+pub fn EngineState.set_status_for_ids(mut eng: EngineState, ids: Option<Vec<i64>>, start: bool) needs { std.sys.Fs } {
+    for i in 0..eng.torrents.len() {
+        let tid = eng.torrents[i].id
+        let matched = if ids is .Some(list) { list.contains(tid) } else { true }
+        if !matched {
+            continue
+        }
+        if start {
+            eng.torrents[i].status = if eng.torrents[i].finalized { STATUS_SEED } else { STATUS_DOWNLOAD }
+        } else {
+            eng.torrents[i].status = STATUS_STOPPED
+        }
+        eng.persist_by_index(i)
+    }
+}
+
+pub fn EngineState.remove_torrents(
+    mut eng: EngineState,
+    ids: Vec<i64>,
+    delete_local_data: bool,
+) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < eng.torrents.len() {
+        if ids.contains(eng.torrents[i].id) {
+            let tid = eng.torrents[i].id
+            if delete_local_data {
+                if eng.torrents[i].meta is .Some(meta) {
+                    let (base, use_part) = eng.torrents[i].active_dir(eng.config)
+                    for fi in 0..meta.files.len() {
+                        let fp = bitblood.storage.resolve_file_path(meta, base, fi, use_part)
+                        try { std.sys.Fs.remove(fp)? } catch { _ => () }
+                    }
+                }
+            }
+            if !eng.db_path.is_empty() {
+                try {
+                    let store = bitblood.state.StateStore.open(eng.db_path)?
+                    defer bitblood.state.StateStore.close(move store)
+                    store.delete_torrent(tid)?
+                } catch {
+                    _ => (),
+                }
+            }
+            let _ = try eng.torrents.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn EngineState.verify_torrents(mut eng: EngineState, ids: Option<Vec<i64>>) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..eng.torrents.len() {
+        let tid = eng.torrents[i].id
+        let matched = if ids is .Some(list) { list.contains(tid) } else { true }
+        if !matched {
+            continue
+        }
+        if eng.torrents[i].meta is .Some(meta) {
+            let (base, use_part) = eng.torrents[i].active_dir(eng.config)
+            let bf = bitblood.storage.verify_all(meta, base, use_part)
+            let complete = bf.is_complete()
+            eng.torrents[i].picker = .Some(bitblood_proto.picker.PiecePicker.new(
+                meta.total_length,
+                meta.piece_length,
+                move bf,
+            ))
+            if complete && !eng.torrents[i].finalized {
+                try {
+                    bitblood.storage.finalize_completed(
+                        meta,
+                        base,
+                        eng.torrents[i].download_dir,
+                        use_part,
+                    )?
+                    eng.torrents[i].finalized = true
+                    eng.torrents[i].done_at = now_unix_secs()
+                    if eng.torrents[i].status == STATUS_DOWNLOAD {
+                        eng.torrents[i].status = STATUS_SEED
+                    }
+                } catch {
+                    _ => (),
+                }
+            }
+            eng.persist_by_index(i)
+        }
+    }
+}
+
+pub fn EngineState.add_peers(mut eng: EngineState, torrent_id: i64, peers: [bitblood_proto.wire.PeerAddr]) {
+    let .Some(idx) = eng.find_by_id(torrent_id) else {
+        return
+    }
+    for i in 0..peers.len() {
+        if eng.torrents[idx].known_peers.len() >= 512 {
+            break
+        }
+        if !eng.torrents[idx].known_peers.contains(peers[i]) {
+            eng.torrents[idx].known_peers.push(peers[i])
+        }
+    }
+}
+
+pub fn EngineState.snapshots(eng: EngineState, ids: Option<Vec<i64>>) -> Vec<TorrentSnapshot> {
+    let out: Vec<TorrentSnapshot> = []
+    for i in 0..eng.torrents.len() {
+        let tid = eng.torrents[i].id
+        let matched = if ids is .Some(list) { list.contains(tid) } else { true }
+        if matched {
+            out.push(eng.torrents[i].snapshot())
+        }
+    }
+    out
+}
+
+/// Scan `watch_dir` for new `.torrent` files and import them (renaming to `.torrent.added`).
+pub fn EngineState.scan_watch_dir(mut eng: EngineState) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if !eng.config.watch_dir_enabled || eng.config.watch_dir.is_empty() {
+        return 0
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(eng.config.watch_dir)?
+    } catch {
+        _ => return 0,
+    }
+    let imported: u64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".torrent") {
+            continue
+        }
+        let full = std.path.join(eng.config.watch_dir, name)
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full)?)
+        } catch {
+            _ => .None,
+        }
+        if bytes_opt is .Some(raw) {
+            let ok = try {
+                let _ = eng.add_torrent_bytes(raw, .None, !eng.config.start_added_torrents, [])?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok {
+                imported += 1
+                let done_name = "${full}.added"
+                try { std.sys.Fs.rename(full, done_name)? } catch { _ => () }
+            }
+        }
+    }
+    imported
+}

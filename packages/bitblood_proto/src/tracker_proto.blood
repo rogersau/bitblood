@@ -1,0 +1,267 @@
+namespace bitblood_proto.tracker
+
+pub const UDP_PROTOCOL_ID: u64 = 0x41727101980u64
+
+@derive(Copy, Eq, Show)
+pub enum AnnounceEvent {
+    None,
+    Completed,
+    Started,
+    Stopped,
+}
+
+pub fn AnnounceEvent.http_name(e: AnnounceEvent) -> Option<str> {
+    match e {
+        AnnounceEvent.None => .None,
+        AnnounceEvent.Completed => .Some("completed"),
+        AnnounceEvent.Started => .Some("started"),
+        AnnounceEvent.Stopped => .Some("stopped"),
+    }
+}
+
+pub fn AnnounceEvent.udp_code(e: AnnounceEvent) -> u32 {
+    match e {
+        AnnounceEvent.None => 0u32,
+        AnnounceEvent.Completed => 1u32,
+        AnnounceEvent.Started => 2u32,
+        AnnounceEvent.Stopped => 3u32,
+    }
+}
+
+@derive(Eq)
+pub struct AnnounceRequest {
+    pub info_hash: [u8; 20],
+    pub peer_id: [u8; 20],
+    pub port: u16,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub numwant: u32,
+    pub event: AnnounceEvent,
+}
+
+@derive(Eq, Show)
+pub struct AnnounceResponse {
+    pub interval: u64,
+    pub min_interval: Option<u64>,
+    pub complete: u32,
+    pub incomplete: u32,
+    pub peers: Vec<bitblood_proto.wire.PeerAddr>,
+    pub warning: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum TrackerError {
+    BadUrl { url: str },
+    BadResponse { reason: str },
+    TrackerFailure { reason: str },
+    TxMismatch,
+    ActionMismatch { got: u32 },
+}
+
+// ---------------------------------------------------------------------------
+// BEP 3 HTTP/HTTPS Tracker
+// ---------------------------------------------------------------------------
+
+pub fn build_http_announce_url(base_url: str, req: AnnounceRequest) -> str {
+    let sep = if base_url.contains("?") { "&" } else { "?" }
+    let ih = bitblood_proto.magnet.percent_encode_bytes(req.info_hash)
+    let pid = bitblood_proto.magnet.percent_encode_bytes(req.peer_id)
+    let out = "${base_url}${sep}info_hash=${ih}&peer_id=${pid}&port=${req.port}&uploaded=${req.uploaded}&downloaded=${req.downloaded}&left=${req.left}&compact=1&no_peer_id=1&numwant=${req.numwant}"
+    if req.event.http_name() is .Some(ev) {
+        out.push("&event=${ev}")
+    }
+    out
+}
+
+pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { TrackerError } {
+    let val = try {
+        bitblood_proto.bencode.decode(raw)?
+    } catch {
+        _ => fail TrackerError.BadResponse { reason: "invalid bencode" },
+    }
+    if val.dict_get_str_lossy("failure reason") is .Some(reason) {
+        fail TrackerError.TrackerFailure { reason: reason }
+    }
+    let interval_i = val.dict_get_int("interval") ?? 1800
+    let interval = if interval_i > 0 { interval_i.to_u64() } else { 1800 }
+    let min_interval: Option<u64> = if val.dict_get_int("min interval") is .Some(mi) {
+        if mi > 0 { .Some(mi.to_u64()) } else { .None }
+    } else {
+        .None
+    }
+    let complete = (val.dict_get_int("complete") ?? 0).to_u32()
+    let incomplete = (val.dict_get_int("incomplete") ?? 0).to_u32()
+    let warning = val.dict_get_str_lossy("warning message")
+
+    let peers: Vec<bitblood_proto.wire.PeerAddr> = []
+    if val.dict_get("peers") is .Some(pv) {
+        if pv.as_bytes_view() is .Some(compact) {
+            let decoded = bitblood_proto.wire.decode_compact_peers_v4(compact)
+            for i in 0..decoded.len() {
+                peers.push(decoded[i])
+            }
+        } else if pv.as_list_view() is .Some(list) {
+            for i in 0..list.len() {
+                let item = list[i]
+                if item.dict_get_str("ip") is .Some(ip_str) {
+                    if item.dict_get_int("port") is .Some(port_i) {
+                        if port_i > 0 && port_i <= 65535 {
+                            if parse_ipv4(ip_str) is .Some(ip) {
+                                peers.push(bitblood_proto.wire.PeerAddr {
+                                    ip: ip,
+                                    port: port_i.to_u16(),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    AnnounceResponse {
+        interval: interval,
+        min_interval: min_interval,
+        complete: complete,
+        incomplete: incomplete,
+        peers: move peers,
+        warning: warning,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEP 15 UDP Tracker
+// ---------------------------------------------------------------------------
+
+pub fn parse_udp_tracker_url(url: str) -> (str, u16) fails { TrackerError } {
+    if !url.starts_with("udp://") {
+        fail TrackerError.BadUrl { url: url.clone() }
+    }
+    let rest = url[6..url.len()].clone()
+    let host_port = try {
+        let slash = rest.find("/")?
+        rest[0..slash].clone()
+    } catch {
+        NotFound => rest,
+    }
+    let colon = try {
+        host_port.find(":")?
+    } catch {
+        NotFound => fail TrackerError.BadUrl { url: url.clone() },
+    }
+    let host = host_port[0..colon].clone()
+    let port_str = host_port[(colon + 1)..host_port.len()].clone()
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        _ => fail TrackerError.BadUrl { url: url.clone() },
+    }
+    if host.is_empty() || port_u64 == 0 || port_u64 > 65535 {
+        fail TrackerError.BadUrl { url: url.clone() }
+    }
+    (host, port_u64.to_u16())
+}
+
+pub fn encode_udp_connect(tx_id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(UDP_PROTOCOL_ID)
+    out.push_u32_be(0u32) // action = connect
+    out.push_u32_be(tx_id)
+    out.into_vec()
+}
+
+pub fn decode_udp_connect(raw: [u8], expected_tx: u32) -> u64 fails { TrackerError } {
+    if raw.len() < 16 {
+        fail TrackerError.BadResponse { reason: "short udp connect reply" }
+    }
+    let action = read_u32_be(raw, 0)
+    let tx = read_u32_be(raw, 4)
+    if tx != expected_tx {
+        fail TrackerError.TxMismatch
+    }
+    if action != 0u32 {
+        fail TrackerError.ActionMismatch { got: action }
+    }
+    read_u64_be(raw, 8)
+}
+
+pub fn encode_udp_announce(conn_id: u64, tx_id: u32, key: u32, req: AnnounceRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(98)
+    out.push_u64_be(conn_id)
+    out.push_u32_be(1u32) // action = announce
+    out.push_u32_be(tx_id)
+    out.push_bytes(req.info_hash)
+    out.push_bytes(req.peer_id)
+    out.push_u64_be(req.downloaded)
+    out.push_u64_be(req.left)
+    out.push_u64_be(req.uploaded)
+    out.push_u32_be(req.event.udp_code())
+    out.push_u32_be(0u32) // ip = default
+    out.push_u32_be(key)
+    out.push_u32_be(req.numwant)
+    out.push_u16_be(req.port)
+    out.into_vec()
+}
+
+pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fails { TrackerError } {
+    if raw.len() < 20 {
+        fail TrackerError.BadResponse { reason: "short udp announce reply" }
+    }
+    let action = read_u32_be(raw, 0)
+    let tx = read_u32_be(raw, 4)
+    if tx != expected_tx {
+        fail TrackerError.TxMismatch
+    }
+    if action == 3u32 {
+        let msg = std.text.from_utf8_lossy(raw[8..raw.len()])
+        fail TrackerError.TrackerFailure { reason: msg }
+    }
+    if action != 1u32 {
+        fail TrackerError.ActionMismatch { got: action }
+    }
+    let interval = read_u32_be(raw, 8).to_u64()
+    let incomplete = read_u32_be(raw, 12)
+    let complete = read_u32_be(raw, 16)
+    let peers = bitblood_proto.wire.decode_compact_peers_v4(raw[20..raw.len()])
+    AnnounceResponse {
+        interval: if interval > 0 { interval } else { 1800 },
+        min_interval: .None,
+        complete: complete,
+        incomplete: incomplete,
+        peers: move peers,
+        warning: .None,
+    }
+}
+
+pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0..4 {
+        let v = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow => return .None,
+        }
+        if v > 255 {
+            return .None
+        }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+priv fn read_u64_be(b: [u8], at: u64) -> u64 {
+    (read_u32_be(b, at).to_u64() << 32u64) | read_u32_be(b, at + 4).to_u64()
+}

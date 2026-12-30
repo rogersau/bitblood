@@ -1,0 +1,263 @@
+namespace bitblood.state
+
+@derive(Eq, Show)
+pub enum StateError {
+    Db { msg: str },
+}
+
+/// Persistent row for a torrent in `bitblood.db` (SQLite via `bsqlite`).
+pub struct SavedTorrent {
+    pub id: i64,
+    pub info_hash_hex: str,
+    pub name: str,
+    pub status: i64,
+    pub download_dir: str,
+    pub raw_info: Vec<u8>,
+    pub trackers: Vec<str>,
+    pub labels: Vec<str>,
+    pub bitfield: Vec<u8>,
+    pub total_size: i64,
+    pub uploaded: i64,
+    pub downloaded: i64,
+    pub added_at: i64,
+    pub done_at: i64,
+    pub queue_position: i64,
+    pub is_private: bool,
+    pub error_string: str,
+}
+
+pub linear struct StateStore {
+    pub db: bsqlite.Database,
+}
+
+pub fn StateStore.open(path: str) -> StateStore needs { std.sys.Fs } fails { StateError } {
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+    let store = StateStore { db: move db }
+    let init_res = try store.init_schema()
+    if init_res is .Err(e) {
+        StateStore.close(move store)
+        fail e
+    }
+    store
+}
+
+pub fn StateStore.close(move store: StateStore) needs { std.sys.Fs } {
+    let StateStore { db } = move store
+    bsqlite.Database.close(move db)
+}
+
+pub fn StateStore.init_schema(mut store: StateStore) needs { std.sys.Fs } fails { StateError } {
+    let sql = """
+CREATE TABLE IF NOT EXISTS torrents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    info_hash TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    status INTEGER NOT NULL DEFAULT 4,
+    download_dir TEXT NOT NULL,
+    raw_info BLOB NOT NULL,
+    trackers_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    bitfield BLOB NOT NULL,
+    total_size INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT 0,
+    done_at INTEGER NOT NULL DEFAULT 0,
+    queue_position INTEGER NOT NULL DEFAULT 0,
+    is_private INTEGER NOT NULL DEFAULT 0,
+    error_string TEXT NOT NULL DEFAULT ''
+)
+"""
+    try {
+        let _ = store.db.exec(sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+pub fn StateStore.insert_torrent(mut store: StateStore, t: SavedTorrent) -> i64 needs { std.sys.Fs } fails { StateError } {
+    let trackers_json = std.json.encode(t.trackers)
+    let labels_json = std.json.encode(t.labels)
+    let sql = """
+INSERT INTO torrents (
+    info_hash, name, status, download_dir, raw_info, trackers_json, labels_json,
+    bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
+    is_private, error_string
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(t.info_hash_hex),
+        bsqlite.OwnedVal.text(t.name),
+        bsqlite.OwnedVal.Int(t.status),
+        bsqlite.OwnedVal.text(t.download_dir),
+        bsqlite.OwnedVal.blob(t.raw_info),
+        bsqlite.OwnedVal.text(trackers_json),
+        bsqlite.OwnedVal.text(labels_json),
+        bsqlite.OwnedVal.blob(t.bitfield),
+        bsqlite.OwnedVal.Int(t.total_size),
+        bsqlite.OwnedVal.Int(t.uploaded),
+        bsqlite.OwnedVal.Int(t.downloaded),
+        bsqlite.OwnedVal.Int(t.added_at),
+        bsqlite.OwnedVal.Int(t.done_at),
+        bsqlite.OwnedVal.Int(t.queue_position),
+        bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(t.error_string),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+    store.db.last_insert_rowid()
+}
+
+pub fn StateStore.save_torrent(mut store: StateStore, t: SavedTorrent) needs { std.sys.Fs } fails { StateError } {
+    let trackers_json = std.json.encode(t.trackers)
+    let labels_json = std.json.encode(t.labels)
+    let sql = """
+UPDATE torrents SET
+    name = ?1,
+    status = ?2,
+    download_dir = ?3,
+    raw_info = ?4,
+    trackers_json = ?5,
+    labels_json = ?6,
+    bitfield = ?7,
+    total_size = ?8,
+    uploaded = ?9,
+    downloaded = ?10,
+    done_at = ?11,
+    queue_position = ?12,
+    is_private = ?13,
+    error_string = ?14
+WHERE id = ?15
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(t.name),
+        bsqlite.OwnedVal.Int(t.status),
+        bsqlite.OwnedVal.text(t.download_dir),
+        bsqlite.OwnedVal.blob(t.raw_info),
+        bsqlite.OwnedVal.text(trackers_json),
+        bsqlite.OwnedVal.text(labels_json),
+        bsqlite.OwnedVal.blob(t.bitfield),
+        bsqlite.OwnedVal.Int(t.total_size),
+        bsqlite.OwnedVal.Int(t.uploaded),
+        bsqlite.OwnedVal.Int(t.downloaded),
+        bsqlite.OwnedVal.Int(t.done_at),
+        bsqlite.OwnedVal.Int(t.queue_position),
+        bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(t.error_string),
+        bsqlite.OwnedVal.Int(t.id),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+pub fn StateStore.delete_torrent(mut store: StateStore, id: i64) needs { std.sys.Fs } fails { StateError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    try {
+        let _ = store.db.exec_params("DELETE FROM torrents WHERE id = ?1", params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+pub fn StateStore.load_all(mut store: StateStore) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
+    let sql = """
+SELECT id, info_hash, name, status, download_dir, raw_info, trackers_json, labels_json,
+       bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
+       is_private, error_string
+FROM torrents ORDER BY id ASC
+"""
+    let rs = try {
+        store.db.query(sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+    let out: Vec<SavedTorrent> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        let id = cell_i64(rs, i, 0)
+        let info_hash_hex = cell_str(rs, i, 1)
+        let name = cell_str(rs, i, 2)
+        let status = cell_i64(rs, i, 3)
+        let download_dir = cell_str(rs, i, 4)
+        let raw_info = cell_blob(rs, i, 5)
+        let trackers_raw = cell_str(rs, i, 6)
+        let labels_raw = cell_str(rs, i, 7)
+        let bitfield = cell_blob(rs, i, 8)
+        let total_size = cell_i64(rs, i, 9)
+        let uploaded = cell_i64(rs, i, 10)
+        let downloaded = cell_i64(rs, i, 11)
+        let added_at = cell_i64(rs, i, 12)
+        let done_at = cell_i64(rs, i, 13)
+        let queue_position = cell_i64(rs, i, 14)
+        let is_private = cell_i64(rs, i, 15) != 0
+        let error_string = cell_str(rs, i, 16)
+
+        let trackers: Vec<str> = try {
+            std.json.decode<Vec<str>>(trackers_raw)?
+        } catch {
+            _ => [],
+        }
+        let labels: Vec<str> = try {
+            std.json.decode<Vec<str>>(labels_raw)?
+        } catch {
+            _ => [],
+        }
+        out.push(SavedTorrent {
+            id: id,
+            info_hash_hex: info_hash_hex,
+            name: name,
+            status: status,
+            download_dir: download_dir,
+            raw_info: move raw_info,
+            trackers: move trackers,
+            labels: move labels,
+            bitfield: move bitfield,
+            total_size: total_size,
+            uploaded: uploaded,
+            downloaded: downloaded,
+            added_at: added_at,
+            done_at: done_at,
+            queue_position: queue_position,
+            is_private: is_private,
+            error_string: error_string,
+        })
+    }
+    out
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_i64() ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_blob() is .Some(bs) {
+            bs.to_vec()
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+}

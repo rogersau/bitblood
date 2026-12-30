@@ -1,0 +1,27 @@
+# Shadow deployment for testing BitBlood alongside an existing Transmission container.
+# Uses alternate ports (9092 RPC/Web UI, 33023 TCP/UDP peer/DHT) and isolated local dirs.
+services:
+  bitblood:
+    build: .
+    container_name: bitblood-shadow
+    restart: unless-stopped
+    ports:
+      - "9092:9091/tcp"
+      - "33023:33022/tcp"
+      - "33023:33022/udp"
+    volumes:
+      - ./shadow-data/config:/config
+      - ./shadow-data/data:/data
+    command:
+      - "--config-dir"
+      - "/config"
+      - "--download-dir"
+      - "/data/completed"
+      - "--incomplete-dir"
+      - "/data/incomplete"
+      - "--watch-dir"
+      - "/data/watch"
+      - "--rpc-port"
+      - "9091"
+      - "--peer-port"
+      - "33022"

@@ -1,0 +1,114 @@
+namespace bitblood
+
+pub fn main() -> u8 {
+    // Allow both http:// and https:// BitTorrent trackers while blocking SSRF to private IPs.
+    // Note: tls.Unaudited enables HTTPS tracker announces without C FFI;
+    // swap in `tls.openssl.Live` if you want OpenSSL 3 on Linux.
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+    } {
+        let args = std.os.args()
+        let config_dir = std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config"
+        let override_rpc_port: Option<u16> = .None
+        let override_peer_port: Option<u16> = .None
+        let override_dl_dir: Option<str> = .None
+        let override_inc_dir: Option<str> = .None
+        let override_watch_dir: Option<str> = .None
+        let override_rpc_bind: Option<str> = .None
+        let disable_dht = false
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--help" || arg == "-h" {
+                print_help()
+                return 0u8
+            }
+            if arg == "--version" || arg == "-V" {
+                try { std.sys.Stdio.write_out("bitblood ${bitblood_proto.version()}\n")? } catch { _ => () }
+                return 0u8
+            }
+            if arg == "--config-dir" && i + 1 < args.len() {
+                config_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--download-dir" && i + 1 < args.len() {
+                override_dl_dir = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if arg == "--incomplete-dir" && i + 1 < args.len() {
+                override_inc_dir = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if arg == "--watch-dir" && i + 1 < args.len() {
+                override_watch_dir = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if arg == "--rpc-bind" && i + 1 < args.len() {
+                override_rpc_bind = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if arg == "--rpc-port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
+                    if p <= 65535 { override_rpc_port = .Some(p.to_u16()) }
+                }
+                i += 2
+                continue
+            }
+            if arg == "--peer-port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
+                    if p <= 65535 { override_peer_port = .Some(p.to_u16()) }
+                }
+                i += 2
+                continue
+            }
+            if arg == "--no-dht" {
+                disable_dht = true
+                i += 1
+                continue
+            }
+            i += 1
+        }
+
+        let cfg = bitblood.config.load_settings_json(config_dir)
+        if override_dl_dir is .Some(v) { cfg.download_dir = v }
+        if override_inc_dir is .Some(v) { cfg.incomplete_dir = v }
+        if override_watch_dir is .Some(v) { cfg.watch_dir = v }
+        if override_rpc_bind is .Some(v) { cfg.rpc_bind_address = v }
+        if override_rpc_port is .Some(v) { cfg.rpc_port = v }
+        if override_peer_port is .Some(v) { cfg.peer_port = v }
+        if disable_dht { cfg.dht_enabled = false }
+
+        bitblood.daemon.run_daemon(cfg)
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let help = """
+bitblood 0.1.0 — First-party Blood BitTorrent daemon (Transmission RPC compatible)
+
+Usage: bitblood [OPTIONS]
+
+Options:
+  --config-dir DIR       Config & SQLite state dir (reads settings.json; default: /config)
+  --download-dir DIR     Completed downloads directory (default: /data/completed)
+  --incomplete-dir DIR   In-progress downloads directory (default: /data/incomplete)
+  --watch-dir DIR        Auto-import .torrent directory (default: /data/watch)
+  --rpc-bind IP          RPC & Web UI bind address (default: 0.0.0.0)
+  --rpc-port PORT        Transmission RPC & Web UI port (default: 9091)
+  --peer-port PORT       BitTorrent TCP & DHT UDP port (default: 33022)
+  --no-dht               Disable Mainline DHT
+  -V, --version          Print version
+  -h, --help             Show this help
+"""
+    try { std.sys.Stdio.write_out(help)? } catch { _ => () }
+}

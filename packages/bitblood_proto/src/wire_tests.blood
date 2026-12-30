@@ -1,0 +1,101 @@
+namespace bitblood_proto.wire_tests
+
+test "handshake encode/decode and capability bits" {
+    let hash: [u8; 20] = [0x11u8; 20]
+    let pid: [u8; 20] = [0x22u8; 20]
+    let h = bitblood_proto.wire.Handshake.new(hash, pid, true)
+    assert h.supports_extensions()
+    assert h.supports_dht()
+
+    let raw = bitblood_proto.wire.encode_handshake(h)
+    assert raw.len() == 68
+    let dec = bitblood_proto.wire.decode_handshake(raw)?
+    assert dec.info_hash == hash
+    assert dec.peer_id == pid
+    assert dec.supports_extensions()
+    assert dec.supports_dht()
+}
+
+test "peer wire framing roundtrip and partial buffer handling" {
+    let msgs: Vec<bitblood_proto.wire.Message> = [
+        bitblood_proto.wire.Message.KeepAlive,
+        bitblood_proto.wire.Message.Choke,
+        bitblood_proto.wire.Message.Unchoke,
+        bitblood_proto.wire.Message.Interested,
+        bitblood_proto.wire.Message.NotInterested,
+        bitblood_proto.wire.Message.Have { piece: 42u32 },
+        bitblood_proto.wire.Message.Bitfield { bytes: [0xF0u8, 0x0Au8] },
+        bitblood_proto.wire.Message.Request { piece: 3u32, offset: 16384u32, length: 16384u32 },
+        bitblood_proto.wire.Message.Piece { piece: 3u32, offset: 0u32, data: [1u8, 2u8, 3u8, 4u8] },
+        bitblood_proto.wire.Message.Cancel { piece: 3u32, offset: 16384u32, length: 16384u32 },
+        bitblood_proto.wire.Message.Port { port: 33022u16 },
+        bitblood_proto.wire.Message.Extended { ext_id: 0u8, payload: std.bytes.of_str("d1:pi33022ee") },
+    ]
+    let stream = std.bytes.Bytes.new()
+    for i in 0..msgs.len() {
+        bitblood_proto.wire.encode_message_into(msgs[i], mut stream)
+    }
+    let raw = stream.into_vec()
+
+    // Truncated prefix returns .None cleanly.
+    let partial = bitblood_proto.wire.try_decode_frame(raw[0..3])?
+    assert partial.is_none()
+
+    // Decode all concatenated frames in sequence.
+    let pos: u64 = 0
+    for i in 0..msgs.len() {
+        let res = bitblood_proto.wire.try_decode_frame(raw[pos..raw.len()])?
+        let .Some((decoded, consumed)) = res else {
+            assert false
+            return
+        }
+        assert decoded == msgs[i]
+        pos += consumed
+    }
+    assert pos == raw.len()
+}
+
+test "BEP 10 extension handshake, BEP 9 ut_metadata assembly, and BEP 11 PEX" {
+    let payload_data: Vec<u8> = Vec.filled(20000, 0x5Au8)
+    let torrent = bitblood_proto.metainfo.build_single_file_torrent("big.bin", payload_data, 16384, .None)
+    let meta = bitblood_proto.metainfo.parse_torrent(torrent)?
+
+    let ext_raw = bitblood_proto.wire.encode_ext_handshake(33022u16, .Some(meta.raw_info.len()), true)
+    let ext = bitblood_proto.wire.decode_ext_handshake(ext_raw)?
+    assert ext.ut_metadata_id == .Some(1u8)
+    assert ext.ut_pex_id == .Some(2u8)
+    assert ext.metadata_size == .Some(meta.raw_info.len())
+    assert ext.listen_port == .Some(33022u16)
+
+    // Roundtrip ut_metadata assembly across pieces.
+    let asm = bitblood_proto.wire.MetadataAssembler.new(meta.info_hash, meta.raw_info.len())
+    let missing = asm.missing_pieces()
+    assert missing.len() >= 1
+    for i in 0..missing.len() {
+        let pidx = missing[i]
+        let req_raw = bitblood_proto.wire.encode_metadata_request(pidx)
+        let req = bitblood_proto.wire.decode_metadata_msg(req_raw)?
+        assert req == bitblood_proto.wire.MetadataMsg.Request { piece: pidx }
+
+        let start = pidx * bitblood_proto.wire.METADATA_PIECE_SIZE
+        let end = std.num.min(start + bitblood_proto.wire.METADATA_PIECE_SIZE, meta.raw_info.len())
+        let data_raw = bitblood_proto.wire.encode_metadata_data(pidx, meta.raw_info.len(), meta.raw_info[start..end])
+        let data_msg = bitblood_proto.wire.decode_metadata_msg(data_raw)?
+        if data_msg is bitblood_proto.wire.MetadataMsg.Data { piece, payload, .. } {
+            let _ = asm.put_piece(piece, payload)
+        } else {
+            assert false
+        }
+    }
+    let assembled = asm.finish()?
+    assert assembled == meta.raw_info
+
+    // BEP 11 PEX roundtrip.
+    let peers: Vec<bitblood_proto.wire.PeerAddr> = [
+        bitblood_proto.wire.PeerAddr { ip: [192u8, 168u8, 1u8, 10u8], port: 6881u16 },
+        bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 5u8], port: 33022u16 },
+    ]
+    let pex_raw = bitblood_proto.wire.encode_pex(peers)
+    let pex_dec = bitblood_proto.wire.decode_pex(pex_raw)?
+    assert pex_dec == peers
+}

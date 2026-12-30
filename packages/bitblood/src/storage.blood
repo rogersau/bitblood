@@ -1,0 +1,250 @@
+namespace bitblood.storage
+
+@derive(Eq, Show)
+pub enum StorageError {
+    Io { err: std.sys.IoError },
+    OutOfBounds { offset: u64, length: u64, total: u64 },
+    ShortRead { got: u64, want: u64 },
+}
+
+/// Resolve the on-disk path for `file_index` inside `base_dir`.
+/// Multi-file torrents live under `<base_dir>/<meta.name>/<rel_path...>`;
+/// single-file torrents live directly at `<base_dir>/<meta.name>`.
+pub fn resolve_file_path(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    file_index: u64,
+    use_part_suffix: bool,
+) -> str {
+    let p = if meta.is_multi_file {
+        let cur = std.path.join(base_dir, meta.name)
+        let entry = meta.files[file_index]
+        for i in 0..entry.path.len() {
+            cur = std.path.join(cur, entry.path[i])
+        }
+        cur
+    } else {
+        std.path.join(base_dir, meta.name)
+    }
+    if use_part_suffix {
+        let out = p.clone()
+        out.push(".part")
+        out
+    } else {
+        p
+    }
+}
+
+/// Compute the byte slices across torrent files overlapping `[global_offset, global_offset + length)`.
+pub fn write_block(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    data: [u8],
+) needs { std.sys.Fs } fails { StorageError } {
+    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
+    let data_len = data.len()
+    if global_start + data_len > meta.total_length {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: data_len,
+            total: meta.total_length,
+        }
+    }
+    let remaining = data_len
+    let buf_pos: u64 = 0
+    let cur_global = global_start
+
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let to_write = std.num.min(remaining, avail)
+        let full_path = resolve_file_path(meta, base_dir, i, use_part_suffix)
+        ensure_parent_dir(full_path)?
+
+        let fd = try {
+            std.sys.Fs.open(full_path, std.sys.OpenHow.ReadWriteCreate)?
+        } catch {
+            err => fail StorageError.Io { err: err },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let written_total: u64 = 0
+        while written_total < to_write {
+            let chunk = data[(buf_pos + written_total)..(buf_pos + to_write)]
+            let n = try {
+                std.sys.Fs.write_at(fd, file_off + written_total, chunk)?
+            } catch {
+                err => fail StorageError.Io { err: err },
+            }
+            if n == 0 {
+                fail StorageError.ShortRead { got: written_total, want: to_write }
+            }
+            written_total += n
+        }
+
+        cur_global += to_write
+        buf_pos += to_write
+        remaining -= to_write
+    }
+}
+
+pub fn read_block(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    length: u32,
+) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
+    let want_len = length.to_u64()
+    if global_start + want_len > meta.total_length {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: want_len,
+            total: meta.total_length,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    let remaining = want_len
+    let cur_global = global_start
+
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let to_read = std.num.min(remaining, avail)
+        let full_path = resolve_file_path(meta, base_dir, i, use_part_suffix)
+
+        let fd = try {
+            std.sys.Fs.open(full_path, std.sys.OpenHow.Read)?
+        } catch {
+            err => fail StorageError.Io { err: err },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let read_total: u64 = 0
+        while read_total < to_read {
+            let n = try {
+                std.sys.Fs.read_at(fd, file_off + read_total, to_read - read_total, mut out)?
+            } catch {
+                err => fail StorageError.Io { err: err },
+            }
+            if n == 0 {
+                fail StorageError.ShortRead { got: read_total, want: to_read }
+            }
+            read_total += n
+        }
+
+        cur_global += to_read
+        remaining -= to_read
+    }
+
+    out.into_vec()
+}
+
+pub fn verify_piece(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+) -> bool needs { std.sys.Fs } {
+    let idx = piece.to_u64()
+    if idx >= meta.pieces.len() {
+        return false
+    }
+    let sz = meta.piece_size(idx)
+    if sz == 0 {
+        return true
+    }
+    let data = try {
+        read_block(meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32())?
+    } catch {
+        StorageError.Io { .. } => return false,
+        StorageError.ShortRead { .. } => return false,
+        StorageError.OutOfBounds { .. } => return false,
+    }
+    let actual = std.crypto.sha1(data)
+    actual == meta.pieces[idx]
+}
+
+pub fn verify_all(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+) -> bitblood_proto.bitfield.Bitfield needs { std.sys.Fs } {
+    let bf = bitblood_proto.bitfield.Bitfield.new(meta.piece_count())
+    for i in 0..meta.piece_count() {
+        if verify_piece(meta, base_dir, use_part_suffix, i.to_u32()) {
+            let _ = bf.set(i)
+        }
+    }
+    bf
+}
+
+/// Move all files from `incomplete_dir` (stripping `.part` if enabled) into `completed_dir`.
+/// Falls back to copy + remove if `incomplete_dir` and `completed_dir` span filesystems.
+pub fn finalize_completed(
+    meta: bitblood_proto.metainfo.Metainfo,
+    incomplete_dir: str,
+    completed_dir: str,
+    had_part_suffix: bool,
+) needs { std.sys.Fs } fails { StorageError } {
+    for i in 0..meta.files.len() {
+        let src = resolve_file_path(meta, incomplete_dir, i, had_part_suffix)
+        let dst = resolve_file_path(meta, completed_dir, i, false)
+        if src == dst {
+            continue
+        }
+        ensure_parent_dir(dst)?
+        let renamed = try {
+            std.sys.Fs.rename(src, dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed {
+            try {
+                let _ = std.sys.Fs.copy_file(src, dst)?
+                std.sys.Fs.remove(src)?
+            } catch {
+                err => fail StorageError.Io { err: err },
+            }
+        }
+    }
+}
+
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { StorageError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(file_path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail StorageError.Io { err: err },
+            }
+        }
+    }
+}

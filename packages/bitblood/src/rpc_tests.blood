@@ -1,0 +1,153 @@
+namespace bitblood.rpc_tests
+
+test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rpc_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+        let db_path = tmp.join("bitblood.db")?
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let expected_sid = eng.session_id.clone()
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // 1. session-get
+        let sg_raw = bitblood.rpc.dispatch_rpc(
+            shared,
+            "session-get",
+            std.json.Value.Null,
+            .Some(1),
+        )
+        let sg = std.json.decode<std.json.Value>(sg_raw)?
+        assert sg.get("result")?.as_str() == .Some("success")
+        assert sg.get("tag")?.as_i64() == .Some(1)
+        let sg_args = sg.get("arguments")?
+        assert sg_args.get("rpc-version")?.as_i64() == .Some(17)
+
+        // 2. torrent-add via base64 metainfo (Sonarr/Radarr path)
+        let payload: Vec<u8> = Vec.filled(16384, 0x77u8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("Show.S01E01.mkv", payload, 16384, .None)
+        let b64 = std.enc.base64_str(raw_t, std.enc.Base64.Standard)
+        let add_args = std.json.decode<std.json.Value>(
+            "{\"metainfo\":${std.json.encode(b64)},\"paused\":false,\"labels\":[\"tv\"]}",
+        )?
+        let add_raw = bitblood.rpc.dispatch_rpc(shared, "torrent-add", add_args, .Some(2))
+        let add_v = std.json.decode<std.json.Value>(add_raw)?
+        assert add_v.get("result")?.as_str() == .Some("success")
+        let added_obj = add_v.get("arguments")?.get("torrent-added")?
+        let tid = added_obj.get("id")?.as_i64() ?? -1
+        assert tid > 0
+        assert added_obj.get("name")?.as_str() == .Some("Show.S01E01.mkv")
+
+        // 3. torrent-add via magnet link
+        let mag_args = std.json.decode<std.json.Value>(
+            "{\"filename\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Movie.2026\",\"labels\":[\"movies\"]}",
+        )?
+        let mag_raw = bitblood.rpc.dispatch_rpc(shared, "torrent-add", mag_args, .Some(3))
+        let mag_v = std.json.decode<std.json.Value>(mag_raw)?
+        assert mag_v.get("result")?.as_str() == .Some("success")
+
+        // 4. torrent-get returns both torrents with Sonarr/Radarr fields
+        let tg_raw = bitblood.rpc.dispatch_rpc(shared, "torrent-get", std.json.Value.Null, .Some(4))
+        let tg_v = std.json.decode<std.json.Value>(tg_raw)?
+        let torrents = tg_v.get("arguments")?.get("torrents")?
+        assert torrents.len() == 2
+
+        // 5. torrent-stop & torrent-remove
+        let stop_args = std.json.decode<std.json.Value>("{\"ids\":[${tid}]}")?
+        let _ = bitblood.rpc.dispatch_rpc(shared, "torrent-stop", stop_args, .None)
+        let tg2_v = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-get", std.json.decode<std.json.Value>("{\"ids\":[${tid}]}")?, .None),
+        )?
+        assert tg2_v.get("arguments")?.get("torrents")?.at(0)?.get("status")?.as_i64() == .Some(0)
+
+        let rm_args = std.json.decode<std.json.Value>("{\"ids\":[${tid}],\"delete-local-data\":false}")?
+        let _ = bitblood.rpc.dispatch_rpc(shared, "torrent-remove", rm_args, .None)
+        let tg3_v = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-get", std.json.Value.Null, .None),
+        )?
+        assert tg3_v.get("arguments")?.get("torrents")?.len() == 1
+
+        // 6. Live HTTP server test: verify 409 X-Transmission-Session-Id handshake + Web UI + /health!
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let h_resp = http.Client.get("http://127.0.0.1:${port}/health")?
+            assert h_resp.is_ok()
+            assert h_resp.text()?.contains("bitblood")
+
+            let ui_resp = http.Client.get("http://127.0.0.1:${port}/")?
+            assert ui_resp.is_ok()
+            assert ui_resp.text()?.contains("BitBlood")
+
+            // GET /transmission/rpc without session header must return 409 with X-Transmission-Session-Id!
+            let r409 = http.Client.get("http://127.0.0.1:${port}/transmission/rpc")?
+            assert r409.status == 409u16
+            let sid = r409.header("X-Transmission-Session-Id") ?? ""
+            assert sid == expected_sid
+
+            // Live POST /transmission/rpc with valid session header (Sonarr/Radarr flow).
+            let post_opts = http.RequestOptions {
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("X-Transmission-Session-Id", sid),
+                ],
+            }
+            let r_ok = http.Client.post(
+                "http://127.0.0.1:${port}/transmission/rpc",
+                http.ClientBody.Text("{\"method\":\"session-get\",\"tag\":99}"),
+                post_opts,
+            )?
+            assert r_ok.status == 200u16
+            assert r_ok.text()?.contains("\"rpc-version\":17")
+        }
+    }
+}
