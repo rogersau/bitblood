@@ -779,3 +779,497 @@ test "integration: finalized reload, persist_progress batch, delete_torrent_data
         assert std.sys.Fs.exists(done_dir)?
     }
 }
+
+test "queue reorder, queue-size enforcement, and auto-promotion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_queue_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("done")?,
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            download_queue_enabled: true,
+            download_queue_size: 2,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+
+        // Add 4 unpaused downloading torrents (queue size = 2).
+        let t0 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("q0.bin", Vec.filled(16384, 0x10u8), 16384, .None),
+            .None, false, [],
+        )?
+        let t1 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("q1.bin", Vec.filled(16384, 0x11u8), 16384, .None),
+            .None, false, [],
+        )?
+        let t2 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("q2.bin", Vec.filled(16384, 0x12u8), 16384, .None),
+            .None, false, [],
+        )?
+        let t3 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("q3.bin", Vec.filled(16384, 0x13u8), 16384, .None),
+            .None, false, [],
+        )?
+
+        // Top 2 are STATUS_DOWNLOAD (4), bottom 2 are STATUS_DOWNLOAD_WAIT (3 = QueuedToDownload).
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].queue_position == 0
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].queue_position == 1
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].queue_position == 2
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].queue_position == 3
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        // Queued torrents MUST NOT dial outbound peers!
+        eng.add_peers(t0.id, [bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 1u8], port: 6881u16 }])
+        eng.add_peers(t1.id, [bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 2u8], port: 6881u16 }])
+        eng.add_peers(t2.id, [bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 3u8], port: 6881u16 }])
+        eng.add_peers(t3.id, [bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 4u8], port: 6881u16 }])
+        let dials = eng.pick_outbound_dial_jobs(1000, 8)
+        assert dials.len() == 2
+        assert dials[0].0 == t0.id
+        assert dials[1].0 == t1.id
+
+        // Move t3 to top -> order becomes [t3:0, t0:1, t1:2, t2:3]; t3 promoted & t1 demoted!
+        eng.queue_move_top([t3.id])
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].queue_position == 0
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].queue_position == 1
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].queue_position == 2
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].queue_position == 3
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        // Move t3 down -> [t0:0, t3:1, t1:2, t2:3]; move t2 up -> [t0:0, t3:1, t2:2, t1:3].
+        eng.queue_move_down([t3.id])
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].queue_position == 0
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].queue_position == 1
+        eng.queue_move_up([t2.id])
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].queue_position == 2
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].queue_position == 3
+
+        // Move t0 to bottom -> [t3:0, t2:1, t1:2, t0:3]; t2 auto-promoted, t0 demoted!
+        eng.queue_move_bottom([t0.id])
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].queue_position == 0
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].queue_position == 1
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].queue_position == 2
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].queue_position == 3
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        // Stopping active download t3 automatically promotes queued t1 to STATUS_DOWNLOAD!
+        eng.set_status_for_ids(.Some([t3.id]), false)
+        assert eng.torrents[eng.find_by_id(t3.id) ?? 0].status == bitblood.engine.STATUS_STOPPED
+        assert eng.torrents[eng.find_by_id(t2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(t0.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        // Reload from SQLite and verify queue positions & statuses persisted!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 4
+        assert eng2.torrents[eng2.find_by_id(t3.id) ?? 0].queue_position == 0
+        assert eng2.torrents[eng2.find_by_id(t2.id) ?? 0].queue_position == 1
+        assert eng2.torrents[eng2.find_by_id(t1.id) ?? 0].queue_position == 2
+        assert eng2.torrents[eng2.find_by_id(t0.id) ?? 0].queue_position == 3
+        assert eng2.torrents[eng2.find_by_id(t3.id) ?? 0].status == bitblood.engine.STATUS_STOPPED
+        assert eng2.torrents[eng2.find_by_id(t2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng2.torrents[eng2.find_by_id(t1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng2.torrents[eng2.find_by_id(t0.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+    }
+}
+
+test "seed-ratio and seed-idle auto-stop enforcement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_seed_limits_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let done_dir = tmp.join("done")?
+        std.sys.Fs.make_dir_all(done_dir)?
+
+        let p1: Vec<u8> = Vec.filled(32768, 0x21u8)
+        let p2: Vec<u8> = Vec.filled(32768, 0x22u8)
+        let p3: Vec<u8> = Vec.filled(32768, 0x23u8)
+        std.sys.Fs.write(std.path.join(done_dir, "s1.bin"), p1.clone())?
+        std.sys.Fs.write(std.path.join(done_dir, "s2.bin"), p2.clone())?
+        std.sys.Fs.write(std.path.join(done_dir, "s3.bin"), p3.clone())?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir,
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            seed_ratio_limited: true,
+            seed_ratio_limit_x100: 150, // 1.50x global ratio = 49152 bytes on 32768 byte torrent
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let s1 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("s1.bin", p1, 16384, .Some("http://tr.example/announce")),
+            .None, false, [],
+        )?
+        let s2 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("s2.bin", p2, 16384, .None),
+            .None, false, [],
+        )?
+        let s3 = eng.add_torrent_bytes(
+            bitblood_proto.metainfo.build_single_file_torrent("s3.bin", p3, 16384, .None),
+            .None, false, [],
+        )?
+        assert eng.torrents[0].status == bitblood.engine.STATUS_SEED
+        assert eng.torrents[1].status == bitblood.engine.STATUS_SEED
+        assert eng.torrents[2].status == bitblood.engine.STATUS_SEED
+
+        // s1 uses global ratio (1.5x); s2 is unlimited (mode=2); s3 uses single ratio (0.5x = 16384B).
+        eng.set_seed_ratio(s2.id, bitblood.engine.SEED_LIMIT_MODE_UNLIMITED, 200)
+        eng.set_seed_ratio(s3.id, bitblood.engine.SEED_LIMIT_MODE_SINGLE, 50)
+
+        let base_ms: i64 = 1000000000
+        eng.torrents[0].last_activity_ms = base_ms
+        eng.torrents[1].last_activity_ms = base_ms
+        eng.torrents[2].last_activity_ms = base_ms
+
+        // s1 just under 1.5x (49151), s2 huge (200000), s3 exact 0.5x (16384).
+        eng.torrents[0].uploaded = 49151
+        eng.torrents[1].uploaded = 200000
+        eng.torrents[2].uploaded = 16384
+
+        let stopped1 = eng.enforce_seed_limits(base_ms + 1000)
+        assert stopped1.len() == 1
+        assert eng.torrents[0].status == bitblood.engine.STATUS_SEED
+        assert eng.torrents[1].status == bitblood.engine.STATUS_SEED
+        assert eng.torrents[2].status == bitblood.engine.STATUS_STOPPED
+
+        // Bump s1 by 1 byte -> meets global 1.5x ratio and queues Stopped tracker event!
+        eng.torrents[0].uploaded = 49152
+        let stopped2 = eng.enforce_seed_limits(base_ms + 2000)
+        assert stopped2.len() == 1
+        assert eng.torrents[0].status == bitblood.engine.STATUS_STOPPED
+        assert eng.pending_tracker_events.len() == 1
+        assert eng.pending_tracker_events[0].event == bitblood_proto.tracker.AnnounceEvent.Stopped
+
+        // Now test seed-idle auto-stop on s2 (currently unlimited ratio, still seeding).
+        eng.set_global_seed_idle(true, 10) // 10 minutes = 600_000 ms
+        // Record upload activity at t = base_ms + 500s -> updates last_activity_ms!
+        let sess = eng.register_peer_session(
+            s2.id,
+            bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 5u8], port: 6881u16 },
+            false,
+        ) ?? 0
+        eng.record_upload_sample(s2.id, sess, 1024, (base_ms / 1000) + 500)
+        assert eng.torrents[1].last_activity_ms == base_ms + 500000
+
+        // 9 minutes after activity -> still seeding.
+        let stopped3 = eng.enforce_seed_limits(base_ms + 500000 + 540000)
+        assert stopped3.len() == 0
+        assert eng.torrents[1].status == bitblood.engine.STATUS_SEED
+
+        // 10 minutes after activity -> auto-stopped!
+        let stopped4 = eng.enforce_seed_limits(base_ms + 500000 + 600000)
+        assert stopped4.len() == 1
+        assert eng.torrents[1].status == bitblood.engine.STATUS_STOPPED
+    }
+}
+
+test "alternate-speed (turtle) schedule evaluator and dynamic rate limiter application" {
+    provide { std.sys.Host } {
+        // 1970-01-01 00:00:00 UTC was Thursday (day 0).
+        // Therefore:
+        //   Thu = day 0 (0)
+        //   Fri = day 1 (86400)
+        //   Sat = day 2 (172800)
+        //   Sun = day 3 (259200)
+        //   Mon = day 4 (345600)
+        let thu_00: i64 = 0
+        let fri_00: i64 = 86400
+        let sat_00: i64 = 172800
+
+        // 1. Daytime window 09:00 (540) .. 17:00 (1020) on weekdays (Mon..Fri = 62).
+        let daytime = bitblood.engine.AltSpeedConfig {
+            enabled: false,
+            down_kbps: 50,
+            up_kbps: 25,
+            time_enabled: true,
+            time_begin: 540,
+            time_end: 1020,
+            time_day: bitblood.engine.ALT_DAY_WEEKDAYS,
+        }
+        assert !bitblood.engine.is_alt_speed_active(thu_00 + 8 * 3600 + 59 * 60, daytime)
+        assert bitblood.engine.is_alt_speed_active(thu_00 + 9 * 3600, daytime)
+        assert bitblood.engine.is_alt_speed_active(thu_00 + 16 * 3600 + 59 * 60, daytime)
+        assert !bitblood.engine.is_alt_speed_active(thu_00 + 17 * 3600, daytime)
+        // Saturday 12:00 must NOT match weekdays mask.
+        assert !bitblood.engine.is_alt_speed_active(sat_00 + 12 * 3600, daytime)
+
+        // 2. Overnight wrap-around window 22:00 (1320) .. 06:00 (360) on Friday only!
+        let overnight = bitblood.engine.AltSpeedConfig {
+            enabled: false,
+            down_kbps: 30,
+            up_kbps: 15,
+            time_enabled: true,
+            time_begin: 1320,
+            time_end: 360,
+            time_day: bitblood.engine.ALT_DAY_FRIDAY,
+        }
+        // Friday 02:00 (belongs to Thursday night) -> inactive.
+        assert !bitblood.engine.is_alt_speed_active(fri_00 + 2 * 3600, overnight)
+        // Friday 21:59 -> inactive; Friday 22:00 & 23:30 -> active.
+        assert !bitblood.engine.is_alt_speed_active(fri_00 + 21 * 3600 + 59 * 60, overnight)
+        assert bitblood.engine.is_alt_speed_active(fri_00 + 22 * 3600, overnight)
+        assert bitblood.engine.is_alt_speed_active(fri_00 + 23 * 3600 + 30 * 60, overnight)
+        // Saturday 02:00 (tail of Friday's overnight window) -> active!
+        assert bitblood.engine.is_alt_speed_active(sat_00 + 2 * 3600, overnight)
+        // Saturday 06:00 -> inactive; Saturday 23:00 -> inactive.
+        assert !bitblood.engine.is_alt_speed_active(sat_00 + 6 * 3600, overnight)
+        assert !bitblood.engine.is_alt_speed_active(sat_00 + 23 * 3600, overnight)
+
+        // 3. Manual override `enabled: true` is active regardless of schedule/day.
+        let manual = bitblood.engine.AltSpeedConfig {
+            enabled: true,
+            down_kbps: 20,
+            up_kbps: 10,
+            time_enabled: false,
+            time_begin: 540,
+            time_end: 1020,
+            time_day: 0,
+        }
+        assert bitblood.engine.is_alt_speed_active(sat_00 + 12 * 3600, manual)
+
+        // 4. Dynamic rate limiter application on EngineState.
+        let cfg = bitblood.config.DaemonConfig {
+            speed_limit_down_enabled: false,
+            speed_limit_down_kbps: 0,
+            speed_limit_up_enabled: false,
+            speed_limit_up_kbps: 0,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        eng.set_alt_speed_config(daytime)
+
+        let t_ns: u64 = 10000000000
+        // Outside schedule (Thu 08:00) -> unthrottled.
+        assert !eng.update_alt_speed_state(thu_00 + 8 * 3600, t_ns)
+        assert eng.reserve_download_wait_ns(65536, t_ns) == 0
+        assert eng.reserve_download_wait_ns(65536, t_ns) == 0
+
+        // Inside schedule (Thu 10:00) -> throttled to 50 KB/s (burst 65536).
+        assert eng.update_alt_speed_state(thu_00 + 10 * 3600, t_ns)
+        let w1 = eng.reserve_download_wait_ns(65536, t_ns)
+        let w2 = eng.reserve_download_wait_ns(16384, t_ns)
+        assert w1 == 0
+        assert w2 > 0
+
+        // Outside schedule again (Thu 18:00) -> unthrottled again.
+        assert !eng.update_alt_speed_state(thu_00 + 18 * 3600, t_ns)
+        assert eng.reserve_download_wait_ns(65536, t_ns) == 0
+    }
+}
+
+test "magnet x.pe peer seeding, outbound PEX delta/cap, and private-torrent suppression" {
+    provide { std.sys.Host } {
+        let cfg = bitblood.config.DaemonConfig {
+            watch_dir_enabled: false,
+            download_queue_enabled: false,
+            pex_enabled: true,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+
+        // 1. Magnet `x.pe` endpoints are parsed and seeded directly into `known_peers`.
+        let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=linux.iso&x.pe=198.51.100.10:51413&x.pe=203.0.113.20:6881&x.pe=198.51.100.10:51413&x.pe=bad-host:99999&x.pe=%5B%3A%3A1%5D%3A6881"
+        let added = eng.add_magnet(uri, .None, false, [])?
+        assert eng.torrents[0].known_peers.len() == 2
+        let p1 = bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 10u8], port: 51413u16 }
+        let p2 = bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 20u8], port: 6881u16 }
+        assert eng.torrents[0].known_peers.contains(p1)
+        assert eng.torrents[0].known_peers.contains(p2)
+
+        // Verify seeded x.pe peers are immediately picked for outbound dialing!
+        let dials = eng.pick_outbound_dial_jobs(1000, 4)
+        assert dials.len() == 2
+        assert dials[0].0 == added.id
+
+        // 2. Outbound PEX delta computation, 50-peer cap, added/dropped encoding, and private suppression.
+        let self_peer = bitblood_proto.wire.PeerAddr { ip: [192u8, 0u8, 2u8, 1u8], port: 6881u16 }
+        let synth_inbound = bitblood_proto.wire.PeerAddr { ip: [0u8, 0u8, 0u8, 1u8], port: 1u16 }
+        let swarm_75: Vec<bitblood_proto.wire.PeerAddr> = [self_peer, synth_inbound]
+        for k in 1..76 {
+            swarm_75.push(bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, k.to_u8()], port: 6881u16 })
+        }
+
+        // Private torrent MUST return empty delta and None payload (BEP 27).
+        let priv_delta = bitblood.peer.compute_pex_delta([], swarm_75, self_peer, true)
+        assert priv_delta.added.len() == 0
+        assert priv_delta.dropped.len() == 0
+        assert bitblood.peer.build_pex_payload(true, true, [p1], []).is_none()
+
+        // Non-private torrent caps added to <= 50, excludes self & synthetic 0.x.y.z inbound.
+        let d1 = bitblood.peer.compute_pex_delta([], swarm_75, self_peer, false)
+        assert d1.added.len() == bitblood.peer.PEX_MAX_PEERS_PER_MSG
+        assert d1.dropped.len() == 0
+        assert !d1.added.contains(self_peer)
+        assert !d1.added.contains(synth_inbound)
+
+        let payload1_opt = bitblood.peer.build_pex_payload(false, true, d1.added, d1.dropped)
+        assert payload1_opt is .Some(_)
+        let decoded1 = bitblood_proto.wire.decode_pex(payload1_opt ?? [])?
+        assert decoded1.len() == 50
+
+        // Disconnect p1 and add p2 -> delta reports added=[p2], dropped=[p1], encoded with "dropped".
+        let d2 = bitblood.peer.compute_pex_delta([p1], [p2, self_peer], self_peer, false)
+        assert d2.added.len() == 1 && d2.added[0] == p2
+        assert d2.dropped.len() == 1 && d2.dropped[0] == p1
+        let payload2 = bitblood.peer.build_pex_payload(false, true, d2.added, d2.dropped) ?? []
+        let decoded_added = bitblood_proto.wire.decode_pex(payload2)?
+        assert decoded_added.len() == 1 && decoded_added[0] == p2
+        let raw_dict = bitblood_proto.bencode.decode(payload2)?
+        let dropped_bytes = raw_dict.dict_get_bytes("dropped") ?? []
+        let decoded_dropped = bitblood_proto.wire.decode_compact_peers_v4(dropped_bytes)
+        assert decoded_dropped.len() == 1 && decoded_dropped[0] == p1
+    }
+}
+
+test "SQLite persistence and schema migration for file wanted, priorities, sequential, queue, and completion hook queue" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_db_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let done_dir = tmp.join("done")?
+        let inc_dir = tmp.join("inc")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        // 1. Create a pre-P1 legacy schema database (without file_wanted_json / seed_idle / etc.)
+        //    and verify StateStore.open migrates idempotently!
+        {
+            let legacy_db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move legacy_db)
+            let _ = legacy_db.exec("""
+CREATE TABLE torrents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    info_hash TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    status INTEGER NOT NULL DEFAULT 4,
+    download_dir TEXT NOT NULL,
+    raw_info BLOB NOT NULL,
+    trackers_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    bitfield BLOB NOT NULL,
+    total_size INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT 0,
+    done_at INTEGER NOT NULL DEFAULT 0,
+    queue_position INTEGER NOT NULL DEFAULT 0,
+    is_private INTEGER NOT NULL DEFAULT 0,
+    error_string TEXT NOT NULL DEFAULT ''
+)
+""")?
+        }
+
+        // Opening StateStore twice verifies idempotent migration!
+        let st_check1 = bitblood.state.StateStore.open(db_path)?
+        bitblood.state.StateStore.close(move st_check1)
+        let st_check2 = bitblood.state.StateStore.open(db_path)?
+        bitblood.state.StateStore.close(move st_check2)
+
+        // 2. Persist multi-file selective wanted, priorities, sequential/first-last, queue_position, and seed limits.
+        let f0: Vec<u8> = Vec.filled(20000, 0xA1u8)
+        let f1: Vec<u8> = Vec.filled(20000, 0xB2u8)
+        let f2: Vec<u8> = Vec.filled(20000, 0xC3u8)
+        let raw_t = build_test_multi_file_torrent(
+            "MediaSet",
+            [
+                (["ep01.mkv"], f0.clone()),
+                (["ep02.mkv"], f1.clone()),
+                (["ep03.mkv"], f2.clone()),
+            ],
+            16384,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+        }
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        let added = eng1.add_torrent_bytes(raw_t, .None, false, ["shows"])?
+
+        eng1.set_files_wanted(added.id, [0], false)
+        eng1.set_file_priorities(added.id, [1], bitblood_proto.picker.PRIORITY_LOW)
+        eng1.set_file_priorities(added.id, [2], bitblood_proto.picker.PRIORITY_HIGH)
+        eng1.set_sequential(added.id, true, true)
+        eng1.set_seed_ratio(added.id, bitblood.engine.SEED_LIMIT_MODE_SINGLE, 175)
+        eng1.set_seed_idle(added.id, bitblood.engine.SEED_LIMIT_MODE_SINGLE, 45)
+
+        // Reload in a brand-new EngineState and verify EVERY field & derived picker state!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        let t = eng2.torrents[0]
+        assert t.file_wanted.len() == 3
+        assert !t.file_wanted[0] && t.file_wanted[1] && t.file_wanted[2]
+        assert t.file_priorities.len() == 3
+        assert t.file_priorities[1] == bitblood_proto.picker.PRIORITY_LOW
+        assert t.file_priorities[2] == bitblood_proto.picker.PRIORITY_HIGH
+        assert t.sequential_download
+        assert t.first_last_priority
+        assert t.seed_ratio_mode == bitblood.engine.SEED_LIMIT_MODE_SINGLE
+        assert t.seed_ratio_limit_x100 == 175
+        assert t.seed_idle_mode == bitblood.engine.SEED_LIMIT_MODE_SINGLE
+        assert t.seed_idle_limit == 45
+        if t.picker is .Some(p) {
+            assert !p.is_piece_wanted(0)
+            assert p.is_piece_wanted(1)
+            assert p.piece_priority(1) == bitblood_proto.picker.PRIORITY_LOW
+            assert p.is_piece_wanted(2)
+            assert p.piece_priority(2) == bitblood_proto.picker.PRIORITY_HIGH
+            assert p.sequential
+            assert p.first_last_priority
+        } else {
+            assert false
+        }
+
+        // 3. Verify completion event queue (`take_completed_events`) fires on completion via verify_torrents_unlocked.
+        let concat = std.bytes.Bytes.new()
+        concat.push_bytes(f0)
+        concat.push_bytes(f1)
+        concat.push_bytes(f2)
+        let all_data = concat.into_vec()
+        for pi in 0..meta.piece_count() {
+            let start = pi * 16384
+            let end = std.num.min(start + 16384, all_data.len())
+            bitblood.storage.write_block(meta, inc_dir, true, pi.to_u32(), 0u32, all_data[start..end])?
+        }
+        let shared2 = std.sync.Shared.new_mutex(move eng2)
+        defer std.sync.Shared.release_mutex(move shared2)
+        bitblood.engine.verify_torrents_unlocked(shared2, .Some([added.id]))
+
+        let events = std.sync.Shared.with_mutex(shared2) { mut eng =>
+            eng.take_completed_events()
+        }
+        assert events.len() == 1
+        assert events[0].id == added.id
+        assert events[0].name == "MediaSet"
+        assert events[0].info_hash_hex == added.hash_string
+        assert events[0].total_size == 60000
+        assert events[0].labels.len() == 1 && events[0].labels[0] == "shows"
+        assert events[0].completed_at_unix > 0
+        // Second drain must be empty.
+        let events_again = std.sync.Shared.with_mutex(shared2) { mut eng =>
+            eng.take_completed_events()
+        }
+        assert events_again.len() == 0
+    }
+}

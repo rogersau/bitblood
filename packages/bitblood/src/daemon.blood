@@ -272,6 +272,7 @@ pub fn run_outbound_dispatcher(
                             return false
                         }
                         if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+                            || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
                             || eng.torrents[idx].connected_peers.len() >= eng.config.peer_limit_per_torrent
                             || eng.torrents[idx].connected_peers.contains(paddr)
                         {
@@ -371,16 +372,20 @@ priv fn run_coordinator(
             eng.scan_watch_dir()
         }
 
-        // 2. Refresh sliding-window rates, run periodic tit-for-tat choker, collect due persists,
+        // 2. Evaluate alt-speed schedule, enforce seed ratio/idle auto-stop and download queue limits,
+        //    refresh sliding-window rates, run periodic tit-for-tat choker, collect due persists,
         //    collect one-shot Stopped tracker events, due tiered tracker announces, and round-robin dial jobs.
         let now = bitblood.engine.now_unix_secs()
+        let now_ms = bitblood.engine.now_unix_ms()
+        let now_ns = std.sys.Clock.now()
         let do_dht_tick = (now - last_dht_lookup_s) >= 60
         if do_dht_tick {
             last_dht_lookup_s = now
         }
 
-        let (dirty_db, dirty_rows, stopped_events, announce_jobs, dial_jobs, peer_id_copy, port_copy): (
+        let (dirty_db, dirty_rows, state_changed_rows, stopped_events, announce_jobs, dial_jobs, peer_id_copy, port_copy): (
             str,
+            Vec<bitblood.state.SavedTorrent>,
             Vec<bitblood.state.SavedTorrent>,
             Vec<bitblood.engine.PendingTrackerEvent>,
             Vec<ScheduledAnnounce>,
@@ -388,9 +393,18 @@ priv fn run_coordinator(
             [u8; 20],
             u16,
         ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+            let _ = eng.update_alt_speed_state(now, now_ns)
+            let changed_rows = eng.enforce_seed_limits(now_ms)
+            let queue_changed_ids = eng.enforce_download_queue()
+            for qi in 0..queue_changed_ids.len() {
+                if eng.find_by_id(queue_changed_ids[qi]) is .Some(qidx) {
+                    changed_rows.push(eng.torrents[qidx].to_saved())
+                }
+            }
             eng.refresh_rates(now)
             eng.run_choker_all(now)
             let (dbp, rows) = eng.collect_dirty_persists(now)
+            let db_for_changes = if dbp.is_empty() { eng.db_path.clone() } else { dbp.clone() }
 
             let evs: Vec<bitblood.engine.PendingTrackerEvent> = []
             while eng.pending_tracker_events.len() > 0 {
@@ -404,7 +418,11 @@ priv fn run_coordinator(
             let jobs: Vec<ScheduledAnnounce> = []
             for i in 0..eng.torrents.len() {
                 let st_code = eng.torrents[i].status
-                if st_code == bitblood.engine.STATUS_STOPPED {
+                if st_code == bitblood.engine.STATUS_STOPPED
+                    || st_code == bitblood.engine.STATUS_DOWNLOAD_WAIT
+                    || st_code == bitblood.engine.STATUS_CHECK_WAIT
+                    || st_code == bitblood.engine.STATUS_CHECK
+                {
                     continue
                 }
                 let tid = eng.torrents[i].id
@@ -445,11 +463,12 @@ priv fn run_coordinator(
             // Pick round-robin outbound dial jobs honoring backoff & limits.
             let batch_limit = std.num.max(eng.config.peer_limit_per_torrent, 16)
             let dials = eng.pick_outbound_dial_jobs(now, batch_limit)
-            (dbp, move rows, move evs, move jobs, move dials, eng.peer_id, eng.config.peer_port)
+            (db_for_changes, move rows, move changed_rows, move evs, move jobs, move dials, eng.peer_id, eng.config.peer_port)
         }
 
-        // 3. Persist periodic dirty piece progress outside the mutex via fast `StateStore.persist_progress`.
+        // 3. Persist periodic dirty piece progress and queue/seed-limit state transitions outside the mutex.
         bitblood.engine.persist_progress_batch(dirty_db, dirty_rows)
+        bitblood.engine.persist_saved_batch(dirty_db, state_changed_rows)
 
         // 4. Send queued Stopped events (from pause / remove) outside the mutex.
         for ei in 0..stopped_events.len() {
