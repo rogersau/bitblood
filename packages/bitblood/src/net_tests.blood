@@ -357,3 +357,591 @@ test "UDP tracker validates source address and retries on packet loss" {
         assert resp.peers[0] == expected_peer
     }
 }
+
+test "DHT BEP 32 dual-stack find_node want=[n4,n6] loopback" {
+    provide { std.sys.Host } {
+        let node_a = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_a)
+
+        let node_b = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_b)
+
+        let sample_v4 = bitblood_proto.dht.CompactNode {
+            id: [0x21u8; 20],
+            addr: bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, 42u8], port: 6881u16 },
+        }
+        let sample_v6 = bitblood_proto.dht.CompactNode6 {
+            id: [0x61u8; 20],
+            addr: bitblood_proto.dht.PeerAddr6 {
+                ip: [
+                    0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
+                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x61u8,
+                ],
+                port: 51413u16,
+            },
+        }
+        assert node_b.table.insert(sample_v4)
+        assert node_b.table6.insert(sample_v6)
+
+        let b_addr = std.sys.SocketAddr.localhost(node_b.port)
+        let q = bitblood_proto.dht.encode_find_node_with_want(
+            b"d6",
+            node_a.table.self_id,
+            [0x61u8; 20],
+            [bitblood_proto.dht.WANT_V4, bitblood_proto.dht.WANT_V6],
+        )
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, q)?
+        let _ = node_b.pump_for(40, .None)
+
+        // Pumping the response on node_a should ingest both IPv4 nodes and IPv6 nodes6!
+        let _ = node_a.pump_for(40, .None)
+        let learned_v4 = node_a.table.all_nodes()
+        let learned_v6 = node_a.table6.all_nodes()
+        assert learned_v4.contains(sample_v4)
+        assert learned_v6.len() == 1
+        assert learned_v6[0] == sample_v6
+    }
+}
+
+test "DHT routing table save/load snapshot roundtrip and stale-bucket refresh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_dht_snap_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let snap_path = tmp.join("dht_nodes.bencode")?
+
+        let node_a = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_a)
+
+        let node_b = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node_b)
+
+        // Insert node_b (IPv4 loopback) and a sample IPv6 node into node_a.
+        let c_b = bitblood_proto.dht.CompactNode {
+            id: node_b.table.self_id,
+            addr: bitblood_proto.wire.PeerAddr {
+                ip: [127u8, 0u8, 0u8, 1u8],
+                port: node_b.port,
+            },
+        }
+        let c_v6 = bitblood_proto.dht.CompactNode6 {
+            id: [0x7Eu8; 20],
+            addr: bitblood_proto.dht.PeerAddr6 {
+                ip: [
+                    0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
+                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x7Eu8,
+                ],
+                port: 33022u16,
+            },
+        }
+        assert node_a.table.insert_at(c_b, 1000)
+        assert node_a.table6.insert_at(c_v6, 1000)
+        node_a.save_routing_table(snap_path)?
+
+        // Restore into a fresh node and verify self_id + IPv4/IPv6 tables survive restart.
+        let restored = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move restored)
+        assert restored.should_bootstrap()
+        assert restored.load_routing_table_or_empty(tmp.join("nonexistent.bencode")?) == 0
+
+        let count = restored.load_routing_table(snap_path)?
+        assert count == 2
+        assert !restored.should_bootstrap()
+        assert restored.table.self_id == node_a.table.self_id
+        assert restored.table.all_nodes().contains(c_b)
+        assert restored.table6.all_nodes().contains(c_v6)
+
+        // Stale-bucket refresh: before 15 minutes nothing is refreshed.
+        let refreshed_early = node_a.refresh_stale_buckets_at(1000 + 60000, bitblood.dht.BUCKET_REFRESH_INTERVAL_MS)
+        assert refreshed_early == 0
+
+        // At >= 15 minutes, node_a refreshes the stale bucket by sending `find_node` to node_b
+        // with a random target falling inside that exact bucket!
+        let expected_bucket = bitblood_proto.dht.bucket_index(node_a.table.self_id, node_b.table.self_id)
+        let refreshed = node_a.refresh_stale_buckets_at(
+            1000 + bitblood.dht.BUCKET_REFRESH_INTERVAL_MS,
+            bitblood.dht.BUCKET_REFRESH_INTERVAL_MS,
+        )
+        assert refreshed >= 1
+
+        let rx = recv_dht_packet(node_b.sock, 250)?
+        if rx is bitblood_proto.dht.DhtPacket.Query { method, sender_id, target, .. } {
+            assert method == "find_node"
+            assert sender_id == node_a.table.self_id
+            let .Some(tgt) = target else {
+                assert false
+                return
+            }
+            assert bitblood_proto.dht.bucket_index(node_a.table.self_id, tgt) == expected_bucket
+        } else {
+            assert false
+        }
+
+        // Calling refresh again at the same timestamp must not re-fire (bucket was touched).
+        assert node_a.refresh_stale_buckets_at(
+            1000 + bitblood.dht.BUCKET_REFRESH_INTERVAL_MS,
+            bitblood.dht.BUCKET_REFRESH_INTERVAL_MS,
+        ) == 0
+    }
+}
+
+test "LPD BEP 14 packet codec, loopback announce/receive, cookie self-dedup, and private torrent guard" {
+    provide { std.sys.Host } {
+        let ih_pub: [u8; 20] = [0x33u8; 20]
+        let ih_priv: [u8; 20] = [0x44u8; 20]
+
+        // 1. Packet formatting & case-insensitive parsing + CR/LF header injection stripping.
+        let raw_pkt = bitblood.lpd.format_lpd_announce(
+            "239.192.152.143:6771\r\nEvil: injected",
+            51413u16,
+            ih_pub,
+            .Some("deadbeef01020304"),
+        )
+        let parsed = bitblood.lpd.parse_lpd_packet(raw_pkt)?
+        assert parsed.port == 51413u16
+        assert parsed.info_hash == ih_pub
+        assert parsed.cookie == .Some("deadbeef01020304")
+        assert !parsed.host.contains("\r") && !parsed.host.contains("\n")
+
+        // Mixed-case headers without optional cookie.
+        let ih_hex = bitblood_proto.metainfo.hash_to_hex(ih_pub)
+        let mixed = "BT-SEARCH * HTTP/1.1\r\nhOsT: 239.192.152.143:6771\r\npOrT: 6881\r\niNfOhAsH: ${ih_hex}\r\n\r\n"
+        let parsed_mixed = bitblood.lpd.parse_lpd_packet(std.bytes.of_str(mixed))?
+        assert parsed_mixed.port == 6881u16
+        assert parsed_mixed.info_hash == ih_pub
+        assert parsed_mixed.cookie == .None
+
+        // Reject invalid request line & port 0.
+        let bad_ok = try {
+            let _ = bitblood.lpd.parse_lpd_packet(b"GET / HTTP/1.1\r\nPort: 6881\r\n\r\n")?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !bad_ok
+
+        // 2. Live loopback LPD services.
+        let lpd_a = bitblood.lpd.LpdService.bind_custom(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.SocketAddr.localhost(0u16),
+            false,
+        )?
+        defer bitblood.lpd.LpdService.close(move lpd_a)
+
+        let lpd_b = bitblood.lpd.LpdService.bind_custom(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.SocketAddr.localhost(0u16),
+            false,
+        )?
+        defer bitblood.lpd.LpdService.close(move lpd_b)
+
+        assert lpd_a.cookie != lpd_b.cookie
+
+        // 2a. Self-dedup: lpd_a announces to itself -> cookie matches -> poll MUST return empty!
+        lpd_a.set_target(std.sys.SocketAddr.localhost(lpd_a.bind_port))
+        assert lpd_a.announce(ih_pub, 33022u16, false)?
+        let self_seen = lpd_a.poll(40)
+        assert self_seen.len() == 0
+
+        // 2b. Cross-peer discovery: lpd_a announces to lpd_b -> lpd_b discovers (ih_pub, 127.0.0.1, 33022).
+        lpd_a.set_target(std.sys.SocketAddr.localhost(lpd_b.bind_port))
+        assert lpd_a.announce(ih_pub, 33022u16, false)?
+        let discovered = lpd_b.poll(120)
+        assert discovered.len() == 1
+        let (d_ih, d_ip, d_port) = discovered[0]
+        assert d_ih == ih_pub
+        assert d_ip == [127u8, 0u8, 0u8, 1u8]
+        assert d_port == 33022u16
+
+        // 2c. BEP 27 private torrent guard: NEVER announces when is_private == true!
+        assert !lpd_a.announce(ih_priv, 33022u16, true)?
+        let priv_seen = lpd_b.poll(40)
+        assert priv_seen.len() == 0
+    }
+}
+
+priv fn run_mock_natpmp_server(
+    gw_sock: std.os.Fd,
+    rogue_sock: std.os.Fd,
+    ext_ip: [u8; 4],
+) needs { std.sys.Net, std.sys.Poll } {
+    // Handle 5 NAT-PMP requests:
+    //  1. external_address_request (preceded by a rogue spoofed packet from rogue_sock!)
+    //  2. TCP map request
+    //  3. UDP map request
+    //  4. external_address_request triggered by PortMapper.test_port
+    //  5. TCP unmap request (lifetime == 0)
+    for req_i in 0..5 {
+        let ready = try { bitblood.tracker.wait_readable(gw_sock, 1500)? } catch { _ => false }
+        if !ready { return }
+        let rx = std.bytes.Bytes.with_capacity(64)
+        let dinfo = try { std.sys.Net.recv_from(gw_sock, mut rx, 64)? } catch { _ => return }
+        let pkt = rx.view_of()
+        if pkt.len() < 2 { return }
+        let op = pkt[1]
+
+        if op == bitblood.nat.NAT_PMP_OP_EXTERNAL_ADDR {
+            // First send a spoofed external IP from rogue_sock (wrong port) — client MUST ignore it!
+            if req_i == 0 {
+                let spoof = std.bytes.Bytes.with_capacity(12)
+                spoof.push_byte(0u8)
+                spoof.push_byte(128u8)
+                spoof.push_u16_be(0u16)
+                spoof.push_u32_be(1u32)
+                spoof.push_bytes([1u8, 2u8, 3u8, 4u8])
+                try { let _ = std.sys.Net.send_to(rogue_sock, dinfo.addr, spoof.view_of())? } catch { _ => () }
+            }
+            let resp = std.bytes.Bytes.with_capacity(12)
+            resp.push_byte(0u8)
+            resp.push_byte(128u8)
+            resp.push_u16_be(0u16) // Success
+            resp.push_u32_be(98765u32) // epoch
+            resp.push_bytes(ext_ip)
+            try { let _ = std.sys.Net.send_to(gw_sock, dinfo.addr, resp.view_of())? } catch { _ => () }
+        } else if (op == bitblood.nat.NAT_PMP_OP_MAP_TCP || op == bitblood.nat.NAT_PMP_OP_MAP_UDP) && pkt.len() >= 12 {
+            let int_port = std.bytes.load_u16_be(pkt, 4)
+            let ext_port_req = std.bytes.load_u16_be(pkt, 6)
+            let lifetime = std.bytes.load_u32_be(pkt, 8)
+            let granted_ext = if lifetime == 0u32 {
+                0u16
+            } else if ext_port_req == 0u16 {
+                int_port
+            } else {
+                ext_port_req
+            }
+            let resp = std.bytes.Bytes.with_capacity(16)
+            resp.push_byte(0u8)
+            resp.push_byte(128u8 | op)
+            resp.push_u16_be(0u16) // Success
+            resp.push_u32_be(98766u32)
+            resp.push_u16_be(int_port)
+            resp.push_u16_be(granted_ext)
+            resp.push_u32_be(lifetime)
+            try { let _ = std.sys.Net.send_to(gw_sock, dinfo.addr, resp.view_of())? } catch { _ => () }
+        }
+    }
+}
+
+test "NAT-PMP RFC 6886 codec, loopback UDP server, PortMapper, and port-test reachability" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 1. Pure wire codec & error code validation.
+        let ext_req = bitblood.nat.encode_natpmp_external_address_request()
+        assert ext_req.len() == 2 && ext_req[0] == 0u8 && ext_req[1] == 0u8
+
+        let err_resp = std.bytes.Bytes.with_capacity(12)
+        err_resp.push_byte(0u8)
+        err_resp.push_byte(128u8)
+        err_resp.push_u16_be(2u16) // NotAuthorized
+        err_resp.push_u32_be(100u32)
+        err_resp.push_bytes([0u8, 0u8, 0u8, 0u8])
+        let pmp_err_code: Option<bitblood.nat.NatPmpResultCode> = try {
+            let _ = bitblood.nat.decode_natpmp_external_address_response(err_resp.view_of())?
+            .None
+        } catch {
+            bitblood.nat.NatError.PmpResult { code } => .Some(code),
+            _ => .None,
+        }
+        assert pmp_err_code == .Some(bitblood.nat.NatPmpResultCode.NotAuthorized)
+
+        // Linux /proc/net/route default gateway parsing (192.168.1.1 = 0101A8C0 little-endian).
+        let route_sample = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n"
+        assert bitblood.nat.parse_proc_net_route_gateway(route_sample) == .Some([192u8, 168u8, 1u8, 1u8])
+
+        // 2. Live loopback UDP NAT-PMP server + listening TCP socket for `port-test`.
+        let gw_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move gw_sock)
+        let gw_port = std.sys.Net.local_port(gw_sock)?
+
+        let rogue_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move rogue_sock)
+
+        let peer_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move peer_listener)
+        let peer_port = std.sys.Net.local_port(peer_listener)?
+
+        let ext_ip: [u8; 4] = [127u8, 0u8, 0u8, 1u8]
+        let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+
+        let mapped_ok = false
+        let port_test_open = false
+        let port_test_ext = false
+        let got_ext_ip: [u8; 4] = [0u8; 4]
+        let remaining_after_unmap: u64 = 99
+        let pt_ext_ip: Option<str> = .None
+        let pt_ext_port: Option<u16> = .None
+        scope {
+            let srv = fork {
+                run_mock_natpmp_server(gw_sock, rogue_sock, ext_ip)
+            }
+
+            try {
+                let mapper = bitblood.nat.PortMapper.with_natpmp(gw_addr, 1200)
+                got_ext_ip = mapper.external_ip()?
+
+                let tcp_map = mapper.map_port(peer_port, peer_port, 3600u32)?
+                let udp_map = mapper.map_port_proto(bitblood.nat.NatProtocol.Udp, peer_port, peer_port, 1800u32)?
+                if tcp_map.backend == bitblood.nat.MapperBackend.NatPmp
+                    && tcp_map.protocol == bitblood.nat.NatProtocol.Tcp
+                    && tcp_map.internal_port == peer_port
+                    && tcp_map.external_port == peer_port
+                    && tcp_map.lease_secs == 3600u32
+                    && udp_map.protocol == bitblood.nat.NatProtocol.Udp
+                    && udp_map.lease_secs == 1800u32
+                {
+                    mapped_ok = true
+                }
+
+                // Test `PortMapper.test_port` while peer_listener is listening on loopback & mapped.
+                let pt = mapper.test_port(peer_port, 500)
+                port_test_open = pt.port_is_open && pt.local_listening && pt.nat_mapped
+                port_test_ext = pt.external_reachable
+                pt_ext_ip = pt.external_ip
+                pt_ext_port = pt.external_port
+
+                // Unmap TCP (sends lifetime = 0) and verify removal from tracked mappings.
+                mapper.unmap_port(peer_port, peer_port)?
+                remaining_after_unmap = mapper.mappings.len()
+            } catch {
+                _ => (),
+            }
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+
+        assert got_ext_ip == ext_ip
+        assert mapped_ok
+        assert port_test_open
+        assert port_test_ext
+        assert pt_ext_ip == .Some("127.0.0.1")
+        assert pt_ext_port == .Some(peer_port)
+        assert remaining_after_unmap == 1
+    }
+}
+
+// Loopback mock UPnP-IGD HTTP server for end-to-end XML + SOAP testing.
+priv const ROUTE_IGD_DESC: u32 = 1u32
+priv const ROUTE_IGD_CTL: u32 = 2u32
+
+priv struct MockIgdState {
+    pub added_ports: Vec<u16>,
+    pub deleted_ports: Vec<u16>,
+}
+
+priv layer MockUpnpIgdApp(state: std.sync.Shared<std.sync.Mutex<MockIgdState>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/rootDesc.xml", ROUTE_IGD_DESC)?
+        b.add(http.Method.Post, "/ctl/IPConn", ROUTE_IGD_CTL)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == ROUTE_IGD_DESC {
+            let xml = """
+<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>
+        <controlURL>/ctl/CmnIfCfg</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>/ctl/IPConn</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>
+"""
+            return http.Response.text(200u16, xml).with_content_type("text/xml; charset=\"utf-8\"")
+        }
+        if req.route_id() == ROUTE_IGD_CTL {
+            let soap_action = req.header("SOAPAction") ?? ""
+            let body = std.text.from_utf8_lossy(req.body_bytes())
+            if soap_action.contains("GetExternalIPAddress") {
+                let resp_xml = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewExternalIPAddress>203.0.113.77</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
+                return http.Response.text(200u16, resp_xml).with_content_type("text/xml; charset=\"utf-8\"")
+            }
+            if soap_action.contains("AddPortMapping") {
+                if body.contains("<NewExternalPort>9999</NewExternalPort>") {
+                    let fault_xml = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                    return http.Response.text(500u16, fault_xml).with_content_type("text/xml; charset=\"utf-8\"")
+                }
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.added_ports.push(33022u16)
+                }
+                let resp_xml = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:AddPortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:Body></s:Envelope>"
+                return http.Response.text(200u16, resp_xml).with_content_type("text/xml; charset=\"utf-8\"")
+            }
+            if soap_action.contains("DeletePortMapping") {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.deleted_ports.push(33022u16)
+                }
+                let resp_xml = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:DeletePortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:Body></s:Envelope>"
+                return http.Response.text(200u16, resp_xml).with_content_type("text/xml; charset=\"utf-8\"")
+            }
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+priv fn run_mock_ssdp_responder(ssdp_sock: std.os.Fd, location_url: str) needs { std.sys.Net, std.sys.Poll } {
+    let ready = try { bitblood.tracker.wait_readable(ssdp_sock, 1500)? } catch { _ => false }
+    if !ready { return }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let dinfo = try { std.sys.Net.recv_from(ssdp_sock, mut buf, 2048)? } catch { _ => return }
+    let req_str = std.text.from_utf8_lossy(buf.view_of())
+    if !req_str.starts_with("M-SEARCH * HTTP/1.1") {
+        return
+    }
+    let reply = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: uuid:mock-igd-1::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: ${location_url}\r\nSERVER: MockRouter/1.0 UPnP/1.1\r\n\r\n"
+    try {
+        let _ = std.sys.Net.send_to(ssdp_sock, dinfo.addr, std.bytes.of_str(reply))?
+    } catch {
+        _ => (),
+    }
+}
+
+test "UPnP-IGD SSDP/XML/SOAP parsers and live loopback SSDP + HTTP mock server" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 1. Unit tests for SSDP builder/parser, URL resolution, and WANPPPConnection XML fallback.
+        let msearch = std.text.from_utf8_lossy(bitblood.nat.build_ssdp_msearch(bitblood.nat.UPNP_ST_IGD_V1, 2u32))
+        assert msearch.starts_with("M-SEARCH * HTTP/1.1\r\n")
+        assert msearch.contains("HOST: 239.255.255.250:1900\r\n")
+        assert msearch.contains("MAN: \"ssdp:discover\"\r\n")
+
+        assert bitblood.nat.resolve_url("http://192.168.1.1:5000/desc/root.xml", "/ctl/IPConn")? == "http://192.168.1.1:5000/ctl/IPConn"
+        assert bitblood.nat.resolve_url("http://192.168.1.1:5000/desc/root.xml", "ctl/IPConn")? == "http://192.168.1.1:5000/desc/ctl/IPConn"
+        assert bitblood.nat.resolve_url("http://192.168.1.1:5000/root.xml", "http://192.168.1.1:5001/upnp")? == "http://192.168.1.1:5001/upnp"
+
+        let ppp_xml = "<root><URLBase>http://192.168.1.1:49152</URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/upnp/control/WANPPPConn1</controlURL></service></serviceList></root>"
+        let ppp_svc = bitblood.nat.parse_igd_control_url(ppp_xml, "http://192.168.1.1:80/igd.xml")?
+        assert ppp_svc.service_type == bitblood.nat.UPNP_SVC_WANPPP_V1
+        assert ppp_svc.control_url == "http://192.168.1.1:49152/upnp/control/WANPPPConn1"
+
+        // 2. End-to-end live loopback SSDP discovery -> HTTP GET IGD XML -> SOAP control via PortMapper.
+        let ssdp_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move ssdp_sock)
+        let ssdp_port = std.sys.Net.local_port(ssdp_sock)?
+
+        let http_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move http_listener)
+        let http_port = std.sys.Net.local_port(http_listener)?
+        let location_url = "http://127.0.0.1:${http_port}/rootDesc.xml"
+
+        let igd_state = std.sync.Shared.new_mutex(MockIgdState { added_ports: [], deleted_ports: [] })
+        defer std.sync.Shared.release_mutex(move igd_state)
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let discovered_loc = ""
+        let got_svc_type = ""
+        let got_ctrl_url = ""
+        let got_ext_ip: [u8; 4] = [0u8; 4]
+        let map_ok = false
+        let conflict_code: i64 = 0
+        let remaining_upnp: u64 = 99
+
+        scope {
+            let ssdp_task = fork {
+                run_mock_ssdp_responder(ssdp_sock, location_url)
+            }
+            let http_task = fork {
+                let st = igd_state.share()
+                defer std.sync.Shared.release_mutex(move st)
+                let sp = stop.share()
+                defer std.sync.Shared.release_atomic(move sp)
+                let opts = http.ServeOptions {
+                    addr: http.ANY_ADDR,
+                    tick_ms: .Some(25),
+                    drain_ms: 200,
+                }
+                provide { MockUpnpIgdApp(st) } {
+                    try {
+                        http.serve_on(http_listener, opts) { _ms =>
+                            let done = std.sync.Shared.with(sp) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            try {
+                // Step A: SSDP M-SEARCH on loopback.
+                let resps = bitblood.nat.ssdp_discover(
+                    std.sys.SocketAddr.localhost(ssdp_port),
+                    bitblood.nat.UPNP_ST_IGD_V1,
+                    300,
+                )?
+                if resps.len() == 1 {
+                    discovered_loc = resps[0].location.clone()
+
+                    // Step B: Fetch & parse IGD XML via http.Client.
+                    let svc = bitblood.nat.upnp_fetch_service(discovered_loc, 1500)?
+                    got_svc_type = svc.service_type.clone()
+                    got_ctrl_url = svc.control_url.clone()
+
+                    // Step C: Execute SOAP GetExternalIPAddress, AddPortMapping, Fault 718, DeletePortMapping via PortMapper.
+                    let mapper = bitblood.nat.PortMapper.with_upnp(svc, "192.168.1.50", 1500)
+                    got_ext_ip = mapper.external_ip()?
+
+                    let mp = mapper.map_port(33022u16, 33022u16, 3600u32)?
+                    if mp.backend == bitblood.nat.MapperBackend.UpnpIgd && mp.external_port == 33022u16 {
+                        map_ok = true
+                    }
+
+                    // Port 9999 triggers SOAP Fault 718 (ConflictInMappingEntry).
+                    try {
+                        let _ = mapper.map_port(9999u16, 9999u16, 3600u32)?
+                    } catch {
+                        bitblood.nat.NatError.UpnpFault { code, .. } => {
+                            conflict_code = code
+                        },
+                        _ => (),
+                    }
+
+                    mapper.unmap_port(33022u16, 33022u16)?
+                    remaining_upnp = mapper.mappings.len()
+                }
+            } catch {
+                _ => (),
+            }
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move ssdp_task)
+            let _ = std.tasks.Task.join(move http_task)
+        }
+
+        assert discovered_loc == location_url
+        assert got_svc_type == bitblood.nat.UPNP_SVC_WANIP_V1
+        assert got_ctrl_url == "http://127.0.0.1:${http_port}/ctl/IPConn"
+        assert got_ext_ip == [203u8, 0u8, 113u8, 77u8]
+        assert map_ok
+        assert conflict_code == 718
+        assert remaining_upnp == 0
+        let (added_len, deleted_len) = std.sync.Shared.with_mutex(igd_state) { st =>
+            (st.added_ports.len(), st.deleted_ports.len())
+        }
+        assert added_len == 1
+        assert deleted_len == 1
+    }
+}

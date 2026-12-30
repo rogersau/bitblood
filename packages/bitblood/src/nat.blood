@@ -1,0 +1,1642 @@
+namespace bitblood.nat
+
+// ---------------------------------------------------------------------------
+// NAT-PMP (RFC 6886) & UPnP-IGD Constants
+// ---------------------------------------------------------------------------
+
+pub const NAT_PMP_PORT: u16 = 5351u16
+pub const NAT_PMP_VERSION: u8 = 0u8
+pub const NAT_PMP_OP_EXTERNAL_ADDR: u8 = 0u8
+pub const NAT_PMP_OP_MAP_UDP: u8 = 1u8
+pub const NAT_PMP_OP_MAP_TCP: u8 = 2u8
+pub const NAT_PMP_RESPONSE_BIT: u8 = 128u8
+
+pub const SSDP_MULTICAST_IP: [u8; 4] = [239u8, 255u8, 255u8, 250u8]
+pub const SSDP_PORT: u16 = 1900u16
+
+pub const UPNP_ST_IGD_V1: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+pub const UPNP_ST_IGD_V2: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:2"
+pub const UPNP_SVC_WANIP_V1: str = "urn:schemas-upnp-org:service:WANIPConnection:1"
+pub const UPNP_SVC_WANIP_V2: str = "urn:schemas-upnp-org:service:WANIPConnection:2"
+pub const UPNP_SVC_WANPPP_V1: str = "urn:schemas-upnp-org:service:WANPPPConnection:1"
+
+/// Bounded response sizes to prevent OOM DoS from malformed/rogue LAN gateways.
+pub const UPNP_MAX_XML_BYTES: u64 = 262144 // 256 KiB
+pub const UPNP_MAX_SOAP_BYTES: u64 = 65536 // 64 KiB
+pub const DEFAULT_NAT_TIMEOUT_MS: u64 = 2000
+pub const DEFAULT_LEASE_SECS: u32 = 3600u32
+
+// ---------------------------------------------------------------------------
+// Core Types & Errors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NatProtocol {
+    Tcp,
+    Udp,
+}
+
+pub fn NatProtocol.as_upnp_str(p: NatProtocol) -> str {
+    match p {
+        NatProtocol.Tcp => "TCP",
+        NatProtocol.Udp => "UDP",
+    }
+}
+
+pub fn NatProtocol.natpmp_opcode(p: NatProtocol) -> u8 {
+    match p {
+        NatProtocol.Udp => NAT_PMP_OP_MAP_UDP,
+        NatProtocol.Tcp => NAT_PMP_OP_MAP_TCP,
+    }
+}
+
+/// RFC 6886 Section 3.5 NAT-PMP result codes.
+@derive(Copy, Eq, Show)
+pub enum NatPmpResultCode {
+    Success,
+    UnsupportedVersion,
+    NotAuthorized,
+    NetworkFailure,
+    OutOfResources,
+    UnsupportedOpcode,
+    Unknown { code: u16 },
+}
+
+pub fn NatPmpResultCode.from_u16(code: u16) -> NatPmpResultCode {
+    if code == 0u16 {
+        NatPmpResultCode.Success
+    } else if code == 1u16 {
+        NatPmpResultCode.UnsupportedVersion
+    } else if code == 2u16 {
+        NatPmpResultCode.NotAuthorized
+    } else if code == 3u16 {
+        NatPmpResultCode.NetworkFailure
+    } else if code == 4u16 {
+        NatPmpResultCode.OutOfResources
+    } else if code == 5u16 {
+        NatPmpResultCode.UnsupportedOpcode
+    } else {
+        NatPmpResultCode.Unknown { code: code }
+    }
+}
+
+@derive(Eq, Show)
+pub enum NatError {
+    BadPacket,
+    UnsupportedVersion { version: u8 },
+    PmpResult { code: NatPmpResultCode },
+    Timeout,
+    Io { err: std.sys.IoError },
+    Http { reason: str },
+    UpnpFault { code: i64, description: str },
+    NoService,
+    InvalidUrl { url: str },
+    NotConfigured,
+}
+
+/// Decoded RFC 6886 external address response.
+@derive(Copy, Eq, Show)
+pub struct NatPmpExternalAddr {
+    pub epoch_secs: u32,
+    pub external_ip: [u8; 4],
+}
+
+/// Decoded RFC 6886 port mapping response.
+@derive(Copy, Eq, Show)
+pub struct NatPmpMapping {
+    pub protocol: NatProtocol,
+    pub epoch_secs: u32,
+    pub internal_port: u16,
+    pub external_port: u16,
+    pub lifetime_secs: u32,
+}
+
+/// Parsed SSDP M-SEARCH unicast response from an IGD router.
+@derive(Eq, Show)
+pub struct SsdpResponse {
+    pub location: str,
+    pub st: str,
+    pub usn: str,
+    pub server: str,
+}
+
+/// Discovered UPnP-IGD WAN connection service endpoint.
+@derive(Eq, Show)
+pub struct UpnpService {
+    pub service_type: str,
+    pub control_url: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapperBackend {
+    None,
+    NatPmp,
+    UpnpIgd,
+}
+
+/// Active port mapping tracked by `PortMapper`.
+@derive(Copy, Eq)
+pub struct MappedPort {
+    pub backend: MapperBackend,
+    pub protocol: NatProtocol,
+    pub internal_port: u16,
+    pub external_port: u16,
+    pub lease_secs: u32,
+    pub external_ip: Option<[u8; 4]>,
+    pub mapped_at_ms: u64,
+}
+
+/// Detailed port reachability and NAT mapping status suitable for `rpc.blood` `port-test`.
+@derive(Eq, Show)
+pub struct PortTestResult {
+    pub port_is_open: bool,
+    pub local_listening: bool,
+    pub nat_mapped: bool,
+    pub external_reachable: bool,
+    pub backend: MapperBackend,
+    pub external_ip: Option<str>,
+    pub external_port: Option<u16>,
+    pub detail: str,
+}
+
+pub fn format_ipv4(ip: [u8; 4]) -> str {
+    "${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}"
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6886 NAT-PMP Wire Codecs & UDP Client
+// ---------------------------------------------------------------------------
+
+/// Encode RFC 6886 Section 3.2 external address request (2 bytes: version=0, opcode=0).
+pub fn encode_natpmp_external_address_request() -> Vec<u8> {
+    [NAT_PMP_VERSION, NAT_PMP_OP_EXTERNAL_ADDR].to_vec()
+}
+
+/// Decode and validate RFC 6886 Section 3.2 external address response (12 bytes).
+pub fn decode_natpmp_external_address_response(raw: [u8]) -> NatPmpExternalAddr fails { NatError } {
+    if raw.len() < 12 {
+        fail NatError.BadPacket
+    }
+    let version = raw[0]
+    if version != NAT_PMP_VERSION {
+        fail NatError.UnsupportedVersion { version: version }
+    }
+    let opcode = raw[1]
+    if opcode != (NAT_PMP_RESPONSE_BIT | NAT_PMP_OP_EXTERNAL_ADDR) {
+        fail NatError.BadPacket
+    }
+    let result_raw = std.bytes.load_u16_be(raw, 2)
+    let result_code = NatPmpResultCode.from_u16(result_raw)
+    if result_code != NatPmpResultCode.Success {
+        fail NatError.PmpResult { code: result_code }
+    }
+    let epoch_secs = std.bytes.load_u32_be(raw, 4)
+    NatPmpExternalAddr {
+        epoch_secs: epoch_secs,
+        external_ip: [raw[8], raw[9], raw[10], raw[11]],
+    }
+}
+
+/// Encode RFC 6886 Section 3.3 UDP/TCP port mapping request (12 bytes).
+/// Setting `lifetime_secs == 0` requests deletion of the mapping.
+pub fn encode_natpmp_map_request(
+    proto: NatProtocol,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_byte(NAT_PMP_VERSION)
+    b.push_byte(proto.natpmp_opcode())
+    b.push_u16_be(0u16) // reserved
+    b.push_u16_be(internal_port)
+    b.push_u16_be(external_port)
+    b.push_u32_be(lifetime_secs)
+    b.into_vec()
+}
+
+/// Decode and validate RFC 6886 Section 3.3 port mapping response (16 bytes).
+pub fn decode_natpmp_map_response(
+    raw: [u8],
+    expected_proto: NatProtocol,
+    expected_internal_port: u16,
+) -> NatPmpMapping fails { NatError } {
+    if raw.len() < 16 {
+        fail NatError.BadPacket
+    }
+    let version = raw[0]
+    if version != NAT_PMP_VERSION {
+        fail NatError.UnsupportedVersion { version: version }
+    }
+    let expected_op = NAT_PMP_RESPONSE_BIT | expected_proto.natpmp_opcode()
+    if raw[1] != expected_op {
+        fail NatError.BadPacket
+    }
+    let result_raw = std.bytes.load_u16_be(raw, 2)
+    let result_code = NatPmpResultCode.from_u16(result_raw)
+    if result_code != NatPmpResultCode.Success {
+        fail NatError.PmpResult { code: result_code }
+    }
+    let epoch_secs = std.bytes.load_u32_be(raw, 4)
+    let internal_port = std.bytes.load_u16_be(raw, 8)
+    let external_port = std.bytes.load_u16_be(raw, 10)
+    let lifetime_secs = std.bytes.load_u32_be(raw, 12)
+    if internal_port != expected_internal_port {
+        fail NatError.BadPacket
+    }
+    NatPmpMapping {
+        protocol: expected_proto,
+        epoch_secs: epoch_secs,
+        internal_port: internal_port,
+        external_port: external_port,
+        lifetime_secs: lifetime_secs,
+    }
+}
+
+/// Issue a live RFC 6886 external address request to `gateway` (usually gateway:5351).
+pub fn external_address_request(
+    gateway: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> NatPmpExternalAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let req = encode_natpmp_external_address_request()
+    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    decode_natpmp_external_address_response(resp)?
+}
+
+/// Issue a live RFC 6886 TCP port mapping request (`lifetime_secs == 0` deletes the mapping).
+pub fn map_port_tcp(
+    gateway: std.sys.SocketAddr,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+    timeout_ms: u64,
+) -> NatPmpMapping needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let req = encode_natpmp_map_request(NatProtocol.Tcp, internal_port, external_port, lifetime_secs)
+    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    decode_natpmp_map_response(resp, NatProtocol.Tcp, internal_port)?
+}
+
+/// Issue a live RFC 6886 UDP port mapping request (`lifetime_secs == 0` deletes the mapping).
+pub fn map_port_udp(
+    gateway: std.sys.SocketAddr,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+    timeout_ms: u64,
+) -> NatPmpMapping needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let req = encode_natpmp_map_request(NatProtocol.Udp, internal_port, external_port, lifetime_secs)
+    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    decode_natpmp_map_response(resp, NatProtocol.Udp, internal_port)?
+}
+
+/// Send a NAT-PMP UDP request with source-address verification and RFC 6886 exponential backoff.
+priv fn natpmp_udp_exchange(
+    gateway: std.sys.SocketAddr,
+    req: [u8],
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
+    let sock = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    try {
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+
+    let start_ms = now_mono_ms()
+    let deadline_ms = start_ms + eff_timeout
+    let retry_ms: u64 = 250 // RFC 6886 Section 3.1 initial retransmit interval
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    for _attempt in 0..5 {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            break
+        }
+        try {
+            let _ = std.sys.Net.send_to(sock, gateway, req)?
+        } catch {
+            err => fail NatError.Io { err: err },
+        }
+
+        let rem_total = deadline_ms - now
+        let slice_ms = std.num.min(retry_ms, rem_total)
+        let slice_deadline = now + slice_ms
+        let ignored: u64 = 0
+
+        while ignored < 32 {
+            let cur = now_mono_ms()
+            if cur >= slice_deadline {
+                break
+            }
+            let wait_ms = std.num.min(slice_deadline - cur, 60000)
+            events.clear()
+            let n = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
+            } catch {
+                err => fail NatError.Io { err: err },
+            }
+            if n == 0 {
+                break
+            }
+            let buf = std.bytes.Bytes.with_capacity(64)
+            let dinfo = try {
+                std.sys.Net.recv_from(sock, mut buf, 64)?
+            } catch {
+                err => fail NatError.Io { err: err },
+            }
+            // RFC 6886 Section 3.1: discard packets not originating from the gateway address/port.
+            if !bitblood.tracker.sockaddr_eq(dinfo.addr, gateway) {
+                ignored += 1
+                continue
+            }
+            return buf.into_vec()
+        }
+        retry_ms = std.num.min(retry_ms * 2, 4000)
+    }
+
+    fail NatError.Timeout
+}
+
+/// Parse the default IPv4 gateway from Linux `/proc/net/route` table text.
+pub fn parse_proc_net_route_gateway(content: str) -> Option<[u8; 4]> {
+    let lines = split_lines(content)
+    for i in 1..lines.len() {
+        let fields = split_ws(lines[i])
+        if fields.len() >= 3 {
+            if fields[1] == "00000000" && fields[2].len() == 8 {
+                let gw_opt: Option<Vec<u8>> = try {
+                    .Some(std.text.from_hex(fields[2])?)
+                } catch {
+                    _ => .None,
+                }
+                if gw_opt is .Some(b) {
+                    if b.len() == 4 {
+                        // Linux `/proc/net/route` prints little-endian hex on x86_64/arm64 hosts:
+                        // e.g. 192.168.1.1 -> "0101A8C0" -> bytes [0x01, 0x01, 0xA8, 0xC0] -> [192, 168, 1, 1].
+                        let ip = [b[3], b[2], b[1], b[0]]
+                        if !(ip[0] == 0u8 && ip[1] == 0u8 && ip[2] == 0u8 && ip[3] == 0u8) {
+                            return .Some(ip)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Best-effort detection of the host's default IPv4 gateway via `/proc/net/route`.
+pub fn detect_default_gateway() -> Option<[u8; 4]> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/net/route")?)
+    } catch {
+        _ => .None,
+    }
+    if raw_opt is .Some(content) {
+        parse_proc_net_route_gateway(content)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UPnP-IGD: SSDP Discovery, XML Device Description, & SOAP Control
+// ---------------------------------------------------------------------------
+
+/// Build an SSDP `M-SEARCH * HTTP/1.1` discovery datagram.
+pub fn build_ssdp_msearch(search_target: str, mx_secs: u32) -> Vec<u8> {
+    let mx = if mx_secs == 0u32 { 2u32 } else { std.num.min(mx_secs, 5u32) }
+    let b = std.text.Builder.with_capacity(200)
+    b.push_str("M-SEARCH * HTTP/1.1\r\n")
+    b.push_str("HOST: 239.255.255.250:1900\r\n")
+    b.push_str("MAN: \"ssdp:discover\"\r\n")
+    b.push_str("MX: ")
+    b.push_u64(mx.to_u64())
+    b.push_str("\r\n")
+    b.push_str("ST: ")
+    b.push_str(search_target)
+    b.push_str("\r\n\r\n")
+    b.into_bytes().into_vec()
+}
+
+/// Parse an SSDP unicast HTTP/1.1 200 OK discovery response, extracting `LOCATION`, `ST`, `USN`, `SERVER`.
+pub fn parse_ssdp_response(raw: [u8]) -> SsdpResponse fails { NatError } {
+    if raw.len() == 0 || raw.len() > 8192 {
+        fail NatError.BadPacket
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail NatError.BadPacket,
+    }
+    let lines = split_lines(text)
+    if lines.len() < 2 {
+        fail NatError.BadPacket
+    }
+    let status_line = std.text.trim(lines[0])
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        fail NatError.BadPacket
+    }
+
+    let location = ""
+    let st = ""
+    let usn = ""
+    let server = ""
+
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            break
+        }
+        let colon_opt: Option<u64> = try {
+            .Some(std.text.find(line, ":")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(colon_idx) = colon_opt else {
+            continue
+        }
+        let name = std.text.ascii_lower_str(std.text.trim(slice_str(line, 0, colon_idx)))
+        let val = std.text.trim(slice_str(line, colon_idx + 1, line.len()))
+        if name == "location" {
+            location = val
+        } else if name == "st" {
+            st = val
+        } else if name == "usn" {
+            usn = val
+        } else if name == "server" {
+            server = val
+        }
+    }
+
+    if !(location.starts_with("http://") || location.starts_with("https://")) {
+        fail NatError.BadPacket
+    }
+    SsdpResponse {
+        location: location,
+        st: st,
+        usn: usn,
+        server: server,
+    }
+}
+
+/// Send an SSDP `M-SEARCH` datagram to `target_addr` (usually `239.255.255.250:1900`, or a loopback
+/// test server) and collect deduplicated SSDP responses within `timeout_ms`.
+pub fn ssdp_discover(
+    target_addr: std.sys.SocketAddr,
+    search_target: str,
+    timeout_ms: u64,
+) -> Vec<SsdpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
+    let sock = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    try {
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+
+    let mx_secs: u32 = if eff_timeout >= 2000 { 2u32 } else { 1u32 }
+    let pkt = build_ssdp_msearch(search_target, mx_secs)
+    try {
+        let _ = std.sys.Net.send_to(sock, target_addr, pkt)?
+    } catch {
+        err => fail NatError.Io { err: err },
+    }
+
+    let out: Vec<SsdpResponse> = []
+    let seen_locs: Vec<str> = []
+    let deadline_ms = now_mono_ms() + eff_timeout
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let count: u64 = 0
+
+    while count < 32 {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            break
+        }
+        let wait_ms = std.num.min(deadline_ms - now, 60000)
+        events.clear()
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
+        } catch {
+            err => fail NatError.Io { err: err },
+        }
+        if n == 0 {
+            break
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let dinfo_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(sock, mut buf, 4096)?)
+        } catch {
+            _ => .None,
+        }
+        if dinfo_opt.is_none() {
+            continue
+        }
+        count += 1
+        let parsed_opt: Option<SsdpResponse> = try {
+            .Some(parse_ssdp_response(buf.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        if parsed_opt is .Some(resp) {
+            if !seen_locs.contains(resp.location) {
+                seen_locs.push(resp.location.clone())
+                out.push(move resp)
+            }
+        }
+    }
+
+    out
+}
+
+/// Resolve a relative or absolute UPnP `controlURL` against `base_url` (`URLBase` or SSDP `LOCATION`).
+pub fn resolve_url(base_url: str, rel: str) -> str fails { NatError } {
+    let trimmed = std.text.trim(rel)
+    if trimmed.is_empty() {
+        fail NatError.InvalidUrl { url: rel.clone() }
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed
+    }
+
+    let scheme_end_opt: Option<u64> = try {
+        .Some(std.text.find(base_url, "://")?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(scheme_end) = scheme_end_opt else {
+        fail NatError.InvalidUrl { url: base_url.clone() }
+    }
+    let auth_start = scheme_end + 3
+    let path_start_opt: Option<u64> = try {
+        .Some(std.text.find_from(base_url, "/", auth_start)?)
+    } catch {
+        _ => .None,
+    }
+    let origin = if path_start_opt is .Some(ps) {
+        slice_str(base_url, 0, ps)
+    } else {
+        base_url.clone()
+    }
+
+    if trimmed.starts_with("/") {
+        return "${origin}${trimmed}"
+    }
+
+    // Relative path without leading '/': resolve against parent directory of `base_url`.
+    let base_path = if path_start_opt is .Some(ps) {
+        slice_str(base_url, ps, base_url.len())
+    } else {
+        "/"
+    }
+    let last_slash_opt: Option<u64> = try {
+        .Some(std.text.rfind(base_path, "/")?)
+    } catch {
+        _ => .None,
+    }
+    let dir_prefix = if last_slash_opt is .Some(ls) {
+        slice_str(base_path, 0, ls + 1)
+    } else {
+        "/"
+    }
+    "${origin}${dir_prefix}${trimmed}"
+}
+
+/// Parse an UPnP-IGD XML device description, finding a `WANIPConnection` (v2/v1) or
+/// `WANPPPConnection` (v1) `<service>` entry and resolving its `<controlURL>`.
+pub fn parse_igd_control_url(xml: str, location_url: str) -> UpnpService fails { NatError } {
+    if xml.len() == 0 || xml.len() > UPNP_MAX_XML_BYTES {
+        fail NatError.NoService
+    }
+    let base_url = if extract_xml_text(xml, "URLBase") is .Some(ub) {
+        let t = std.text.trim(ub)
+        if t.starts_with("http://") || t.starts_with("https://") { t } else { location_url.clone() }
+    } else {
+        location_url.clone()
+    }
+
+    let services = extract_xml_blocks(xml, "service")
+    let fallback_ppp: Option<UpnpService> = .None
+
+    for i in 0..services.len() {
+        let block = services[i]
+        let .Some(svc_type_raw) = extract_xml_text(block, "serviceType") else {
+            continue
+        }
+        let .Some(ctrl_raw) = extract_xml_text(block, "controlURL") else {
+            continue
+        }
+        let svc_type = std.text.trim(svc_type_raw)
+        let ctrl_trimmed = std.text.trim(ctrl_raw)
+        if ctrl_trimmed.is_empty() {
+            continue
+        }
+        if svc_type == UPNP_SVC_WANIP_V2 || svc_type == UPNP_SVC_WANIP_V1 {
+            let resolved = resolve_url(base_url, ctrl_trimmed)?
+            return UpnpService {
+                service_type: svc_type,
+                control_url: resolved,
+            }
+        }
+        if svc_type == UPNP_SVC_WANPPP_V1 && fallback_ppp.is_none() {
+            let resolved = resolve_url(base_url, ctrl_trimmed)?
+            fallback_ppp = .Some(UpnpService {
+                service_type: svc_type,
+                control_url: resolved,
+            })
+        }
+    }
+
+    if fallback_ppp is .Some(svc) {
+        return svc
+    }
+    fail NatError.NoService
+}
+
+/// Escape text for safe inclusion inside an XML element body.
+pub fn escape_xml(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 38u8 { // '&'
+            b.push_str("&amp;")
+        } else if ch == 60u8 { // '<'
+            b.push_str("&lt;")
+        } else if ch == 62u8 { // '>'
+            b.push_str("&gt;")
+        } else if ch == 34u8 { // '"'
+            b.push_str("&quot;")
+        } else if ch == 39u8 { // '\''
+            b.push_str("&apos;")
+        } else if ch < 128u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+/// Build a SOAP XML request body for UPnP `GetExternalIPAddress`.
+pub fn build_soap_get_external_ip(service_type: str) -> str {
+    let esc_svc = escape_xml(service_type)
+    "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:GetExternalIPAddress xmlns:u=\"${esc_svc}\"/></s:Body></s:Envelope>"
+}
+
+/// Build a SOAP XML request body for UPnP `AddPortMapping`.
+pub fn build_soap_add_port_mapping(
+    service_type: str,
+    external_port: u16,
+    proto: NatProtocol,
+    internal_port: u16,
+    internal_client: str,
+    description: str,
+    lease_secs: u32,
+) -> str {
+    let esc_svc = escape_xml(service_type)
+    let esc_client = escape_xml(internal_client)
+    let esc_desc = escape_xml(description)
+    let proto_str = proto.as_upnp_str()
+    "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"${esc_svc}\"><NewRemoteHost></NewRemoteHost><NewExternalPort>${external_port}</NewExternalPort><NewProtocol>${proto_str}</NewProtocol><NewInternalPort>${internal_port}</NewInternalPort><NewInternalClient>${esc_client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>${esc_desc}</NewPortMappingDescription><NewLeaseDuration>${lease_secs}</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"
+}
+
+/// Build a SOAP XML request body for UPnP `DeletePortMapping`.
+pub fn build_soap_delete_port_mapping(
+    service_type: str,
+    external_port: u16,
+    proto: NatProtocol,
+) -> str {
+    let esc_svc = escape_xml(service_type)
+    let proto_str = proto.as_upnp_str()
+    "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:DeletePortMapping xmlns:u=\"${esc_svc}\"><NewRemoteHost></NewRemoteHost><NewExternalPort>${external_port}</NewExternalPort><NewProtocol>${proto_str}</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>"
+}
+
+/// Extract a UPnP SOAP fault `(errorCode, errorDescription)` if present in `xml`.
+pub fn parse_soap_fault(xml: str) -> Option<(i64, str)> {
+    let code_opt = extract_xml_text(xml, "errorCode")
+    let desc_opt = extract_xml_text(xml, "errorDescription")
+    if code_opt is .Some(cs) {
+        let code = try { std.text.parse_i64(std.text.trim(cs))? } catch { _ => 500 }
+        let desc = if desc_opt is .Some(ds) { std.text.trim(ds) } else { "UPnP error" }
+        return .Some((code, desc))
+    }
+    if extract_xml_text(xml, "faultstring") is .Some(fs) {
+        return .Some((500, std.text.trim(fs)))
+    }
+    .None
+}
+
+/// Parse a SOAP `GetExternalIPAddressResponse` XML body and return the external IPv4 address.
+pub fn parse_soap_external_ip_response(xml: str) -> [u8; 4] fails { NatError } {
+    if parse_soap_fault(xml) is .Some((code, desc)) {
+        fail NatError.UpnpFault { code: code, description: desc }
+    }
+    let .Some(ip_raw) = extract_xml_text(xml, "NewExternalIPAddress") else {
+        fail NatError.BadPacket
+    }
+    let ip_str = std.text.trim(ip_raw)
+    let .Some(octets) = bitblood_proto.tracker.parse_ipv4(ip_str) else {
+        fail NatError.BadPacket
+    }
+    octets
+}
+
+/// Validate a SOAP `AddPortMappingResponse` XML body, surfacing any SOAP fault.
+pub fn parse_soap_add_port_mapping_response(xml: str) fails { NatError } {
+    if parse_soap_fault(xml) is .Some((code, desc)) {
+        fail NatError.UpnpFault { code: code, description: desc }
+    }
+    if !has_xml_tag(xml, "AddPortMappingResponse") {
+        fail NatError.BadPacket
+    }
+}
+
+/// Validate a SOAP `DeletePortMappingResponse` XML body, surfacing any SOAP fault.
+pub fn parse_soap_delete_port_mapping_response(xml: str) fails { NatError } {
+    if parse_soap_fault(xml) is .Some((code, desc)) {
+        fail NatError.UpnpFault { code: code, description: desc }
+    }
+    if !has_xml_tag(xml, "DeletePortMappingResponse") {
+        fail NatError.BadPacket
+    }
+}
+
+/// Fetch and parse an UPnP-IGD XML description document from `location_url` via `http.Client`.
+///
+/// NOTE FOR INTEGRATORS: IGD routers live on private LAN IPs (e.g. `192.168.1.1`). Callers
+/// executing UPnP HTTP requests from `daemon.blood` or `rpc.blood` should provide an
+/// `http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })`
+/// layer scoped specifically to UPnP control calls.
+pub fn upnp_fetch_service(
+    location_url: str,
+    timeout_ms: u64,
+) -> UpnpService needs { http.Client } fails { NatError } {
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
+    let req = http.ClientRequest.get(location_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: eff_ms,
+            headers_ms: eff_ms,
+            total_ms: eff_ms,
+            idle_ms: eff_ms,
+        })
+        .with_max_response_bytes(UPNP_MAX_XML_BYTES)
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail NatError.Http { reason: err.describe() },
+    }
+    if !resp.is_ok() {
+        fail NatError.Http { reason: "IGD XML fetch returned HTTP ${resp.status}" }
+    }
+    let body = std.text.from_utf8_lossy(resp.bytes())
+    parse_igd_control_url(body, location_url)?
+}
+
+/// Execute a SOAP `GetExternalIPAddress` RPC against `svc` via `http.Client`.
+pub fn upnp_get_external_ip(
+    svc: UpnpService,
+    timeout_ms: u64,
+) -> [u8; 4] needs { http.Client } fails { NatError } {
+    let body = build_soap_get_external_ip(svc.service_type)
+    let resp_xml = upnp_soap_post(svc, "GetExternalIPAddress", body, timeout_ms)?
+    parse_soap_external_ip_response(resp_xml)?
+}
+
+/// Execute a SOAP `AddPortMapping` RPC against `svc` via `http.Client`.
+pub fn upnp_add_port_mapping(
+    svc: UpnpService,
+    internal_client: str,
+    internal_port: u16,
+    external_port: u16,
+    proto: NatProtocol,
+    description: str,
+    lease_secs: u32,
+    timeout_ms: u64,
+) needs { http.Client } fails { NatError } {
+    let body = build_soap_add_port_mapping(
+        svc.service_type,
+        external_port,
+        proto,
+        internal_port,
+        internal_client,
+        description,
+        lease_secs,
+    )
+    let resp_xml = upnp_soap_post(svc, "AddPortMapping", body, timeout_ms)?
+    parse_soap_add_port_mapping_response(resp_xml)?
+}
+
+/// Execute a SOAP `DeletePortMapping` RPC against `svc` via `http.Client`.
+pub fn upnp_delete_port_mapping(
+    svc: UpnpService,
+    external_port: u16,
+    proto: NatProtocol,
+    timeout_ms: u64,
+) needs { http.Client } fails { NatError } {
+    let body = build_soap_delete_port_mapping(svc.service_type, external_port, proto)
+    let resp_xml = upnp_soap_post(svc, "DeletePortMapping", body, timeout_ms)?
+    parse_soap_delete_port_mapping_response(resp_xml)?
+}
+
+priv fn upnp_soap_post(
+    svc: UpnpService,
+    action: str,
+    xml_body: str,
+    timeout_ms: u64,
+) -> str needs { http.Client } fails { NatError } {
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
+    let soap_action = "\"${svc.service_type}#${action}\""
+    let req0 = http.ClientRequest.post(svc.control_url.clone())
+        .with_bytes_body(std.bytes.of_str(xml_body))
+        .with_timeout(http.ClientTimeout {
+            connect_ms: eff_ms,
+            headers_ms: eff_ms,
+            total_ms: eff_ms,
+            idle_ms: eff_ms,
+        })
+        .with_max_response_bytes(UPNP_MAX_SOAP_BYTES)
+    let req1 = try {
+        req0.with_header("Content-Type", "text/xml; charset=\"utf-8\"")?
+    } catch {
+        _ => fail NatError.Http { reason: "invalid Content-Type header" },
+    }
+    let req2 = try {
+        req1.with_header("SOAPAction", soap_action)?
+    } catch {
+        _ => fail NatError.Http { reason: "invalid SOAPAction header" },
+    }
+    let resp = try {
+        http.Client.execute(req2)?
+    } catch {
+        err => fail NatError.Http { reason: err.describe() },
+    }
+    let text = std.text.from_utf8_lossy(resp.bytes())
+    if !resp.is_ok() {
+        if parse_soap_fault(text) is .Some((code, desc)) {
+            fail NatError.UpnpFault { code: code, description: desc }
+        }
+        fail NatError.Http { reason: "UPnP SOAP ${action} returned HTTP ${resp.status}" }
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Unified PortMapper & External-Reachability / Port-Test Helper
+// ---------------------------------------------------------------------------
+
+/// Unified NAT port mapper supporting RFC 6886 NAT-PMP and UPnP-IGD.
+pub struct PortMapper {
+    pub backend: MapperBackend,
+    pub natpmp_gateway: Option<std.sys.SocketAddr>,
+    pub upnp_service: Option<UpnpService>,
+    pub local_ip: str,
+    pub description: str,
+    pub timeout_ms: u64,
+    pub cached_external_ip: Option<[u8; 4]>,
+    pub mappings: Vec<MappedPort>,
+}
+
+pub fn PortMapper.new() -> PortMapper {
+    PortMapper {
+        backend: MapperBackend.None,
+        natpmp_gateway: .None,
+        upnp_service: .None,
+        local_ip: "127.0.0.1",
+        description: "BitBlood",
+        timeout_ms: DEFAULT_NAT_TIMEOUT_MS,
+        cached_external_ip: .None,
+        mappings: [],
+    }
+}
+
+/// Construct a `PortMapper` explicitly targeting a NAT-PMP gateway (port 5351 or test endpoint).
+pub fn PortMapper.with_natpmp(gateway: std.sys.SocketAddr, timeout_ms: u64) -> PortMapper {
+    PortMapper {
+        backend: MapperBackend.NatPmp,
+        natpmp_gateway: .Some(gateway),
+        upnp_service: .None,
+        local_ip: "127.0.0.1",
+        description: "BitBlood",
+        timeout_ms: if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS },
+        cached_external_ip: .None,
+        mappings: [],
+    }
+}
+
+/// Construct a `PortMapper` explicitly targeting a discovered UPnP-IGD `UpnpService`.
+pub fn PortMapper.with_upnp(service: UpnpService, local_ip: str, timeout_ms: u64) -> PortMapper {
+    PortMapper {
+        backend: MapperBackend.UpnpIgd,
+        natpmp_gateway: .None,
+        upnp_service: .Some(service.clone()),
+        local_ip: local_ip.clone(),
+        description: "BitBlood",
+        timeout_ms: if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS },
+        cached_external_ip: .None,
+        mappings: [],
+    }
+}
+
+/// Auto-discover a NAT gateway on the LAN (NAT-PMP on default gateway:5351 first, then UPnP-IGD SSDP).
+pub fn PortMapper.discover(
+    timeout_ms: u64,
+) -> PortMapper needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, http.Client } {
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
+    let local_ip = detect_local_ipv4() ?? "127.0.0.1"
+
+    // 1. Try NAT-PMP on default gateway:5351.
+    if detect_default_gateway() is .Some(gw_ip) {
+        let gw_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(gw_ip), NAT_PMP_PORT)
+        let ext_opt: Option<NatPmpExternalAddr> = try {
+            .Some(external_address_request(gw_addr, eff_ms)?)
+        } catch {
+            _ => .None,
+        }
+        if ext_opt is .Some(ext) {
+            let m = PortMapper.with_natpmp(gw_addr, eff_ms)
+            m.local_ip = local_ip
+            m.cached_external_ip = .Some(ext.external_ip)
+            return m
+        }
+    }
+
+    // 2. Fallback to UPnP-IGD via SSDP multicast discovery (`239.255.255.250:1900`).
+    let ssdp_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(SSDP_MULTICAST_IP), SSDP_PORT)
+    let targets: Vec<str> = [UPNP_ST_IGD_V2, UPNP_ST_IGD_V1, UPNP_SVC_WANIP_V1]
+    for t_i in 0..targets.len() {
+        let resps_opt: Option<Vec<SsdpResponse>> = try {
+            .Some(ssdp_discover(ssdp_addr, targets[t_i], eff_ms)?)
+        } catch {
+            _ => .None,
+        }
+        if resps_opt is .Some(resps) {
+            for r_i in 0..resps.len() {
+                let svc_opt: Option<UpnpService> = try {
+                    .Some(upnp_fetch_service(resps[r_i].location, eff_ms)?)
+                } catch {
+                    _ => .None,
+                }
+                if svc_opt is .Some(svc) {
+                    let m = PortMapper.with_upnp(svc, local_ip, eff_ms)
+                    let ext_opt: Option<[u8; 4]> = try {
+                        .Some(m.external_ip()?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if ext_opt is .Some(ip) {
+                        m.cached_external_ip = .Some(ip)
+                    }
+                    return m
+                }
+            }
+        }
+    }
+
+    let empty = PortMapper.new()
+    empty.local_ip = local_ip
+    empty.timeout_ms = eff_ms
+    empty
+}
+
+/// Query the gateway's external IPv4 address using the active backend.
+pub fn PortMapper.external_ip(
+    mut mapper: PortMapper,
+) -> [u8; 4] needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    match mapper.backend {
+        MapperBackend.NatPmp => {
+            let .Some(gw) = mapper.natpmp_gateway else {
+                fail NatError.NotConfigured
+            }
+            let res = external_address_request(gw, mapper.timeout_ms)?
+            mapper.cached_external_ip = .Some(res.external_ip)
+            res.external_ip
+        },
+        MapperBackend.UpnpIgd => {
+            let .Some(svc) = mapper.upnp_service else {
+                fail NatError.NotConfigured
+            }
+            let ip = upnp_get_external_ip(svc, mapper.timeout_ms)?
+            mapper.cached_external_ip = .Some(ip)
+            ip
+        },
+        MapperBackend.None => fail NatError.NotConfigured,
+    }
+}
+
+/// Map a TCP port (`internal_port` -> `external_port`) for `lease_secs` seconds.
+pub fn PortMapper.map_port(
+    mut mapper: PortMapper,
+    internal_port: u16,
+    external_port: u16,
+    lease_secs: u32,
+) -> MappedPort needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    mapper.map_port_proto(NatProtocol.Tcp, internal_port, external_port, lease_secs)?
+}
+
+/// Map either TCP or UDP (`internal_port` -> `external_port`) for `lease_secs` seconds.
+pub fn PortMapper.map_port_proto(
+    mut mapper: PortMapper,
+    proto: NatProtocol,
+    internal_port: u16,
+    external_port: u16,
+    lease_secs: u32,
+) -> MappedPort needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    let eff_lease = if lease_secs == 0u32 { DEFAULT_LEASE_SECS } else { lease_secs }
+    let now = now_mono_ms()
+
+    let mapped: MappedPort = match mapper.backend {
+        MapperBackend.NatPmp => {
+            let .Some(gw) = mapper.natpmp_gateway else {
+                fail NatError.NotConfigured
+            }
+            let res = match proto {
+                NatProtocol.Tcp => map_port_tcp(gw, internal_port, external_port, eff_lease, mapper.timeout_ms)?,
+                NatProtocol.Udp => map_port_udp(gw, internal_port, external_port, eff_lease, mapper.timeout_ms)?,
+            }
+            MappedPort {
+                backend: MapperBackend.NatPmp,
+                protocol: proto,
+                internal_port: res.internal_port,
+                external_port: res.external_port,
+                lease_secs: res.lifetime_secs,
+                external_ip: mapper.cached_external_ip,
+                mapped_at_ms: now,
+            }
+        },
+        MapperBackend.UpnpIgd => {
+            let .Some(svc) = mapper.upnp_service else {
+                fail NatError.NotConfigured
+            }
+            let ext_p = if external_port == 0u16 { internal_port } else { external_port }
+            upnp_add_port_mapping(
+                svc,
+                mapper.local_ip,
+                internal_port,
+                ext_p,
+                proto,
+                mapper.description,
+                eff_lease,
+                mapper.timeout_ms,
+            )?
+            MappedPort {
+                backend: MapperBackend.UpnpIgd,
+                protocol: proto,
+                internal_port: internal_port,
+                external_port: ext_p,
+                lease_secs: eff_lease,
+                external_ip: mapper.cached_external_ip,
+                mapped_at_ms: now,
+            }
+        },
+        MapperBackend.None => fail NatError.NotConfigured,
+    }
+
+    // Replace any existing mapping record for the same (protocol, internal_port).
+    let kept: Vec<MappedPort> = []
+    for i in 0..mapper.mappings.len() {
+        let cur = mapper.mappings[i]
+        if !(cur.protocol == proto && cur.internal_port == internal_port) {
+            kept.push(cur)
+        }
+    }
+    kept.push(mapped)
+    mapper.mappings = move kept
+    mapped
+}
+
+/// Map both TCP (BitTorrent peer listener) and UDP (DHT / uTP) on the same port.
+pub fn PortMapper.map_port_both(
+    mut mapper: PortMapper,
+    internal_port: u16,
+    external_port: u16,
+    lease_secs: u32,
+) -> (MappedPort, MappedPort) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    let tcp = mapper.map_port_proto(NatProtocol.Tcp, internal_port, external_port, lease_secs)?
+    let udp = mapper.map_port_proto(NatProtocol.Udp, internal_port, external_port, lease_secs)?
+    (tcp, udp)
+}
+
+/// Unmap a previously mapped TCP port (`internal_port` / `external_port`).
+pub fn PortMapper.unmap_port(
+    mut mapper: PortMapper,
+    internal_port: u16,
+    external_port: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    mapper.unmap_port_proto(NatProtocol.Tcp, internal_port, external_port)?
+}
+
+/// Unmap a TCP or UDP port mapping on the active backend.
+pub fn PortMapper.unmap_port_proto(
+    mut mapper: PortMapper,
+    proto: NatProtocol,
+    internal_port: u16,
+    external_port: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } fails { NatError } {
+    match mapper.backend {
+        MapperBackend.NatPmp => {
+            let .Some(gw) = mapper.natpmp_gateway else {
+                fail NatError.NotConfigured
+            }
+            match proto {
+                NatProtocol.Tcp => {
+                    let _ = map_port_tcp(gw, internal_port, 0u16, 0u32, mapper.timeout_ms)?
+                },
+                NatProtocol.Udp => {
+                    let _ = map_port_udp(gw, internal_port, 0u16, 0u32, mapper.timeout_ms)?
+                },
+            }
+        },
+        MapperBackend.UpnpIgd => {
+            let .Some(svc) = mapper.upnp_service else {
+                fail NatError.NotConfigured
+            }
+            upnp_delete_port_mapping(svc, external_port, proto, mapper.timeout_ms)?
+        },
+        MapperBackend.None => fail NatError.NotConfigured,
+    }
+
+    let kept: Vec<MappedPort> = []
+    for i in 0..mapper.mappings.len() {
+        let cur = mapper.mappings[i]
+        if !(cur.protocol == proto && cur.internal_port == internal_port) {
+            kept.push(cur)
+        }
+    }
+    mapper.mappings = move kept
+}
+
+/// Best-effort unmap of all tracked active mappings (for daemon shutdown).
+pub fn PortMapper.unmap_all(
+    mut mapper: PortMapper,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } {
+    let snapshot = mapper.mappings.clone()
+    for i in 0..snapshot.len() {
+        let m = snapshot[i]
+        try {
+            mapper.unmap_port_proto(m.protocol, m.internal_port, m.external_port)?
+        } catch {
+            _ => (),
+        }
+    }
+}
+
+/// Return an active, unexpired mapping for `(internal_port, proto)` at `now_ms`, if present.
+pub fn PortMapper.active_mapping(
+    mapper: PortMapper,
+    internal_port: u16,
+    proto: NatProtocol,
+    now_ms: u64,
+) -> Option<MappedPort> {
+    for i in 0..mapper.mappings.len() {
+        let m = mapper.mappings[i]
+        if m.internal_port == internal_port && m.protocol == proto {
+            if m.lease_secs == 0u32 {
+                return .Some(m)
+            }
+            let expires_ms = m.mapped_at_ms + m.lease_secs.to_u64() * 1000
+            if now_ms < expires_ms {
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+/// Perform a bounded non-hanging TCP connect probe to `addr`.
+pub fn probe_tcp_addr(addr: std.sys.SocketAddr, timeout_ms: u64) -> bool needs { std.sys.Net } {
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { 1000 }
+    let ts = std.os.Timespec {
+        sec: (eff_ms / 1000).to_i64(),
+        nsec: ((eff_ms % 1000) * 1000000).to_i64(),
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, .Some(ts))?)
+    } catch {
+        _ => .None,
+    }
+    if move fd_opt is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+        true
+    } else {
+        false
+    }
+}
+
+/// Real mapped-port & external-reachability check suitable for Transmission RPC `port-test`.
+///
+/// Checks:
+/// 1. Local TCP listener reachability on `127.0.0.1:internal_port`.
+/// 2. Active NAT-PMP / UPnP-IGD TCP mapping status & gateway external IP.
+/// 3. External/hairpin TCP reachability probe on `(external_ip, external_port)` when known.
+pub fn PortMapper.test_port(
+    mut mapper: PortMapper,
+    internal_port: u16,
+    timeout_ms: u64,
+) -> PortTestResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } {
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { 1500 }
+    let local_ok = probe_tcp_addr(std.sys.SocketAddr.localhost(internal_port), eff_ms)
+    let now = now_mono_ms()
+    let active_opt = mapper.active_mapping(internal_port, NatProtocol.Tcp, now)
+    let nat_mapped = active_opt.is_some()
+
+    let ext_ip_opt: Option<[u8; 4]> = if mapper.backend != MapperBackend.None {
+        let fetched: Option<[u8; 4]> = try {
+            .Some(mapper.external_ip()?)
+        } catch {
+            _ => mapper.cached_external_ip,
+        }
+        fetched
+    } else {
+        mapper.cached_external_ip
+    }
+
+    let ext_port_opt: Option<u16> = if active_opt is .Some(m) {
+        .Some(m.external_port)
+    } else if ext_ip_opt.is_some() {
+        .Some(internal_port)
+    } else {
+        .None
+    }
+
+    let ext_reachable = if local_ok {
+        if ext_ip_opt is .Some(eip) {
+            if ext_port_opt is .Some(eport) {
+                let probe_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(eip), eport)
+                probe_tcp_addr(probe_addr, std.num.min(eff_ms, 1500))
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    let port_is_open = if mapper.backend != MapperBackend.None {
+        local_ok && (ext_reachable || nat_mapped)
+    } else {
+        local_ok
+    }
+
+    let ext_ip_str: Option<str> = if ext_ip_opt is .Some(eip) {
+        .Some(format_ipv4(eip))
+    } else {
+        .None
+    }
+
+    let detail = if !local_ok {
+        "local peer port is not listening"
+    } else if ext_reachable {
+        "port verified externally reachable"
+    } else if nat_mapped {
+        "local port listening with active NAT mapping"
+    } else if mapper.backend != MapperBackend.None {
+        "NAT gateway present but port is not mapped"
+    } else {
+        "local port listening (no NAT gateway detected)"
+    }
+
+    PortTestResult {
+        port_is_open: port_is_open,
+        local_listening: local_ok,
+        nat_mapped: nat_mapped,
+        external_reachable: ext_reachable,
+        backend: mapper.backend,
+        external_ip: ext_ip_str,
+        external_port: ext_port_opt,
+        detail: detail,
+    }
+}
+
+/// Concise boolean helper for `rpc.blood` `port-test` (`{"port-is-open": ...}`).
+pub fn PortMapper.port_is_open(
+    mut mapper: PortMapper,
+    internal_port: u16,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } {
+    mapper.test_port(internal_port, timeout_ms).port_is_open
+}
+
+priv fn detect_local_ipv4() -> Option<str> needs { std.sys.Net } {
+    let addrs_opt: Option<Vec<std.sys.Ipv4Addr>> = try {
+        .Some(std.sys.Net.local_addrs()?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(addrs) = addrs_opt else {
+        return .None
+    }
+    for i in 0..addrs.len() {
+        let oct = addrs[i].octets()
+        // Skip loopback (127.0.0.0/8) and unspecified (0.0.0.0).
+        if oct[0] != 127u8 && oct[0] != 0u8 {
+            return .Some(format_ipv4(oct))
+        }
+    }
+    if addrs.len() > 0 {
+        .Some(format_ipv4(addrs[0].octets()))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real XML Element Scanner (namespace-prefix & case-insensitive tag matching)
+// ---------------------------------------------------------------------------
+
+/// Extract the inner XML text of all `<local_tag ...>...</local_tag>` (or `<ns:local_tag>`) blocks.
+priv fn extract_xml_blocks(xml: str, local_tag: str) -> Vec<str> {
+    let want = std.text.ascii_lower_str(local_tag)
+    let out: Vec<str> = []
+    let n = xml.len()
+    let i: u64 = 0
+
+    while i < n {
+        if xml.byte(i) != 60u8 { // '<'
+            i += 1
+            continue
+        }
+        // Skip comments `<!-- ... -->`
+        if starts_at(xml, i, "<!--") {
+            let end_opt: Option<u64> = try { .Some(std.text.find_from(xml, "-->", i + 4)?) } catch { _ => .None }
+            if end_opt is .Some(ep) { i = ep + 3 } else { break }
+            continue
+        }
+        // Skip CDATA `<![CDATA[ ... ]]>`
+        if starts_at(xml, i, "<![CDATA[") {
+            let end_opt: Option<u64> = try { .Some(std.text.find_from(xml, "]]>", i + 9)?) } catch { _ => .None }
+            if end_opt is .Some(ep) { i = ep + 3 } else { break }
+            continue
+        }
+        // Skip processing instructions `<? ... ?>` or declarations `<! ... >`
+        if i + 1 < n && (xml.byte(i + 1) == 63u8 || xml.byte(i + 1) == 33u8) {
+            let gt_opt: Option<u64> = try { .Some(std.text.find_from(xml, ">", i + 2)?) } catch { _ => .None }
+            if gt_opt is .Some(gp) { i = gp + 1 } else { break }
+            continue
+        }
+        // Skip closing tags at outer level
+        if i + 1 < n && xml.byte(i + 1) == 47u8 { // '/'
+            let gt_opt: Option<u64> = try { .Some(std.text.find_from(xml, ">", i + 2)?) } catch { _ => .None }
+            if gt_opt is .Some(gp) { i = gp + 1 } else { break }
+            continue
+        }
+
+        let (tag_local, tag_end, is_self_closing) = parse_open_tag(xml, i)
+        if tag_end == 0 {
+            break
+        }
+        if tag_local == want {
+            if is_self_closing {
+                out.push("")
+                i = tag_end
+                continue
+            }
+            let content_start = tag_end
+            let close_start = find_matching_close_tag(xml, content_start, want)
+            if close_start is .Some((cs, after_close)) {
+                out.push(slice_str(xml, content_start, cs))
+                i = after_close
+                continue
+            }
+            break
+        }
+        i = tag_end
+    }
+    out
+}
+
+/// Extract the unescaped text content of the first `<local_tag>` element in `xml`.
+priv fn extract_xml_text(xml: str, local_tag: str) -> Option<str> {
+    let blocks = extract_xml_blocks(xml, local_tag)
+    if blocks.len() > 0 {
+        .Some(unescape_xml(blocks[0]))
+    } else {
+        .None
+    }
+}
+
+/// Return true if `xml` contains at least one opening or self-closing `<local_tag>` element.
+priv fn has_xml_tag(xml: str, local_tag: str) -> bool {
+    extract_xml_blocks(xml, local_tag).len() > 0
+}
+
+/// Parse an opening tag starting at `lt_pos` (`'<'`).
+/// Returns `(lowercase_local_name, index_after_gt, is_self_closing)`, or `("", 0, false)` if unclosed.
+priv fn parse_open_tag(xml: str, lt_pos: u64) -> (str, u64, bool) {
+    let n = xml.len()
+    let p = lt_pos + 1
+    while p < n && std.text.is_ascii_space(xml.byte(p)) {
+        p += 1
+    }
+    let name_start = p
+    while p < n {
+        let ch = xml.byte(p)
+        if ch == 62u8 || ch == 47u8 || std.text.is_ascii_space(ch) { // '>' or '/' or ws
+            break
+        }
+        p += 1
+    }
+    let raw_name = slice_str(xml, name_start, p)
+    let local_name = xml_local_name_lower(raw_name)
+
+    // Scan to closing '>' while respecting quoted attributes.
+    let in_quote: u8 = 0u8
+    while p < n {
+        let ch = xml.byte(p)
+        if in_quote != 0u8 {
+            if ch == in_quote {
+                in_quote = 0u8
+            }
+        } else if ch == 34u8 || ch == 39u8 {
+            in_quote = ch
+        } else if ch == 62u8 { // '>'
+            let self_close = p > lt_pos + 1 && xml.byte(p - 1) == 47u8
+            return (local_name, p + 1, self_close)
+        }
+        p += 1
+    }
+    ("", 0, false)
+}
+
+/// Find the matching closing tag `</...local_tag>` starting from `from_pos`, respecting nested tags.
+/// Returns `.Some((close_tag_lt_pos, index_after_close_gt))`.
+priv fn find_matching_close_tag(xml: str, from_pos: u64, want_lower: str) -> Option<(u64, u64)> {
+    let n = xml.len()
+    let i = from_pos
+    let depth: u64 = 1
+
+    while i < n {
+        if xml.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        if starts_at(xml, i, "<!--") {
+            let end_opt: Option<u64> = try { .Some(std.text.find_from(xml, "-->", i + 4)?) } catch { _ => .None }
+            if end_opt is .Some(ep) { i = ep + 3 } else { return .None }
+            continue
+        }
+        if starts_at(xml, i, "<![CDATA[") {
+            let end_opt: Option<u64> = try { .Some(std.text.find_from(xml, "]]>", i + 9)?) } catch { _ => .None }
+            if end_opt is .Some(ep) { i = ep + 3 } else { return .None }
+            continue
+        }
+        if i + 1 < n && (xml.byte(i + 1) == 63u8 || xml.byte(i + 1) == 33u8) {
+            let gt_opt: Option<u64> = try { .Some(std.text.find_from(xml, ">", i + 2)?) } catch { _ => .None }
+            if gt_opt is .Some(gp) { i = gp + 1 } else { return .None }
+            continue
+        }
+        if i + 1 < n && xml.byte(i + 1) == 47u8 { // closing tag `</...>`
+            let p = i + 2
+            while p < n && std.text.is_ascii_space(xml.byte(p)) {
+                p += 1
+            }
+            let ns = p
+            while p < n && xml.byte(p) != 62u8 && !std.text.is_ascii_space(xml.byte(p)) {
+                p += 1
+            }
+            let cname = xml_local_name_lower(slice_str(xml, ns, p))
+            let gt_opt: Option<u64> = try { .Some(std.text.find_from(xml, ">", p)?) } catch { _ => .None }
+            let .Some(gp) = gt_opt else {
+                return .None
+            }
+            if cname == want_lower {
+                depth -= 1
+                if depth == 0 {
+                    return .Some((i, gp + 1))
+                }
+            }
+            i = gp + 1
+            continue
+        }
+        let (oname, after_gt, is_self) = parse_open_tag(xml, i)
+        if after_gt == 0 {
+            return .None
+        }
+        if oname == want_lower && !is_self {
+            depth += 1
+        }
+        i = after_gt
+    }
+    .None
+}
+
+priv fn xml_local_name_lower(raw: str) -> str {
+    let colon_opt: Option<u64> = try {
+        .Some(std.text.rfind(raw, ":")?)
+    } catch {
+        _ => .None,
+    }
+    let local = if colon_opt is .Some(ci) {
+        slice_str(raw, ci + 1, raw.len())
+    } else {
+        raw.clone()
+    }
+    std.text.ascii_lower_str(local)
+}
+
+priv fn unescape_xml(s: str) -> str {
+    let r1 = std.text.replace(s, "&lt;", "<")
+    let r2 = std.text.replace(r1, "&gt;", ">")
+    let r3 = std.text.replace(r2, "&quot;", "\"")
+    let r4 = std.text.replace(r3, "&apos;", "'")
+    std.text.replace(r4, "&amp;", "&")
+}
+
+// ---------------------------------------------------------------------------
+// Small String & Clock Helpers
+// ---------------------------------------------------------------------------
+
+priv fn starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1) == 13u8 { i - 1 } else { i }
+            out.push(slice_str(s, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        let end = if s.len() > start && s.byte(s.len() - 1) == 13u8 { s.len() - 1 } else { s.len() }
+        out.push(slice_str(s, start, end))
+    }
+    out
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && std.text.is_ascii_space(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !std.text.is_ascii_space(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(slice_str(s, start, i))
+        }
+    }
+    out
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0 })
+    let i = from
+    while i < to && i < s.len() {
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+    b.into_str_lossy()
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}

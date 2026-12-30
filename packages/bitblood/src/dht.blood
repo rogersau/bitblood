@@ -5,6 +5,7 @@ pub const MAX_PEERS_PER_INFO_HASH: u64 = 64
 pub const PEER_ENTRY_TTL_MS: u64 = 1800000 // 30 minutes
 pub const TOKEN_ROTATE_INTERVAL_MS: u64 = 300000 // 5 minutes (10-minute two-secret window)
 pub const PEER_STORE_PRUNE_INTERVAL_MS: u64 = 60000 // 1 minute
+pub const BUCKET_REFRESH_INTERVAL_MS: u64 = 900000 // 15 minutes (BEP 5 bucket refresh threshold)
 
 @derive(Copy, Eq, Show)
 pub struct StoredPeer {
@@ -12,11 +13,14 @@ pub struct StoredPeer {
     pub expires_at_ms: u64,
 }
 
-/// Live BEP 5 Mainline DHT node running over a single UDP socket.
+/// Live BEP 5 / BEP 32 Dual-Stack Mainline DHT node running over UDP (IPv4 + optional IPv6).
 pub linear struct DhtNode {
     pub sock: std.os.Fd,
+    pub sock6: Option<std.os.Fd>,
     pub port: u16,
+    pub port6: u16,
     pub table: bitblood_proto.dht.RoutingTable,
+    pub table6: bitblood_proto.dht.RoutingTable6,
     pub peer_store: Map<str, Vec<StoredPeer>>,
     pub max_info_hashes: u64,
     pub max_peers_per_hash: u64,
@@ -38,6 +42,16 @@ pub fn DhtNode.bind(port: u16) -> DhtNode needs { std.sys.Net, std.sys.Random, s
     } catch {
         _ => port,
     }
+    let sock6 = try_bind_udp_v6(bound_port)
+    let bound_port6: u16 = if sock6 is .Some(s6) {
+        try {
+            std.sys.Net.local_port(s6)?
+        } catch {
+            _ => bound_port,
+        }
+    } else {
+        0u16
+    }
     let self_id = bitblood.tracker.generate_node_id()
     let secret_raw = try {
         std.sys.Random.bytes(32)?
@@ -57,8 +71,11 @@ pub fn DhtNode.bind(port: u16) -> DhtNode needs { std.sys.Net, std.sys.Random, s
     let now = now_mono_ms()
     DhtNode {
         sock: move sock,
+        sock6: move sock6,
         port: bound_port,
+        port6: bound_port6,
         table: bitblood_proto.dht.RoutingTable.new(self_id),
+        table6: bitblood_proto.dht.RoutingTable6.new(self_id),
         peer_store: Map.new(),
         max_info_hashes: MAX_PEER_STORE_INFO_HASHES,
         max_peers_per_hash: MAX_PEERS_PER_INFO_HASH,
@@ -74,9 +91,183 @@ pub fn DhtNode.bind(port: u16) -> DhtNode needs { std.sys.Net, std.sys.Random, s
     }
 }
 
+priv fn try_bind_udp_v6(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.socket(std.sys.IpFamily.V6, std.sys.SockKind.Datagram)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(fd) = move fd_opt else {
+        return .None
+    }
+    let v6_ok = try {
+        std.sys.Net.set_v6_only(fd, true)?
+        std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified_v6(port))?
+        true
+    } catch {
+        _ => false,
+    }
+    if v6_ok {
+        .Some(move fd)
+    } else {
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+}
+
 pub fn DhtNode.close(move node: DhtNode) needs { std.sys.Net } {
-    let DhtNode { sock, .. } = move node
+    let DhtNode { sock, sock6, .. } = move node
     std.sys.Net.close_quiet(move sock)
+    if move sock6 is .Some(s6) {
+        std.sys.Net.close_quiet(move s6)
+    }
+}
+
+/// Total number of nodes across both IPv4 and IPv6 routing tables.
+pub fn DhtNode.node_count(node: DhtNode) -> u64 {
+    node.table.node_count() + node.table6.node_count()
+}
+
+/// True when the routing table has no persisted or learned nodes and needs cold bootstrap.
+pub fn DhtNode.should_bootstrap(node: DhtNode) -> bool {
+    node.node_count() == 0
+}
+
+/// Atomically persist the current DHT node ID and IPv4/IPv6 routing table snapshot to `path`.
+pub fn DhtNode.save_routing_table(node: DhtNode, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = bitblood_proto.dht.RoutingTableSnapshot {
+        self_id: node.table.self_id,
+        nodes: node.table.all_nodes(),
+        nodes6: node.table6.all_nodes(),
+    }
+    let encoded = bitblood_proto.dht.encode_routing_table_snapshot(snap)
+    let tmp_path = "${path}.tmp"
+    std.sys.Fs.write(tmp_path, encoded)?
+    let rename_res = try std.sys.Fs.rename(tmp_path, path)
+    if rename_res is .Err(err) {
+        try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail err
+    }
+}
+
+/// Restore node ID and IPv4/IPv6 routing table entries from a bencoded snapshot at `path`.
+/// Returns the total number of nodes inserted into the routing tables.
+pub fn DhtNode.load_routing_table(
+    mut node: DhtNode,
+    path: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bitblood_proto.dht.DhtError } {
+    let raw = std.sys.Fs.read(path)?
+    let snap = bitblood_proto.dht.decode_routing_table_snapshot(raw)?
+    let now = now_mono_ms()
+    node.table = bitblood_proto.dht.RoutingTable.new(snap.self_id)
+    node.table6 = bitblood_proto.dht.RoutingTable6.new(snap.self_id)
+    let inserted: u64 = 0
+    for i in 0..snap.nodes.len() {
+        if node.table.insert_at(snap.nodes[i], now) {
+            inserted += 1
+        }
+    }
+    for i in 0..snap.nodes6.len() {
+        if node.table6.insert_at(snap.nodes6[i], now) {
+            inserted += 1
+        }
+    }
+    inserted
+}
+
+/// Convenience startup helper: load persisted routing table if present, returning 0 on missing/corrupt file.
+pub fn DhtNode.load_routing_table_or_empty(
+    mut node: DhtNode,
+    path: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        node.load_routing_table(path)?
+    } catch {
+        _ => 0,
+    }
+}
+
+/// Refresh any k-buckets untouched for `>= BUCKET_REFRESH_INTERVAL_MS` (15 minutes) by sending
+/// `find_node` queries for a random target ID falling inside each stale bucket.
+/// Returns the number of stale buckets refreshed.
+pub fn DhtNode.refresh_stale_buckets(mut node: DhtNode) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    node.refresh_stale_buckets_at(now_mono_ms(), BUCKET_REFRESH_INTERVAL_MS)
+}
+
+/// Refresh stale k-buckets using an explicit timestamp `now_ms` and staleness threshold `stale_ms`.
+/// Returns the number of buckets refreshed (sending `find_node` with random bucket targets).
+pub fn DhtNode.refresh_stale_buckets_at(
+    mut node: DhtNode,
+    now_ms: u64,
+    stale_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let refreshed: u64 = 0
+    let want: Vec<str> = if node.sock6.is_some() {
+        [bitblood_proto.dht.WANT_V4, bitblood_proto.dht.WANT_V6]
+    } else {
+        [bitblood_proto.dht.WANT_V4]
+    }
+
+    let stale_v4 = node.table.stale_buckets(now_ms, stale_ms)
+    for i in 0..stale_v4.len() {
+        let bucket_idx = stale_v4[i]
+        let entropy = random_bytes20()
+        let target = bitblood_proto.dht.random_id_in_bucket(node.table.self_id, bucket_idx, entropy)
+        let close = node.table.closest(target, bitblood_proto.dht.K_BUCKET_SIZE)
+        for j in 0..close.len() {
+            let tx = next_tx_bytes(mut node)
+            let pkt = bitblood_proto.dht.encode_find_node_with_want(tx, node.table.self_id, target, want)
+            let addr = peer_to_sockaddr(close[j].addr)
+            try {
+                let _ = std.sys.Net.send_to(node.sock, addr, pkt)?
+            } catch {
+                _ => (),
+            }
+        }
+        node.table.touch_bucket(bucket_idx, now_ms)
+        refreshed += 1
+    }
+
+    if node.sock6 is .Some(s6) {
+        let stale_v6 = node.table6.stale_buckets(now_ms, stale_ms)
+        for i in 0..stale_v6.len() {
+            let bucket_idx = stale_v6[i]
+            let entropy = random_bytes20()
+            let target = bitblood_proto.dht.random_id_in_bucket(node.table6.self_id, bucket_idx, entropy)
+            let close6 = node.table6.closest(target, bitblood_proto.dht.K_BUCKET_SIZE)
+            for j in 0..close6.len() {
+                let tx = next_tx_bytes(mut node)
+                let pkt = bitblood_proto.dht.encode_find_node_with_want(tx, node.table6.self_id, target, want)
+                let addr6 = peer6_to_sockaddr(close6[j].addr)
+                try {
+                    let _ = std.sys.Net.send_to(s6, addr6, pkt)?
+                } catch {
+                    _ => (),
+                }
+            }
+            node.table6.touch_bucket(bucket_idx, now_ms)
+            refreshed += 1
+        }
+    }
+
+    refreshed
+}
+
+/// Daemon coordinator tick helper: rotates secrets when due, prunes expired peers,
+/// refreshes stale k-buckets (>= 15 min), pumps incoming KRPC packets for `pump_ms`,
+/// and returns the current total routing table node count.
+pub fn DhtNode.tick(
+    mut node: DhtNode,
+    pump_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let now = now_mono_ms()
+    maybe_rotate_secret(mut node, now)
+    if now >= node.last_prune_ms && (now - node.last_prune_ms) >= PEER_STORE_PRUNE_INTERVAL_MS {
+        node.prune_peer_store_at(now)
+    }
+    let _ = node.refresh_stale_buckets_at(now, BUCKET_REFRESH_INTERVAL_MS)
+    let _ = node.pump_for(pump_ms, .None)
+    node.node_count()
 }
 
 /// Immediately rotate the BEP 5 token secret, shifting the active secret to `prev_secret`.
@@ -377,8 +568,15 @@ priv fn pump_for_tracking(
     if !reg_ok {
         return found
     }
+    if node.sock6 is .Some(s6) {
+        try {
+            std.sys.Poll.register_fd(mut poller, s6.borrow(), std.sys.Token { raw: 2 }, interest)?
+        } catch {
+            _ => (),
+        }
+    }
 
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let handled: u64 = 0
     while handled < 1024 {
         let now = now_mono_ms()
@@ -400,91 +598,121 @@ priv fn pump_for_tracking(
             continue
         }
 
-        let buf = std.bytes.Bytes.with_capacity(2048)
-        let info_opt: Option<std.sys.DatagramInfo> = try {
-            .Some(std.sys.Net.recv_from(node.sock, mut buf, 2048)?)
-        } catch {
-            _ => .None,
-        }
-        let .Some(dinfo) = info_opt else {
-            continue
-        }
-        handled += 1
-        let pkt_now = now_mono_ms()
-        let sender_peer_opt = sockaddr_to_peer(dinfo.addr)
-        let pkt_opt: Option<bitblood_proto.dht.DhtPacket> = try {
-            .Some(bitblood_proto.dht.decode_packet(buf.view_of())?)
-        } catch {
-            _ => .None,
-        }
-        let .Some(pkt) = pkt_opt else {
-            continue
-        }
-        match pkt {
-            bitblood_proto.dht.DhtPacket.Query { tx_id, method, sender_id, info_hash, target, port, implied_port, token } => {
-                let valid_query = handle_query(
-                    mut node,
-                    dinfo.addr,
-                    tx_id,
-                    method,
-                    info_hash,
-                    target,
-                    port,
-                    implied_port,
-                    token,
-                    pkt_now,
-                )
-                if valid_query {
+        for ev_i in 0..events.len() {
+            if handled >= 1024 {
+                break
+            }
+            let is_v6_sock = events[ev_i].token.raw == 2
+            let buf = std.bytes.Bytes.with_capacity(2048)
+            let info_opt: Option<std.sys.DatagramInfo> = if is_v6_sock {
+                if node.sock6 is .Some(s6) {
+                    try {
+                        .Some(std.sys.Net.recv_from(s6, mut buf, 2048)?)
+                    } catch {
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                try {
+                    .Some(std.sys.Net.recv_from(node.sock, mut buf, 2048)?)
+                } catch {
+                    _ => .None,
+                }
+            }
+            let .Some(dinfo) = info_opt else {
+                continue
+            }
+            handled += 1
+            let pkt_now = now_mono_ms()
+            let sender_peer_opt = sockaddr_to_peer(dinfo.addr)
+            let sender_peer6_opt = sockaddr_to_peer6(dinfo.addr)
+            let pkt_opt: Option<bitblood_proto.dht.DhtPacket> = try {
+                .Some(bitblood_proto.dht.decode_packet(buf.view_of())?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(pkt) = pkt_opt else {
+                continue
+            }
+            match pkt {
+                bitblood_proto.dht.DhtPacket.Query { tx_id, method, sender_id, info_hash, target, port, implied_port, token, want } => {
+                    let valid_query = handle_query(
+                        mut node,
+                        is_v6_sock,
+                        dinfo.addr,
+                        tx_id,
+                        method,
+                        info_hash,
+                        target,
+                        port,
+                        implied_port,
+                        token,
+                        want,
+                        pkt_now,
+                    )
+                    if valid_query {
+                        if sender_peer_opt is .Some(sp) {
+                            let _ = node.table.insert_at(
+                                bitblood_proto.dht.CompactNode { id: sender_id, addr: sp },
+                                pkt_now,
+                            )
+                        } else if sender_peer6_opt is .Some(sp6) {
+                            let _ = node.table6.insert_at(
+                                bitblood_proto.dht.CompactNode6 { id: sender_id, addr: sp6 },
+                                pkt_now,
+                            )
+                        }
+                    }
+                },
+                bitblood_proto.dht.DhtPacket.Response { sender_id, nodes, nodes6, peers, token, .. } => {
                     if sender_peer_opt is .Some(sp) {
                         let _ = node.table.insert_at(
                             bitblood_proto.dht.CompactNode { id: sender_id, addr: sp },
                             pkt_now,
                         )
+                        if !responded.contains(sp) {
+                            responded.push(sp)
+                        }
+                    } else if sender_peer6_opt is .Some(sp6) {
+                        let _ = node.table6.insert_at(
+                            bitblood_proto.dht.CompactNode6 { id: sender_id, addr: sp6 },
+                            pkt_now,
+                        )
                     }
-                }
-            },
-            bitblood_proto.dht.DhtPacket.Response { sender_id, nodes, peers, token, .. } => {
-                if sender_peer_opt is .Some(sp) {
-                    let _ = node.table.insert_at(
-                        bitblood_proto.dht.CompactNode { id: sender_id, addr: sp },
-                        pkt_now,
-                    )
-                    if !responded.contains(sp) {
-                        responded.push(sp)
+                    for i in 0..nodes.len() {
+                        let _ = node.table.insert_at(nodes[i], pkt_now)
                     }
-                }
-                for i in 0..nodes.len() {
-                    let _ = node.table.insert_at(nodes[i], pkt_now)
-                }
-                merge_peers(mut found, peers)
-                // If we got a token during a lookup, announce our port back to this node.
-                if announce_ctx is .Some((ih, a_port)) {
-                    if a_port > 0u16 {
-                        if token is .Some(tok) {
-                            let atx = next_tx_bytes(mut node)
-                            let apkt = bitblood_proto.dht.encode_announce_peer(
-                                atx,
-                                node.table.self_id,
-                                ih,
-                                a_port,
-                                tok,
-                            )
-                            try {
-                                let _ = std.sys.Net.send_to(node.sock, dinfo.addr, apkt)?
-                            } catch {
-                                _ => (),
+                    for i in 0..nodes6.len() {
+                        let _ = node.table6.insert_at(nodes6[i], pkt_now)
+                    }
+                    merge_peers(mut found, peers)
+                    // If we got a token during a lookup, announce our port back to this node.
+                    if announce_ctx is .Some((ih, a_port)) {
+                        if a_port > 0u16 {
+                            if token is .Some(tok) {
+                                let atx = next_tx_bytes(mut node)
+                                let apkt = bitblood_proto.dht.encode_announce_peer(
+                                    atx,
+                                    node.table.self_id,
+                                    ih,
+                                    a_port,
+                                    tok,
+                                )
+                                send_reply(node, is_v6_sock, dinfo.addr, apkt)
                             }
                         }
                     }
-                }
-            },
-            bitblood_proto.dht.DhtPacket.Error { .. } => {
-                if sender_peer_opt is .Some(sp) {
-                    if !responded.contains(sp) {
-                        responded.push(sp)
+                },
+                bitblood_proto.dht.DhtPacket.Error { .. } => {
+                    if sender_peer_opt is .Some(sp) {
+                        if !responded.contains(sp) {
+                            responded.push(sp)
+                        }
                     }
-                }
-            },
+                },
+            }
         }
     }
     found
@@ -492,6 +720,7 @@ priv fn pump_for_tracking(
 
 priv fn handle_query(
     mut node: DhtNode,
+    use_v6_sock: bool,
     from: std.sys.SocketAddr,
     tx_id: [u8],
     method: str,
@@ -500,31 +729,69 @@ priv fn handle_query(
     port: Option<u16>,
     implied_port: bool,
     token: Option<Vec<u8>>,
+    want: [str],
     now_ms: u64,
 ) -> bool needs { std.sys.Net } {
     maybe_rotate_secret(mut node, now_ms)
     let valid = true
 
+    let want_v4 = if want.len() == 0 {
+        !from.is_v6()
+    } else {
+        want_contains(want, bitblood_proto.dht.WANT_V4)
+    }
+    let want_v6 = if want.len() == 0 {
+        from.is_v6()
+    } else {
+        want_contains(want, bitblood_proto.dht.WANT_V6)
+    }
+
     let reply_opt: Option<Vec<u8>> = if method == "ping" {
         .Some(bitblood_proto.dht.encode_ping_reply(tx_id, node.table.self_id))
     } else if method == "find_node" {
         let tgt = target ?? node.table.self_id
-        let close = node.table.closest(tgt, 8)
-        .Some(bitblood_proto.dht.encode_nodes_reply(tx_id, node.table.self_id, close, .None))
+        let close = if want_v4 { node.table.closest(tgt, 8) } else { [] }
+        let close6 = if want_v6 { node.table6.closest(tgt, 8) } else { [] }
+        if want_v6 {
+            .Some(bitblood_proto.dht.encode_nodes_reply_dual(
+                tx_id,
+                node.table.self_id,
+                want_v4,
+                close,
+                true,
+                close6,
+                .None,
+            ))
+        } else {
+            .Some(bitblood_proto.dht.encode_nodes_reply(tx_id, node.table.self_id, close, .None))
+        }
     } else if method == "get_peers" {
         if info_hash is .Some(ih) {
             let tok = make_token(node.secret, from)
             let ih_hex = bitblood_proto.metainfo.hash_to_hex(ih)
             let stored = node.get_stored_peers_at(ih_hex, now_ms)
-            if stored.len() > 0 {
+            if stored.len() > 0 && want_v4 {
                 let capped: Vec<bitblood_proto.wire.PeerAddr> = []
                 for i in 0..std.num.min(stored.len(), 32) {
                     capped.push(stored[i])
                 }
                 .Some(bitblood_proto.dht.encode_values_reply(tx_id, node.table.self_id, capped, tok))
             } else {
-                let close = node.table.closest(ih, 8)
-                .Some(bitblood_proto.dht.encode_nodes_reply(tx_id, node.table.self_id, close, .Some(move tok)))
+                let close = if want_v4 { node.table.closest(ih, 8) } else { [] }
+                let close6 = if want_v6 { node.table6.closest(ih, 8) } else { [] }
+                if want_v6 {
+                    .Some(bitblood_proto.dht.encode_nodes_reply_dual(
+                        tx_id,
+                        node.table.self_id,
+                        want_v4,
+                        close,
+                        true,
+                        close6,
+                        .Some(move tok),
+                    ))
+                } else {
+                    .Some(bitblood_proto.dht.encode_nodes_reply(tx_id, node.table.self_id, close, .Some(move tok)))
+                }
             }
         } else {
             valid = false
@@ -569,13 +836,41 @@ priv fn handle_query(
     }
 
     if reply_opt is .Some(reply) {
+        send_reply(node, use_v6_sock, from, reply)
+    }
+    valid
+}
+
+priv fn send_reply(
+    node: DhtNode,
+    use_v6_sock: bool,
+    to: std.sys.SocketAddr,
+    payload: [u8],
+) needs { std.sys.Net } {
+    if use_v6_sock {
+        if node.sock6 is .Some(s6) {
+            try {
+                let _ = std.sys.Net.send_to(s6, to, payload)?
+            } catch {
+                _ => (),
+            }
+        }
+    } else {
         try {
-            let _ = std.sys.Net.send_to(node.sock, from, reply)?
+            let _ = std.sys.Net.send_to(node.sock, to, payload)?
         } catch {
             _ => (),
         }
     }
-    valid
+}
+
+priv fn want_contains(want: [str], needle: str) -> bool {
+    for i in 0..want.len() {
+        if want[i] == needle {
+            return true
+        }
+    }
+    false
 }
 
 priv fn maybe_rotate_secret(mut node: DhtNode, now_ms: u64) {
@@ -618,6 +913,10 @@ priv fn peer_to_sockaddr(p: bitblood_proto.wire.PeerAddr) -> std.sys.SocketAddr 
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(p.ip), p.port)
 }
 
+priv fn peer6_to_sockaddr(p: bitblood_proto.dht.PeerAddr6) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(p.ip), p.port)
+}
+
 priv fn sockaddr_to_peer(a: std.sys.SocketAddr) -> Option<bitblood_proto.wire.PeerAddr> {
     match a.ip() {
         std.sys.IpAddr.V4(v4) => .Some(bitblood_proto.wire.PeerAddr {
@@ -626,6 +925,29 @@ priv fn sockaddr_to_peer(a: std.sys.SocketAddr) -> Option<bitblood_proto.wire.Pe
         }),
         _ => .None,
     }
+}
+
+priv fn sockaddr_to_peer6(a: std.sys.SocketAddr) -> Option<bitblood_proto.dht.PeerAddr6> {
+    match a.ip() {
+        std.sys.IpAddr.V6(v6) => .Some(bitblood_proto.dht.PeerAddr6 {
+            ip: v6.octets(),
+            port: a.port(),
+        }),
+        _ => .None,
+    }
+}
+
+priv fn random_bytes20() -> [u8; 20] needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(20)?
+    } catch {
+        _ => Vec.filled(20, 0xA5u8),
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = raw[i]
+    }
+    out
 }
 
 priv fn merge_peers(mut dst: Vec<bitblood_proto.wire.PeerAddr>, src: [bitblood_proto.wire.PeerAddr]) {
