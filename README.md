@@ -59,32 +59,29 @@ Most BitTorrent daemons force a tradeoff: C/C++ engines with decades of memory-s
 
 ## 📊 Benchmarks
 
-Measured on a 4-core Linux x86_64 host (`nux`, Ubuntu 24.04, Docker 29.3.0) across isolated containers (`bitblood-seeder`, `bitblood-leecher1`, `bitblood-leecher2`, local tracker):
+Measured sequentially (one stack up at a time, zero contention) on a 4-thread Linux x86_64 host (`nux`, Intel Core i5-7260U, 15 GiB RAM, Ubuntu 24.04, Docker 29.3.0) with identical `ubuntu:24.04` containers, single `/data` mounts (atomic `rename(2)`), the same local BEP 15 UDP tracker, TCP transport, and deterministic payloads (all SHA-256 verified):
 
-### BitBlood Performance Snapshot (`bitblood 0.1.0 --release`)
+### Head-to-Head: BitBlood vs. Transmission 4.0.5 vs. qBittorrent 4.6.3 (`libtorrent 2.0.10`)
 
-| Benchmark | Workload | Result | Resource Footprint |
-|---|---|---|---|
-| **Idle Daemon** | Docker container settled | **1.64 MiB RAM** · `0.16%` CPU | 7 PIDs, `8.7 MiB` binary |
-| **`.torrent` Creation (v1)** | 256 MiB (`1 MiB` pieces) | **644.9 MiB/s** (`0.397 s`) | SHA-1 verified |
-| **`.torrent` Creation (Hybrid v1+v2)** | 128 MiB (4 × 32 MiB files) | **201.4 MiB/s** (`0.636 s`) | SHA-1 + SHA-256 Merkle |
-| **1-to-1 P2P Wire Transfer** | 256 MiB v1 (`preferred` TCP) | **~99 MiB/s** (`~830 Mbps` wire) | Seeder: `4.3 MiB` RAM / `8.1%` CPU |
-| **1-to-2 Multi-File Hybrid Swarm** | 128 MiB × 2 leechers (256 MiB total) | **66.9 MiB/s** aggregate (`561 Mbps`) | 8/8 SHA-256 verified, active peer sharing |
-| **Live MSE/PE Encrypted Transfer** | 64 MiB (`encryption: required`) | **31.0 MiB/s** (`260 Mbps`) | Live toggle (no restart), `isEncrypted: true` |
-| **HTTP Range Media Streaming** | 256 MiB via `/stream/1/0` (2 MiB chunks) | **306.6 MiB/s** (`2.57 Gbps`) | `1.58 ms` p50/chunk · `1.1%` CPU · `8.5 MiB` RAM |
+| Benchmark | **BitBlood 0.1.0** (`--release`) | **Transmission 4.0.5** (Incumbent) | **qBittorrent 4.6.3** (`libtorrent 2.0.10`) |
+|---|---:|---:|---:|
+| **Idle RAM (per daemon)** | **1.60 MiB** | 2.73 MiB | 17.68 MiB *(11× higher)* |
+| **Peak RAM (1-to-2 Swarm, S / L1 / L2)** | **5.0 / 17.0 / 8.5 MiB** | 10.5 / 21.7 / 11.9 MiB | 29.6 / 52.2 / 33.0 MiB |
+| **`.torrent` Creation (256 MiB v1)** | **644.9 MiB/s** (`0.40 s`) | 339.8 MiB/s (`0.75 s`) | N/A (no CLI creator) |
+| **1-to-1 P2P End-to-End (256 MiB)** | **93.4 MiB/s** (`2.74 s`) | 5.7 MiB/s (`44.67 s`) | **135.7 MiB/s** (`1.89 s`) |
+| **1-to-1 P2P Wire Phase (256 MiB)** | **156.8 MiB/s** (`1.32 Gbps`) | 7.7 MiB/s (`65 Mbps`) | **228.1 MiB/s** (`1.91 Gbps`) |
+| **1-to-2 Multi-File Hybrid Swarm (256 MiB)** | **112.6 MiB/s** (`2.27 s`) | 8.9 MiB/s (`28.86 s`) | **169.5 MiB/s** (`1.51 s`) |
+| **Encrypted Wire (`encryption=required`, 64 MiB)** | **86.8 MiB/s** (`1.73 s` e2e) | 7.1 MiB/s (`20.51 s` e2e) | **90.0 MiB/s** (`1.08 s` e2e) |
+| **HTTP Range Media Streaming (`/stream`)** | **306.6 MiB/s** (`2.57 Gbps`) | N/A | N/A |
+| **`POST /transmission/rpc` (`torrent-get`, seq)** | **3,412 req/s** (`0.28 ms` p50) | 3,109 req/s (`0.32 ms` p50) | N/A |
+| **`GET /api/v2/torrents/info` (seq / c=16)** | **4,459 / 4,407 req/s** (`0.22 ms`) | N/A | 1,059 / 2,063 req/s (`0.81 ms`) |
+| **`GET /metrics` (Prometheus, seq)** | **5,945 req/s** (`0.15 ms` p50) | N/A | N/A |
+| **`GET /transmission/events` (`304`, seq)** | **4,869 req/s** (`0.20 ms` p50) | N/A | N/A |
 
-### API & Endpoint Latency (200 seq + 200 concurrent `c=16`, 0 / 3,200 errors)
-
-| Endpoint | Seq p50 | Seq req/s | Conc (16) p50 | Conc (16) req/s |
-|---|---:|---:|---:|---:|
-| `GET /metrics` (Prometheus) | **0.152 ms** | **5,945 req/s** | 1.795 ms | 4,545 req/s |
-| `GET /transmission/events` (`304 Not Modified`) | **0.200 ms** | **4,869 req/s** | 1.749 ms | 4,547 req/s |
-| `GET /api/v2/torrents/info` (qBit API v2) | **0.227 ms** | **4,141 req/s** | 1.752 ms | 4,530 req/s |
-| `POST /transmission/rpc` (JSON-RPC 2.0 v18) | **0.307 ms** | **3,157 req/s** | 2.582 ms | 3,359 req/s |
-| `POST /transmission/rpc` (Transmission v17) | **0.310 ms** | **3,186 req/s** | 2.930 ms | 3,421 req/s |
-| `GET /` (Web UI v2.5, 110 KiB HTML) | **0.379 ms** | **2,628 req/s** | 3.490 ms | 3,462 req/s |
-
-> **Tip for Docker deployments:** Mount a single `/data` volume (containing `completed/`, `incomplete/`, and `watch/`) rather than separate bind mounts for `incomplete` and `completed`. A single mount enables sub-millisecond atomic `rename(2)` finalization instead of cross-mount copy+delete (`EXDEV`).
+**Highlights:**
+- **12–20× faster** than Transmission 4.0.5 across P2P transfers (Transmission hits a 10s rechoke delay + 8 MiB/s per-peer ceiling) and **1.9× faster** at `.torrent` creation, while beating Transmission on its own `/transmission/rpc` endpoint.
+- **Within 3.5% of C++ `libtorrent 2.0.10`** on MSE-encrypted wire throughput (`86.8` vs. `90.0 MiB/s`) and **69%** of raw TCP wire throughput at **3–11× lower memory**, while beating qBittorrent **4.2× sequential / 2.1× concurrent** on `/api/v2/torrents/info`.
+- **Single-volume tip for Docker:** Mount one `/data` volume (containing `completed/`, `incomplete/`, and `watch/`) so `incomplete → completed` finalization uses sub-millisecond atomic `rename(2)` (`0.000 s` move wait) instead of cross-mount `EXDEV` copy+delete.
 
 ---
 
