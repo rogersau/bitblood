@@ -166,3 +166,453 @@ test "end-to-end loopback TCP BitTorrent seed and download" {
         let _ = meta
     }
 }
+
+test "pre-metadata Bitfield retention completes live magnet download" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_magnet_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let buf = std.bytes.Bytes.with_capacity(49152)
+        for i in 0..49152 {
+            buf.push_byte(((i * 37 + 11) % 256).to_u8())
+        }
+        let payload = buf.into_vec()
+        let raw_torrent = bitblood_proto.metainfo.build_single_file_torrent("magnet-file.bin", payload, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_torrent)?
+
+        let seed_done = tmp.join("seed_completed")?
+        std.sys.Fs.make_dir_all(seed_done)?
+        std.sys.Fs.write(std.path.join(seed_done, "magnet-file.bin"), payload.clone())?
+
+        let seed_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("seed_cfg")?,
+            download_dir: seed_done,
+            incomplete_dir: tmp.join("seed_inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            speed_limit_up_enabled: false,
+        }
+        let seeder = bitblood.engine.EngineState.new(seed_cfg, "")
+        let _ = seeder.add_torrent_bytes(raw_torrent, .None, false, [])?
+        assert seeder.torrents[0].finalized
+
+        // Leecher starts ONLY from a magnet link (meta == .None, piece_count == 0).
+        // Seeder will send Bitfield immediately after handshake (BEFORE ut_metadata finishes).
+        let leech_done = tmp.join("leech_completed")?
+        let leech_inc = tmp.join("leech_incomplete")?
+        let leech_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("leech_cfg")?,
+            download_dir: leech_done.clone(),
+            incomplete_dir: leech_inc,
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            speed_limit_up_enabled: false,
+        }
+        let leecher = bitblood.engine.EngineState.new(leech_cfg, "")
+        let magnet_uri = "magnet:?xt=urn:btih:${meta.info_hash_hex}&dn=magnet-file.bin"
+        let leech_add = leecher.add_magnet(magnet_uri, .None, false, [])?
+        assert leecher.torrents[0].meta.is_none()
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let seed_port = std.sys.Net.local_port(listener)?
+
+        let shared_seeder = std.sync.Shared.new_mutex(move seeder)
+        defer std.sync.Shared.release_mutex(move shared_seeder)
+        let shared_leecher = std.sync.Shared.new_mutex(move leecher)
+        defer std.sync.Shared.release_mutex(move shared_leecher)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let accept_task = fork {
+                let s_eng = shared_seeder.share()
+                defer std.sync.Shared.release_mutex(move s_eng)
+                let s_stop = stop.share()
+                defer std.sync.Shared.release_atomic(move s_stop)
+                let conn = std.sys.Net.accept(listener)?
+                bitblood.peer.run_inbound_peer(move conn, s_eng, s_stop)
+            }
+            let peer_task = fork {
+                let l_eng = shared_leecher.share()
+                defer std.sync.Shared.release_mutex(move l_eng)
+                let l_stop = stop.share()
+                defer std.sync.Shared.release_atomic(move l_stop)
+                bitblood.peer.run_outbound_peer(
+                    l_eng,
+                    leech_add.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: seed_port },
+                    l_stop,
+                )
+            }
+
+            let done = false
+            for _ in 0..120 {
+                done = std.sync.Shared.with_mutex(shared_leecher) { eng =>
+                    eng.torrents[0].finalized && eng.torrents[0].meta.is_some()
+                }
+                if done {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move accept_task)
+            let _ = std.tasks.Task.join(move peer_task)
+            assert done
+        }
+
+        let (dl_verified, snap_eta) = std.sync.Shared.with_mutex(shared_leecher) { eng =>
+            let s = eng.torrents[0].snapshot()
+            (eng.torrents[0].downloaded, s.eta)
+        }
+        assert dl_verified == 49152
+        assert snap_eta == -1
+        let downloaded = std.sys.Fs.read(std.path.join(leech_done, "magnet-file.bin"))?
+        assert downloaded == payload
+    }
+}
+
+test "sliding-window rate, ETA, round-robin dial backoff, and choker slots" {
+    provide { std.sys.Host } {
+        // 1. Sliding-window rate meter accuracy and expiry.
+        let rw = bitblood.engine.RateWindow.new()
+        assert rw.rate_bps(100) == 0
+        rw.record(100, 10000)
+        rw.record(101, 10000)
+        rw.record(102, 10000)
+        rw.record(103, 10000)
+        rw.record(104, 10000)
+        assert rw.rate_bps(104) == 10000
+        // After the 10-second window expires, rate drops back to 0.
+        assert rw.rate_bps(115) == 0
+
+        // 2. Per-torrent & global rate + ETA calculation.
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rate_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("done")?,
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            upload_slots_per_torrent: 2,
+        }
+        let payload: Vec<u8> = Vec.filled(65536, 0x42u8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("rate.bin", payload, 16384, .None)
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let added = eng.add_torrent_bytes(raw_t, .None, false, [])?
+
+        // Stalled (0 B/s) -> eta == -1.
+        eng.refresh_rates(200)
+        assert eng.torrents[0].snapshot().eta == -1
+
+        // Record 16384 B/s at t=200 on 65536-byte torrent -> rate == 16384, eta == 4s.
+        let s1 = eng.register_peer_session(
+            added.id,
+            bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 1u8], port: 6881u16 },
+            false,
+        ) ?? 0
+        eng.record_download_sample(added.id, s1, 16384, 200)
+        eng.refresh_rates(200)
+        let snap = eng.torrents[0].snapshot()
+        assert snap.rate_download == 16384
+        assert snap.eta == 4
+        assert eng.global_rate_download == 16384
+        assert snap.peers_sending_to_us == 1
+
+        // 3. Choker honors upload_slots_per_torrent = 2 among 4 interested peers.
+        let s2 = eng.register_peer_session(added.id, bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 2u8], port: 6881u16 }, false) ?? 0
+        let s3 = eng.register_peer_session(added.id, bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 3u8], port: 6881u16 }, false) ?? 0
+        let s4 = eng.register_peer_session(added.id, bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 4u8], port: 6881u16 }, false) ?? 0
+        let _ = (s2, s3, s4)
+        for pi in 0..eng.torrents[0].peer_sessions.len() {
+            eng.torrents[0].peer_sessions[pi].peer_interested = true
+        }
+        eng.run_choker_for_torrent(0, 200)
+        let unchoked_cnt: u64 = 0
+        for pi in 0..eng.torrents[0].peer_sessions.len() {
+            if eng.torrents[0].peer_sessions[pi].target_unchoked {
+                unchoked_cnt += 1
+            }
+        }
+        assert unchoked_cnt == 2
+
+        // 4. Round-robin peer dialing + failure backoff prevents dead-peer starvation.
+        let peers: Vec<bitblood_proto.wire.PeerAddr> = []
+        for k in 1..13 {
+            peers.push(bitblood_proto.wire.PeerAddr { ip: [192u8, 0u8, 2u8, k.to_u8()], port: 6881u16 })
+        }
+        eng.add_peers(added.id, peers)
+        let batch1 = eng.pick_outbound_dial_jobs(300, 4)
+        assert batch1.len() == 4
+        assert batch1[0].1 == peers[0]
+        assert batch1[3].1 == peers[3]
+        // Simulate all 4 failing -> clear dialing + record backoff.
+        for bi in 0..batch1.len() {
+            eng.clear_dialing_peer(batch1[bi].0, batch1[bi].1)
+            eng.record_peer_failure(batch1[bi].0, batch1[bi].1, 300)
+        }
+        // Next pick must advance to peers[4..8], NOT starve on dead peers[0..4]!
+        let batch2 = eng.pick_outbound_dial_jobs(301, 4)
+        assert batch2.len() == 4
+        assert batch2[0].1 == peers[4]
+        assert batch2[3].1 == peers[7]
+
+        // 5. Broadcast Have queues piece to ALL connected peer sessions on the torrent.
+        eng.broadcast_have(added.id, 7u32)
+        assert eng.torrents[0].peer_sessions.len() == 4
+        for pi in 0..eng.torrents[0].peer_sessions.len() {
+            assert eng.torrents[0].peer_sessions[pi].pending_haves.contains(7u32)
+        }
+
+        // 6. Rate limiter enforces speed_limit_down / speed_limit_up when enabled.
+        eng.config.speed_limit_down_enabled = true
+        eng.config.speed_limit_down_kbps = 32 // 32 KB/s (burst 65536)
+        let t0_ns: u64 = 10000000000
+        let w1 = eng.reserve_download_wait_ns(65536, t0_ns)
+        let w2 = eng.reserve_download_wait_ns(16384, t0_ns)
+        assert w1 == 0
+        assert w2 > 0
+        eng.config.speed_limit_down_enabled = false
+        assert eng.reserve_download_wait_ns(16384, t0_ns) == 0
+
+        // 7. Tracker lifecycle events (Started -> Stopped on pause -> Started on resume) and backoff.
+        assert eng.torrents[0].pending_event == .Some(bitblood_proto.tracker.AnnounceEvent.Started)
+        eng.torrents[0].trackers = ["http://tracker.example/announce"]
+        eng.set_status_for_ids(.Some([added.id]), false)
+        assert eng.pending_tracker_events.len() == 1
+        assert eng.pending_tracker_events[0].event == bitblood_proto.tracker.AnnounceEvent.Stopped
+        eng.set_status_for_ids(.Some([added.id]), true)
+        assert eng.torrents[0].pending_event == .Some(bitblood_proto.tracker.AnnounceEvent.Started)
+    }
+}
+
+test "mid-download resume persistence and unlocked verify_torrents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_resume_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let done_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let buf = std.bytes.Bytes.with_capacity(65536)
+        for i in 0..65536 {
+            buf.push_byte(((i * 17 + 3) % 256).to_u8())
+        }
+        let payload = buf.into_vec()
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("resume.bin", payload, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+        }
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        let _ = eng1.add_torrent_bytes(raw_t, .None, false, ["tv"])?
+
+        // Simulate mid-download progress: pieces 0 and 1 written and verified, pieces 2 and 3 still missing.
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 0u32, payload[0..16384])?
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, payload[16384..32768])?
+        if std.mem.replace(mut eng1.torrents[0].picker, Option.None) is .Some(picker) {
+            picker.mark_verified(0u32)
+            picker.mark_verified(1u32)
+            eng1.torrents[0].picker = .Some(move picker)
+        }
+        eng1.torrents[0].downloaded = 32768
+        eng1.torrents[0].dirty_pieces = bitblood.engine.PERSIST_EVERY_PIECES
+
+        // Periodic dirty persistence saves partial bitfield without losing progress on restart.
+        let (p_db, dirty_rows) = eng1.collect_dirty_persists(bitblood.engine.now_unix_secs())
+        assert dirty_rows.len() == 1
+        bitblood.engine.persist_saved_torrent(p_db, dirty_rows[0])
+
+        // Restart into a brand-new EngineState and confirm pieces 0 & 1 are restored!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        assert !eng2.torrents[0].finalized
+        assert eng2.torrents[0].downloaded == 32768
+        let snap2 = eng2.torrents[0].snapshot()
+        assert snap2.verified_bytes == 32768
+        assert snap2.left_until_done == 32768
+
+        // Write remaining pieces 2 & 3 on disk and verify via unlocked verification!
+        bitblood.storage.write_block(meta, inc_dir, true, 2u32, 0u32, payload[32768..49152])?
+        bitblood.storage.write_block(meta, inc_dir, true, 3u32, 0u32, payload[49152..65536])?
+        let shared2 = std.sync.Shared.new_mutex(move eng2)
+        defer std.sync.Shared.release_mutex(move shared2)
+        bitblood.engine.verify_torrents_unlocked(shared2, .None)
+
+        let (fin, ver_bytes) = std.sync.Shared.with_mutex(shared2) { eng =>
+            let s = eng.torrents[0].snapshot()
+            (eng.torrents[0].finalized, s.verified_bytes)
+        }
+        assert fin
+        assert ver_bytes == 65536
+        let final_bytes = std.sys.Fs.read(std.path.join(done_dir, "resume.bin"))?
+        assert final_bytes == payload
+    }
+}
+
+test "concurrent inbound peer connections and connected_peers accounting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_conc_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let buf = std.bytes.Bytes.with_capacity(49152)
+        for i in 0..49152 {
+            buf.push_byte(((i * 53 + 7) % 256).to_u8())
+        }
+        let payload = buf.into_vec()
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("shared.bin", payload, 16384, .None)
+
+        let seed_done = tmp.join("seed_done")?
+        std.sys.Fs.make_dir_all(seed_done)?
+        std.sys.Fs.write(std.path.join(seed_done, "shared.bin"), payload.clone())?
+
+        let seed_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("seed_cfg")?,
+            download_dir: seed_done,
+            incomplete_dir: tmp.join("seed_inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            speed_limit_up_enabled: false,
+            peer_limit_global: 16,
+            peer_limit_per_torrent: 16,
+        }
+        let seeder = bitblood.engine.EngineState.new(seed_cfg, "")
+        let _ = seeder.add_torrent_bytes(raw_t, .None, false, [])?
+
+        let l1_done = tmp.join("l1_done")?
+        let l1_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("l1_cfg")?,
+            download_dir: l1_done.clone(),
+            incomplete_dir: tmp.join("l1_inc")?,
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            speed_limit_up_enabled: false,
+        }
+        let leecher1 = bitblood.engine.EngineState.new(l1_cfg, "")
+        let l1_add = leecher1.add_torrent_bytes(raw_t, .None, false, [])?
+
+        let l2_done = tmp.join("l2_done")?
+        let l2_cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.join("l2_cfg")?,
+            download_dir: l2_done.clone(),
+            incomplete_dir: tmp.join("l2_inc")?,
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            speed_limit_up_enabled: false,
+        }
+        let leecher2 = bitblood.engine.EngineState.new(l2_cfg, "")
+        let l2_add = leecher2.add_torrent_bytes(raw_t, .None, false, [])?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let seed_port = std.sys.Net.local_port(listener)?
+
+        let shared_seeder = std.sync.Shared.new_mutex(move seeder)
+        defer std.sync.Shared.release_mutex(move shared_seeder)
+        let shared_l1 = std.sync.Shared.new_mutex(move leecher1)
+        defer std.sync.Shared.release_mutex(move shared_l1)
+        let shared_l2 = std.sync.Shared.new_mutex(move leecher2)
+        defer std.sync.Shared.release_mutex(move shared_l2)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let max_inbound_seen: u64 = 0
+
+        scope {
+            // Concurrent accept loop (must NOT block on the first inbound peer!).
+            let accept_task = fork {
+                let s_eng = shared_seeder.share()
+                defer std.sync.Shared.release_mutex(move s_eng)
+                let s_stop = stop.share()
+                defer std.sync.Shared.release_atomic(move s_stop)
+                bitblood.daemon.run_inbound_accept_loop(listener, s_eng, s_stop)
+            }
+
+            // Two independent leechers connecting concurrently to the same seeder.
+            let p1_task = fork {
+                let e1 = shared_l1.share()
+                defer std.sync.Shared.release_mutex(move e1)
+                let st1 = stop.share()
+                defer std.sync.Shared.release_atomic(move st1)
+                bitblood.peer.run_outbound_peer(
+                    e1,
+                    l1_add.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: seed_port },
+                    st1,
+                )
+            }
+            let p2_task = fork {
+                let e2 = shared_l2.share()
+                defer std.sync.Shared.release_mutex(move e2)
+                let st2 = stop.share()
+                defer std.sync.Shared.release_atomic(move st2)
+                bitblood.peer.run_outbound_peer(
+                    e2,
+                    l2_add.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: seed_port },
+                    st2,
+                )
+            }
+
+            let both_done = false
+            for _ in 0..150 {
+                let in_cnt = std.sync.Shared.with_mutex(shared_seeder) { eng =>
+                    eng.torrents[0].connected_peers.len()
+                }
+                if in_cnt > max_inbound_seen {
+                    max_inbound_seen = in_cnt
+                }
+                let d1 = std.sync.Shared.with_mutex(shared_l1) { eng => eng.torrents[0].finalized }
+                let d2 = std.sync.Shared.with_mutex(shared_l2) { eng => eng.torrents[0].finalized }
+                if d1 && d2 && max_inbound_seen >= 2 {
+                    both_done = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move p1_task)
+            let _ = std.tasks.Task.join(move p2_task)
+            let _ = std.tasks.Task.join(move accept_task)
+            assert both_done
+        }
+
+        // Verify inbound peers were tracked concurrently AND cleaned up on disconnect!
+        assert max_inbound_seen >= 2
+        let (rem_peers, rem_sessions) = std.sync.Shared.with_mutex(shared_seeder) { eng =>
+            (eng.torrents[0].connected_peers.len(), eng.torrents[0].peer_sessions.len())
+        }
+        assert rem_peers == 0
+        assert rem_sessions == 0
+
+        assert std.sys.Fs.read(std.path.join(l1_done, "shared.bin"))? == payload
+        assert std.sys.Fs.read(std.path.join(l2_done, "shared.bin"))? == payload
+    }
+}

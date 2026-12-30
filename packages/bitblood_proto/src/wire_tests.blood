@@ -68,7 +68,7 @@ test "BEP 10 extension handshake, BEP 9 ut_metadata assembly, and BEP 11 PEX" {
     assert ext.listen_port == .Some(33022u16)
 
     // Roundtrip ut_metadata assembly across pieces.
-    let asm = bitblood_proto.wire.MetadataAssembler.new(meta.info_hash, meta.raw_info.len())
+    let asm = bitblood_proto.wire.MetadataAssembler.new(meta.info_hash, meta.raw_info.len())?
     let missing = asm.missing_pieces()
     assert missing.len() >= 1
     for i in 0..missing.len() {
@@ -98,4 +98,31 @@ test "BEP 10 extension handshake, BEP 9 ut_metadata assembly, and BEP 11 PEX" {
     let pex_raw = bitblood_proto.wire.encode_pex(peers)
     let pex_dec = bitblood_proto.wire.decode_pex(pex_raw)?
     assert pex_dec == peers
+}
+
+test "BEP 9 rejects oversized or zero metadata_size to prevent OOM DoS" {
+    let hash: [u8; 20] = [0xAAu8; 20]
+
+    // Zero metadata_size must fail cleanly.
+    let zero_res = try bitblood_proto.wire.MetadataAssembler.new(hash, 0)
+    assert zero_res is .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    // Exceeding MAX_METADATA_SIZE (16 MiB) by 1 byte must fail without allocating.
+    let over1 = bitblood_proto.wire.MAX_METADATA_SIZE + 1
+    let over1_res = try bitblood_proto.wire.MetadataAssembler.new(hash, over1)
+    assert over1_res is .Err(bitblood_proto.wire.WireError.MetadataTooLarge { size: 16777217 })
+
+    // Huge untrusted 1 GiB claim must fail immediately without OOM.
+    let huge: u64 = 1073741824
+    let huge_res = try bitblood_proto.wire.MetadataAssembler.new(hash, huge)
+    assert huge_res is .Err(bitblood_proto.wire.WireError.MetadataTooLarge { size: 1073741824 })
+
+    // decode_metadata_msg must also reject Data messages claiming total_size > MAX_METADATA_SIZE.
+    let bad_data = bitblood_proto.wire.encode_metadata_data(0, huge, [0x01u8, 0x02u8])
+    let dec_res = try bitblood_proto.wire.decode_metadata_msg(bad_data)
+    assert dec_res == .Err(bitblood_proto.wire.WireError.MetadataTooLarge { size: huge })
+
+    // Valid size within cap succeeds.
+    let ok_asm = bitblood_proto.wire.MetadataAssembler.new(hash, 32768)?
+    assert ok_asm.piece_count == 2
 }

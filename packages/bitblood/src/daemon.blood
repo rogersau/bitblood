@@ -2,9 +2,11 @@ namespace bitblood.daemon
 
 /// Run the full BitBlood daemon:
 ///   1. Transmission JSON-RPC v17 + built-in Web UI (`http.serve_on`)
-///   2. Inbound BitTorrent TCP peer listener on `cfg.peer_port`
-///   3. Mainline DHT + HTTP/HTTPS/UDP tracker discovery + watch-dir scanner
-///   4. Fixed pool of outbound peer worker tasks fed by a bounded `std.sync.Channel`
+///   2. Concurrent inbound BitTorrent TCP peer listener on `cfg.peer_port`
+///   3. Scalable bounded outbound peer dispatcher honoring `peer_limit_global` & `peer_limit_per_torrent`
+///   4. Non-blocking background torrent verifier (`process_verify_queue_unlocked`)
+///   5. Mainline DHT + tiered HTTP/HTTPS/UDP tracker coordinator + choker + watch-dir + periodic DB flush
+///   6. SIGINT/SIGTERM graceful shutdown with Stopped announces and final SQLite state flush
 pub fn run_daemon(
     cfg: bitblood.config.DaemonConfig,
 ) -> u8
@@ -60,11 +62,39 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
     let stop = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop)
 
-    // Bounded channel for outbound peer dial jobs (fixed worker pool = O(1) memory forever).
-    let dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)> = std.sync.Channel.new(256)
+    // Bounded channel for outbound peer dial jobs fed to the scalable dynamic dispatcher.
+    let dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)> = std.sync.Channel.new(512)
     defer std.sync.Channel.release(move dial_ch)
 
     scope {
+        // Task 0: Signal watcher for graceful SIGINT / SIGTERM shutdown flush.
+        let signal_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let watcher_opt: Option<std.sys.SignalWatcher> = try {
+                .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+            } catch {
+                _ => .None,
+            }
+            if move watcher_opt is .Some(w) {
+                defer {
+                    try { std.sys.Signals.close(move w)? } catch { _ => () }
+                }
+                while !stop_requested(st) {
+                    let sig_opt: Option<std.sys.Signal> = try {
+                        std.sys.Signals.wait(w, .Some(250000000))?
+                    } catch {
+                        _ => .None,
+                    }
+                    if sig_opt.is_some() {
+                        std.sys.Stdio.eprintln("bitblood: shutdown signal received, flushing state...")
+                        std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        break
+                    }
+                }
+            }
+        }
+
         // Task 1: Transmission RPC + Web UI HTTP server.
         let rpc_task = fork {
             let e = shared_eng.share()
@@ -89,63 +119,41 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
             }
         }
 
-        // Task 2: Inbound BitTorrent TCP peer listener.
+        // Task 2: Concurrent inbound BitTorrent TCP peer listener.
         let peer_accept_task = fork {
             let e = shared_eng.share()
             defer std.sync.Shared.release_mutex(move e)
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
+            run_inbound_accept_loop(peer_listener, e, st)
+        }
+
+        // Task 3: Scalable bounded outbound peer dispatcher honoring peer_limit_global & peer_limit_per_torrent.
+        let outbound_task = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            run_outbound_dispatcher(e, st, dial_ch)
+        }
+
+        // Task 4: Non-blocking background torrent verifier (releases mutex during all disk hashing).
+        let verify_task = fork {
+            let e = shared_eng.share()
+            defer std.sync.Shared.release_mutex(move e)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
             while !stop_requested(st) {
-                let ready = try {
-                    bitblood.tracker.wait_readable(peer_listener, 500)?
-                } catch {
-                    _ => false,
-                }
-                if !ready {
-                    continue
-                }
-                let conn_opt: Option<std.os.Fd> = try {
-                    .Some(std.sys.Net.accept(peer_listener)?)
-                } catch {
-                    _ => .None,
-                }
-                if move conn_opt is .Some(conn) {
-                    bitblood.peer.run_inbound_peer(move conn, e, st)
+                let has_work = std.sync.Shared.with_mutex(e) { eng => eng.verify_queue.len() > 0 }
+                if has_work {
+                    bitblood.engine.process_verify_queue_unlocked(e)
+                } else {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
                 }
             }
         }
 
-        // Tasks 3..6: Fixed pool of outbound peer workers reading from `dial_ch`.
-        let w0 = fork {
-            let e = shared_eng.share()
-            defer std.sync.Shared.release_mutex(move e)
-            let st = stop.share()
-            defer std.sync.Shared.release_atomic(move st)
-            run_dial_worker_loop(e, st, dial_ch)
-        }
-        let w1 = fork {
-            let e = shared_eng.share()
-            defer std.sync.Shared.release_mutex(move e)
-            let st = stop.share()
-            defer std.sync.Shared.release_atomic(move st)
-            run_dial_worker_loop(e, st, dial_ch)
-        }
-        let w2 = fork {
-            let e = shared_eng.share()
-            defer std.sync.Shared.release_mutex(move e)
-            let st = stop.share()
-            defer std.sync.Shared.release_atomic(move st)
-            run_dial_worker_loop(e, st, dial_ch)
-        }
-        let w3 = fork {
-            let e = shared_eng.share()
-            defer std.sync.Shared.release_mutex(move e)
-            let st = stop.share()
-            defer std.sync.Shared.release_atomic(move st)
-            run_dial_worker_loop(e, st, dial_ch)
-        }
-
-        // Main thread: Discovery coordinator (watch-dir, HTTP/UDP trackers, Mainline DHT).
+        // Main thread: Discovery, tracker lifecycle, choker, rate refresh, and periodic DB persistence.
         let coord_sink = dial_ch.sink()
         run_coordinator(shared_eng, stop, coord_sink, cfg.peer_port, cfg.dht_enabled)
         std.sync.Sink.release(move coord_sink)
@@ -153,33 +161,184 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
         std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
         std.sync.Channel.close(dial_ch)
 
+        let _ = std.tasks.Task.join(move signal_task)
         let _ = std.tasks.Task.join(move rpc_task)
         let _ = std.tasks.Task.join(move peer_accept_task)
-        let _ = std.tasks.Task.join(move w0)
-        let _ = std.tasks.Task.join(move w1)
-        let _ = std.tasks.Task.join(move w2)
-        let _ = std.tasks.Task.join(move w3)
+        let _ = std.tasks.Task.join(move outbound_task)
+        let _ = std.tasks.Task.join(move verify_task)
+    }
+
+    // Final graceful shutdown flush: send Stopped tracker events and persist all torrent state to SQLite.
+    flush_shutdown_announces(shared_eng)
+    std.sync.Shared.with_mutex(shared_eng) { eng =>
+        eng.persist_all()
     }
 
     0u8
 }
 
-priv fn run_dial_worker_loop(
+/// Non-blocking inbound accept loop: spawns each inbound peer session concurrently
+/// up to `peer_limit_global`, reaping finished tasks continuously.
+pub fn run_inbound_accept_loop(
+    listener: std.os.Fd,
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let inbound_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    defer std.sync.Channel.close_drain(move inbound_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+    scope {
+        let active: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
+        while !stop_requested(stop) {
+            reap_finished_tasks(mut active)
+            let ready = try {
+                bitblood.tracker.wait_readable(listener, 250)?
+            } catch {
+                _ => false,
+            }
+            if !ready {
+                continue
+            }
+            let conn_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                _ => .None,
+            }
+            if move conn_opt is .Some(conn) {
+                let (global_cap, connected_now) = std.sync.Shared.with_mutex(engine) { eng =>
+                    (eng.config.peer_limit_global, eng.total_connected_peers())
+                }
+                if connected_now >= global_cap || active.len() >= global_cap {
+                    std.sys.Net.close_quiet(move conn)
+                    continue
+                }
+                match inbound_ch.try_send(move conn) {
+                    .Ok(()) => {
+                        let t = fork {
+                            let e_child = engine.share()
+                            defer std.sync.Shared.release_mutex(move e_child)
+                            let st_child = stop.share()
+                            defer std.sync.Shared.release_atomic(move st_child)
+                            let fd_opt: Option<std.os.Fd> = try {
+                                .Some(inbound_ch.recv()?)
+                            } catch {
+                                _ => .None,
+                            }
+                            if move fd_opt is .Some(fd) {
+                                bitblood.peer.run_inbound_peer(move fd, e_child, st_child)
+                            }
+                        }
+                        active.push(move t)
+                    },
+                    .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item),
+                }
+            }
+        }
+        std.sync.Channel.close(inbound_ch)
+        std.Vec.drain_with(move active) { move t =>
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+}
+
+/// Scalable bounded outbound peer dispatcher reading dial jobs from `dial_ch` and spawning
+/// concurrent outbound peer sessions up to `peer_limit_global` and `peer_limit_per_torrent`.
+pub fn run_outbound_dispatcher(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    while !stop_requested(stop) {
-        let job_opt: Option<(i64, bitblood_proto.wire.PeerAddr)> = try {
-            .Some(dial_ch.recv()?)
-        } catch {
-            _ => .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let spawn_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)> = std.sync.Channel.new(512)
+    defer std.sync.Channel.release(move spawn_ch)
+    scope {
+        let active: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
+        while !stop_requested(stop) {
+            reap_finished_tasks(mut active)
+            let recv_res = dial_ch.recv_timeout(200000000) // 200ms
+            match move recv_res {
+                .Ok((tid, paddr)) => {
+                    let can_spawn = std.sync.Shared.with_mutex(engine) { mut eng =>
+                        let global_cap = eng.config.peer_limit_global
+                        if active.len() >= global_cap || eng.total_connected_peers() >= global_cap {
+                            eng.clear_dialing_peer(tid, paddr)
+                            return false
+                        }
+                        let .Some(idx) = eng.find_by_id(tid) else {
+                            return false
+                        }
+                        if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+                            || eng.torrents[idx].connected_peers.len() >= eng.config.peer_limit_per_torrent
+                            || eng.torrents[idx].connected_peers.contains(paddr)
+                        {
+                            eng.clear_dialing_peer(tid, paddr)
+                            return false
+                        }
+                        true
+                    }
+                    if can_spawn {
+                        if spawn_ch.try_send((tid, paddr)) is .Ok(()) {
+                            let t = fork {
+                                let e_child = engine.share()
+                                defer std.sync.Shared.release_mutex(move e_child)
+                                let st_child = stop.share()
+                                defer std.sync.Shared.release_atomic(move st_child)
+                                let item_opt: Option<(i64, bitblood_proto.wire.PeerAddr)> = try {
+                                    .Some(spawn_ch.recv()?)
+                                } catch {
+                                    _ => .None,
+                                }
+                                if item_opt is .Some((j_tid, j_addr)) {
+                                    bitblood.peer.run_outbound_peer(e_child, j_tid, j_addr, st_child)
+                                }
+                            }
+                            active.push(move t)
+                        } else {
+                            std.sync.Shared.with_mutex(engine) { mut eng =>
+                                eng.clear_dialing_peer(tid, paddr)
+                            }
+                        }
+                    }
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                .Err(std.sync.RecvTimeoutError.Closed) => break,
+            }
         }
-        let .Some((tid, paddr)) = job_opt else {
-            return
+        std.sync.Channel.close(spawn_ch)
+        std.Vec.drain_with(move active) { move t =>
+            let _ = std.tasks.Task.join(move t)
         }
-        bitblood.peer.run_outbound_peer(engine, tid, paddr, stop)
     }
+}
+
+priv fn reap_finished_tasks(
+    mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < tasks.len() {
+        if std.tasks.Task.is_finished(tasks[i]) {
+            let removed_opt: Option<std.tasks.Task<(), std.tasks.NoError>> = try {
+                .Some(tasks.swap_remove(i)?)
+            } catch {
+                _ => .None,
+            }
+            if move removed_opt is .Some(t) {
+                let _ = std.tasks.Task.join(move t)
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+struct ScheduledAnnounce {
+    torrent_id: i64,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    due_trackers: Vec<(str, u64)>,
+    do_dht: bool,
+    is_private: bool,
+    has_pending_event: bool,
 }
 
 priv fn run_coordinator(
@@ -201,28 +360,64 @@ priv fn run_coordinator(
         .None
     }
 
+    let last_dht_lookup_s: i64 = 0
+
     while !stop_requested(stop) {
         // 1. Scan watch dir for new .torrent files.
         let _ = std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.scan_watch_dir()
         }
 
-        // 2. Collect active torrents needing tracker/DHT discovery or outbound peer connections.
+        // 2. Refresh sliding-window rates, run periodic tit-for-tat choker, collect due persists,
+        //    collect one-shot Stopped tracker events, due tiered tracker announces, and round-robin dial jobs.
         let now = bitblood.engine.now_unix_secs()
-        let announce_jobs: Vec<(i64, bitblood_proto.tracker.AnnounceRequest, Vec<str>, bool)> = []
-        let dial_jobs: Vec<(i64, bitblood_proto.wire.PeerAddr)> = []
+        let do_dht_tick = (now - last_dht_lookup_s) >= 60
+        if do_dht_tick {
+            last_dht_lookup_s = now
+        }
 
-        std.sync.Shared.with_mutex(engine) { mut eng =>
+        let (dirty_db, dirty_rows, stopped_events, announce_jobs, dial_jobs, peer_id_copy, port_copy): (
+            str,
+            Vec<bitblood.state.SavedTorrent>,
+            Vec<bitblood.engine.PendingTrackerEvent>,
+            Vec<ScheduledAnnounce>,
+            Vec<(i64, bitblood_proto.wire.PeerAddr)>,
+            [u8; 20],
+            u16,
+        ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.refresh_rates(now)
+            eng.run_choker_all(now)
+            let (dbp, rows) = eng.collect_dirty_persists(now)
+
+            let evs: Vec<bitblood.engine.PendingTrackerEvent> = []
+            while eng.pending_tracker_events.len() > 0 {
+                if (try eng.pending_tracker_events.remove(0)).ok() is .Some(ev) {
+                    evs.push(move ev)
+                } else {
+                    break
+                }
+            }
+
+            let jobs: Vec<ScheduledAnnounce> = []
             for i in 0..eng.torrents.len() {
                 let st_code = eng.torrents[i].status
                 if st_code == bitblood.engine.STATUS_STOPPED {
                     continue
                 }
                 let tid = eng.torrents[i].id
-                let need_announce = (now - eng.torrents[i].last_announce_s) >= 60
-                if need_announce {
-                    eng.torrents[i].last_announce_s = now
+                let is_priv = eng.torrents[i].is_private
+                let due: Vec<(str, u64)> = []
+                let has_ev = eng.torrents[i].pending_event.is_some()
+                for ti in 0..eng.torrents[i].tracker_entries.len() {
+                    let te = eng.torrents[i].tracker_entries[ti]
+                    if te.next_announce_at <= now {
+                        due.push((te.url.clone(), te.tier))
+                    }
+                }
+                let want_dht = !is_priv && eng.config.dht_enabled && (do_dht_tick || eng.torrents[i].last_announce_s == 0)
+                if due.len() > 0 || want_dht {
                     let snap = eng.torrents[i].snapshot()
+                    let ev = eng.torrents[i].pending_event ?? bitblood_proto.tracker.AnnounceEvent.None
                     let req = bitblood_proto.tracker.AnnounceRequest {
                         info_hash: eng.torrents[i].info_hash,
                         peer_id: eng.peer_id,
@@ -231,52 +426,122 @@ priv fn run_coordinator(
                         downloaded: eng.torrents[i].downloaded,
                         left: snap.left_until_done,
                         numwant: 50u32,
-                        event: bitblood_proto.tracker.AnnounceEvent.None,
+                        event: ev,
                     }
-                    announce_jobs.push((tid, move req, eng.torrents[i].trackers.clone(), eng.torrents[i].is_private))
+                    jobs.push(ScheduledAnnounce {
+                        torrent_id: tid,
+                        req: move req,
+                        due_trackers: move due,
+                        do_dht: want_dht,
+                        is_private: is_priv,
+                        has_pending_event: has_ev,
+                    })
                 }
+            }
 
-                if !eng.torrents[i].finalized {
-                    let cap = eng.config.peer_limit_per_torrent
-                    let cur = eng.torrents[i].connected_peers.len()
-                    let budget = if cap > cur { std.num.min(cap - cur, 8) } else { 0 }
-                    let picked: u64 = 0
-                    for pi in 0..eng.torrents[i].known_peers.len() {
-                        if picked >= budget { break }
-                        let paddr = eng.torrents[i].known_peers[pi]
-                        if !eng.torrents[i].connected_peers.contains(paddr) {
-                            dial_jobs.push((tid, paddr))
-                            picked += 1
-                        }
-                    }
-                }
+            // Pick round-robin outbound dial jobs honoring backoff & limits.
+            let batch_limit = std.num.max(eng.config.peer_limit_per_torrent, 16)
+            let dials = eng.pick_outbound_dial_jobs(now, batch_limit)
+            (dbp, move rows, move evs, move jobs, move dials, eng.peer_id, eng.config.peer_port)
+        }
+
+        // 3. Persist periodic dirty piece progress outside the mutex.
+        for ri in 0..dirty_rows.len() {
+            bitblood.engine.persist_saved_torrent(dirty_db, dirty_rows[ri])
+        }
+
+        // 4. Send queued Stopped events (from pause / remove) outside the mutex.
+        for ei in 0..stopped_events.len() {
+            if stop_requested(stop) {
+                break
+            }
+            let ev = stopped_events[ei]
+            let req = bitblood_proto.tracker.AnnounceRequest {
+                info_hash: ev.info_hash,
+                peer_id: peer_id_copy,
+                port: port_copy,
+                uploaded: ev.uploaded,
+                downloaded: ev.downloaded,
+                left: ev.left,
+                numwant: 0u32,
+                event: ev.event,
+            }
+            for ti in 0..ev.trackers.len() {
+                let _ = try bitblood.tracker.announce(ev.trackers[ti], req, 1500)
             }
         }
 
-        // 3. Run tracker announces + DHT peer lookups outside the engine mutex.
+        // 5. Run BEP 12 tiered tracker announces + non-private DHT peer lookups outside the engine mutex.
         for ji in 0..announce_jobs.len() {
             if stop_requested(stop) {
                 break
             }
-            let (tid, req, trackers, is_private) = announce_jobs[ji]
+            let job = announce_jobs[ji]
             let discovered: Vec<bitblood_proto.wire.PeerAddr> = []
-            for ti in 0..trackers.len() {
-                let resp_opt: Option<bitblood_proto.tracker.AnnounceResponse> = try {
-                    .Some(bitblood.tracker.announce(trackers[ti], req, 2000)?)
-                } catch {
-                    _ => .None,
+            let succeeded_tiers: Vec<u64> = []
+            let any_tracker_ok = false
+            let ann_now = bitblood.engine.now_unix_secs()
+
+            for ti in 0..job.due_trackers.len() {
+                if stop_requested(stop) {
+                    break
                 }
-                if resp_opt is .Some(resp) {
-                    for pi in 0..resp.peers.len() {
-                        if !discovered.contains(resp.peers[pi]) {
-                            discovered.push(resp.peers[pi])
+                let (t_url, tier) = job.due_trackers[ti]
+                // BEP 12: once one tracker in a tier succeeds, skip remaining backups in that tier.
+                if succeeded_tiers.contains(tier) {
+                    continue
+                }
+                let ann_res: Result<bitblood_proto.tracker.AnnounceResponse, bitblood.tracker.LiveTrackerError> =
+                    try bitblood.tracker.announce(t_url, job.req, 2000)
+                match ann_res {
+                    .Ok(resp) => {
+                        succeeded_tiers.push(tier)
+                        any_tracker_ok = true
+                        for pi in 0..resp.peers.len() {
+                            if !discovered.contains(resp.peers[pi]) {
+                                discovered.push(resp.peers[pi])
+                            }
                         }
+                        std.sync.Shared.with_mutex(engine) { mut eng =>
+                            eng.update_tracker_result(
+                                job.torrent_id,
+                                t_url,
+                                ann_now,
+                                .Some(move resp),
+                                "",
+                                job.has_pending_event,
+                            )
+                        }
+                    },
+                    .Err(_) => {
+                        std.sync.Shared.with_mutex(engine) { mut eng =>
+                            eng.update_tracker_result(
+                                job.torrent_id,
+                                t_url,
+                                ann_now,
+                                .None,
+                                "tracker announce failed",
+                                false,
+                            )
+                        }
+                    },
+                }
+            }
+
+            // Clear pending event even if torrent has no trackers (e.g. trackerless magnet).
+            if job.has_pending_event && !any_tracker_ok && job.due_trackers.len() == 0 {
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    if eng.find_by_id(job.torrent_id) is .Some(idx) {
+                        eng.torrents[idx].pending_event = .None
+                        eng.torrents[idx].last_announce_s = ann_now
                     }
                 }
             }
-            if !is_private {
+
+            // BEP 27: strictly disable DHT for private torrents.
+            if job.do_dht && !job.is_private {
                 if std.mem.replace(mut dht_opt, Option.None) is .Some(dht) {
-                    let dht_peers = dht.lookup_peers(req.info_hash, peer_port, 300)
+                    let dht_peers = dht.lookup_peers(job.req.info_hash, peer_port, 300)
                     for pi in 0..dht_peers.len() {
                         if !discovered.contains(dht_peers[pi]) {
                             discovered.push(dht_peers[pi])
@@ -284,21 +549,31 @@ priv fn run_coordinator(
                     }
                     close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
                 }
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    if eng.find_by_id(job.torrent_id) is .Some(idx) {
+                        eng.torrents[idx].last_announce_s = ann_now
+                    }
+                }
             }
+
             if discovered.len() > 0 {
                 std.sync.Shared.with_mutex(engine) { mut eng =>
-                    eng.add_peers(tid, discovered)
+                    eng.add_peers(job.torrent_id, discovered)
                 }
             }
         }
 
-        // 4. Enqueue outbound dial jobs to the worker pool (non-blocking).
+        // 6. Enqueue outbound dial jobs to the scalable dispatcher (clear dialing flag if queue full).
         for di in 0..dial_jobs.len() {
             let job = dial_jobs[di]
-            let _ = sink.try_send(job)
+            if sink.try_send(job) is .Err(_) {
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    eng.clear_dialing_peer(job.0, job.1)
+                }
+            }
         }
 
-        // 5. Pump DHT responder briefly between ticks.
+        // 7. Pump DHT responder briefly between ticks.
         if std.mem.replace(mut dht_opt, Option.None) is .Some(dht) {
             let _ = dht.pump_for(500, .None)
             close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
@@ -308,6 +583,54 @@ priv fn run_coordinator(
     }
 
     close_dht_opt(move dht_opt)
+}
+
+priv fn flush_shutdown_announces(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) needs { std.sys.Host, http.Client } {
+    let (peer_id, port, events): ([u8; 20], u16, Vec<bitblood.engine.PendingTrackerEvent>) =
+        std.sync.Shared.with_mutex(engine) { eng =>
+            let out: Vec<bitblood.engine.PendingTrackerEvent> = []
+            for i in 0..eng.torrents.len() {
+                if eng.torrents[i].status == bitblood.engine.STATUS_STOPPED {
+                    continue
+                }
+                let announced: Vec<str> = []
+                for ti in 0..eng.torrents[i].tracker_entries.len() {
+                    if eng.torrents[i].tracker_entries[ti].started_sent {
+                        announced.push(eng.torrents[i].tracker_entries[ti].url.clone())
+                    }
+                }
+                if announced.len() > 0 {
+                    let snap = eng.torrents[i].snapshot()
+                    out.push(bitblood.engine.PendingTrackerEvent {
+                        info_hash: eng.torrents[i].info_hash,
+                        trackers: move announced,
+                        uploaded: eng.torrents[i].uploaded,
+                        downloaded: eng.torrents[i].downloaded,
+                        left: snap.left_until_done,
+                        event: bitblood_proto.tracker.AnnounceEvent.Stopped,
+                    })
+                }
+            }
+            (eng.peer_id, eng.config.peer_port, move out)
+        }
+    for i in 0..events.len() {
+        let ev = events[i]
+        let req = bitblood_proto.tracker.AnnounceRequest {
+            info_hash: ev.info_hash,
+            peer_id: peer_id,
+            port: port,
+            uploaded: ev.uploaded,
+            downloaded: ev.downloaded,
+            left: ev.left,
+            numwant: 0u32,
+            event: ev.event,
+        }
+        for ti in 0..ev.trackers.len() {
+            let _ = try bitblood.tracker.announce(ev.trackers[ti], req, 1000)
+        }
+    }
 }
 
 priv fn close_dht_opt(move dht_opt: Option<bitblood.dht.DhtNode>) needs { std.sys.Net } {
