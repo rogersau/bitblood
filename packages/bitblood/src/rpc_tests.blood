@@ -593,7 +593,63 @@ test "Path confinement, torrent-set-location move, HTTP torrent-add, free-space,
         )?
         assert pt_open.get("arguments")?.get("port-is-open")?.as_bool() == .Some(true)
 
-        // 7. `session-set` persists updated settings atomically to `settings.json`
+        // 7. `session-set` rejects relative paths and persists valid settings atomically to `settings.json`
+        let ss_rel_dl = std.json.decode<std.json.Value>("{\"download-dir\":\"relative/dir\"}")?
+        let ss_rel_dl_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "session-set", ss_rel_dl, .None),
+        )?
+        assert ss_rel_dl_res.get("result")?.as_str() != .Some("success")
+
+        let ss_rel_inc = std.json.decode<std.json.Value>("{\"incomplete-dir\":\"relative/inc\"}")?
+        let ss_rel_inc_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "session-set", ss_rel_inc, .None),
+        )?
+        assert ss_rel_inc_res.get("result")?.as_str() != .Some("success")
+
+        // 7b. `torrent-set-location` with `incomplete_dir_enabled == true` on an unfinalized torrent
+        // updates `downloadDir` without stranding `.part` files out of `incomplete_dir`.
+        std.sync.Shared.with_mutex(shared) { mut e =>
+            e.config.incomplete_dir_enabled = true
+            e.config.rename_partial_files = true
+        }
+        let inc_payload: Vec<u8> = Vec.filled(16384, 0xABu8)
+        let inc_t = bitblood_proto.metainfo.build_single_file_torrent("inprogress.bin", inc_payload, 16384, .None)
+        let inc_b64 = std.enc.base64_str(inc_t, std.enc.Base64.Standard)
+        let inc_add_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-add",
+                std.json.decode<std.json.Value>("{\"metainfo\":${std.json.encode(inc_b64)},\"paused\":true}")?,
+                .None,
+            ),
+        )?
+        assert inc_add_res.get("result")?.as_str() == .Some("success")
+        let inc_tid = inc_add_res.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        assert inc_tid > 0
+        let part_path = std.path.join(incomplete_dir, "inprogress.bin.part")
+        std.sys.Fs.write(part_path, Vec.filled(4096, 0x01u8))?
+        let new_final_dest = std.path.join(completed_dir, "future_dest")
+        let inc_loc_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-set-location",
+                std.json.decode<std.json.Value>("{\"ids\":[${inc_tid}],\"location\":${std.json.encode(new_final_dest)},\"move\":true}")?,
+                .None,
+            ),
+        )?
+        assert inc_loc_res.get("result")?.as_str() == .Some("success")
+        assert std.sys.Fs.exists(part_path)?
+        assert !std.sys.Fs.exists(std.path.join(new_final_dest, "inprogress.bin.part"))?
+        let inc_after = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${inc_tid}],\"fields\":[\"downloadDir\"]}")?,
+                .None,
+            ),
+        )?
+        assert inc_after.get("arguments")?.get("torrents")?.at(0)?.get("downloadDir")?.as_str() == .Some(new_final_dest)
+
         let ss_args = std.json.decode<std.json.Value>(
             "{\"speed-limit-up\":1234,\"speed-limit-down\":567,\"speed-limit-down-enabled\":true,\"download-queue-size\":9,\"seedRatioLimit\":1.75,\"seedRatioLimited\":true}",
         )?

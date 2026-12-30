@@ -482,12 +482,12 @@ priv fn handle_session_set(
     tag_opt: Option<i64>,
 ) -> str needs { std.sys.Fs } {
     if get_str(args, "download-dir") is .Some(v) {
-        if has_unsafe_path_syntax(v) {
+        if has_unsafe_path_syntax(v) || !v.starts_with("/") {
             return rpc_error_json("invalid download-dir path", tag_opt)
         }
     }
     if get_str(args, "incomplete-dir") is .Some(v) {
-        if has_unsafe_path_syntax(v) {
+        if has_unsafe_path_syntax(v) || !v.starts_with("/") {
             return rpc_error_json("invalid incomplete-dir path", tag_opt)
         }
     }
@@ -1004,7 +1004,12 @@ priv fn handle_torrent_set_location(
             let old_dir = eng.torrents[i].download_dir.clone()
             let (src_base, use_part) = eng.torrents[i].active_dir(eng.config)
             let dst_use_part = if eng.torrents[i].finalized { false } else { use_part }
-            let meta_copy: Option<bitblood_proto.metainfo.Metainfo> = if do_move && old_dir != confined_loc {
+            // Only move on-disk files if they actually live in `download_dir` (i.e. finalized
+            // or `incomplete_dir_enabled == false`). Unfinalized torrents with `incomplete_dir_enabled`
+            // keep their `.part` files in `incomplete_dir` until `finalize_completed` moves them.
+            let files_in_download_dir = eng.torrents[i].finalized || !eng.config.incomplete_dir_enabled
+            let should_move = do_move && old_dir != confined_loc && files_in_download_dir
+            let meta_copy: Option<bitblood_proto.metainfo.Metainfo> = if should_move {
                 if eng.torrents[i].meta is .Some(m) {
                     .Some(m.clone())
                 } else {
@@ -1019,7 +1024,7 @@ priv fn handle_torrent_set_location(
                 src_base: src_base,
                 src_part: use_part,
                 dst_part: dst_use_part,
-                needs_move: do_move && old_dir != confined_loc,
+                needs_move: should_move,
             })
         }
         move out
