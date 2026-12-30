@@ -1,8 +1,9 @@
 namespace bitblood.webui
 
-/// Minimal, zero-dependency built-in dark Web UI served at `/` and `<rpc-url>web/`.
-/// Derives the RPC endpoint dynamically from the current page path (with `rpc_url` fallback)
-/// and talks to BitBlood using the standard Transmission CSRF session handshake.
+/// Modern, zero-dependency, single-file Web UI v2 served at `/` and `<rpc-url>web/`
+/// when no external `web_home` directory is configured.
+/// Uses `GET <base>events` (SSE snapshot + ETag/304) with RPC fallback and standard
+/// Transmission CSRF session handshake.
 pub fn index_html() -> str {
     index_html_for("/transmission/")
 }
@@ -10,92 +11,628 @@ pub fn index_html() -> str {
 pub fn index_html_for(rpc_url: str) -> str {
     let norm = normalize_base_url(rpc_url)
     let default_rpc = "${norm}rpc"
+    let default_events = "${norm}events"
     let html_template = r##"""
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BitBlood</title>
 <style>
   :root {
-    --bg: #0e0f12; --panel: #16181e; --border: #262934;
-    --text: #e6e8ef; --muted: #8b91a1; --accent: #e13b4b;
-    --ok: #38c172; --warn: #f6ad55; --info: #4da3ff;
+    --bg: #0c0e13;
+    --bg-elev: #131620;
+    --panel: #171b26;
+    --panel-hover: #1d2230;
+    --border: #262c3d;
+    --border-strong: #353e56;
+    --text: #eef0f7;
+    --muted: #8f98b0;
+    --accent: #e53e4e;
+    --accent-soft: rgba(229, 62, 78, 0.16);
+    --ok: #34c77b;
+    --ok-soft: rgba(52, 199, 123, 0.14);
+    --warn: #f5a623;
+    --warn-soft: rgba(245, 166, 35, 0.15);
+    --info: #4da3ff;
+    --info-soft: rgba(77, 163, 255, 0.15);
+    --purple: #b78bfa;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --radius: 10px;
+  }
+  html[data-theme="light"] {
+    --bg: #f3f5f9;
+    --bg-elev: #ffffff;
+    --panel: #ffffff;
+    --panel-hover: #f7f9fc;
+    --border: #dde2ec;
+    --border-strong: #c5cedf;
+    --text: #151924;
+    --muted: #5d677d;
+    --accent: #d92d3e;
+    --accent-soft: rgba(217, 45, 62, 0.12);
+    --ok: #1b9e5a;
+    --ok-soft: rgba(27, 158, 90, 0.12);
+    --warn: #c97a07;
+    --warn-soft: rgba(201, 122, 7, 0.12);
+    --info: #2277d6;
+    --info-soft: rgba(34, 119, 214, 0.12);
+    --purple: #7c4dff;
+    --shadow: 0 12px 30px rgba(20, 30, 55, 0.12);
+  }
+  @media (prefers-color-scheme: light) {
+    html[data-theme="system"] {
+      --bg: #f3f5f9;
+      --bg-elev: #ffffff;
+      --panel: #ffffff;
+      --panel-hover: #f7f9fc;
+      --border: #dde2ec;
+      --border-strong: #c5cedf;
+      --text: #151924;
+      --muted: #5d677d;
+      --accent: #d92d3e;
+      --accent-soft: rgba(217, 45, 62, 0.12);
+      --ok: #1b9e5a;
+      --ok-soft: rgba(27, 158, 90, 0.12);
+      --warn: #c97a07;
+      --warn-soft: rgba(201, 122, 7, 0.12);
+      --info: #2277d6;
+      --info-soft: rgba(34, 119, 214, 0.12);
+      --purple: #7c4dff;
+      --shadow: 0 12px 30px rgba(20, 30, 55, 0.12);
+    }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: 0.3px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-  .stats { display: flex; gap: 16px; font-size: 13px; color: var(--muted); }
-  .stats b { color: var(--text); }
-  main { max-width: 1120px; margin: 20px auto; padding: 0 16px; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-  input[type=text], input[type=file] { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
-  input[type=text] { flex: 1; min-width: 240px; }
-  button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 13px; cursor: pointer; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.4;
+    min-height: 100vh;
+  }
+  button, input, select {
+    font-family: inherit;
+    color: var(--text);
+  }
+  button {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 11px;
+    font-size: 13px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s, border-color 0.12s, transform 0.08s;
+  }
+  button:hover { background: var(--panel-hover); border-color: var(--border-strong); }
+  button:active { transform: translateY(1px); }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.danger { border-color: #6b242c; color: #ff8e99; }
-  button:hover { filter: brightness(1.12); }
-  .list { display: flex; flex-direction: column; gap: 10px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .name { font-weight: 600; font-size: 14px; word-break: break-word; }
-  .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; }
-  .bar { height: 6px; background: #222530; border-radius: 999px; overflow: hidden; margin-top: 8px; }
-  .bar > div { height: 100%; background: var(--accent); transition: width 0.25s; }
-  .bar.seed > div { background: var(--ok); }
-  .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #232734; color: var(--muted); }
-  .pill.dl { color: var(--info); }
-  .pill.seed { color: var(--ok); }
-  .pill.stop { color: var(--warn); }
-  .pill.meta-pill { color: #c084fc; background: #282038; }
-  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
-  .actions button { padding: 4px 8px; font-size: 12px; }
-  .empty { text-align: center; padding: 48px 16px; color: var(--muted); border: 1px dashed var(--border); border-radius: 8px; }
-  .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 1000; display: flex; flex-direction: column; gap: 8px; max-width: 380px; }
-  .toast { background: #1e222c; color: var(--text); border: 1px solid var(--border); border-left: 4px solid var(--info); border-radius: 6px; padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); cursor: pointer; word-break: break-word; }
+  button.primary:hover { filter: brightness(1.08); background: var(--accent); }
+  button.danger { border-color: rgba(229, 62, 78, 0.45); color: var(--accent); }
+  button.danger:hover { background: var(--accent-soft); }
+  button.active-toggle { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); font-weight: 600; }
+  button.sm { padding: 4px 8px; font-size: 12px; border-radius: 6px; }
+  button.icon-btn { padding: 7px 9px; }
+  input[type=text], input[type=number], input[type=time], input[type=search], select {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--info); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+  /* Top Bar */
+  header.topbar {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 18px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-wrap { display: flex; align-items: center; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 17px; letter-spacing: 0.2px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+  .live-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+  .live-badge.err { background: var(--accent-soft); color: var(--accent); }
+  .global-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 13px; color: var(--muted); }
+  .global-stats .metric { display: inline-flex; align-items: center; gap: 5px; }
+  .global-stats b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .global-stats .dl-val { color: var(--info); }
+  .global-stats .ul-val { color: var(--ok); }
+  .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+  /* Main Workspace */
+  main.workspace { max-width: 1260px; margin: 16px auto 40px; padding: 0 16px; }
+  .controls-bar {
+    display: flex; flex-direction: column; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+  .search-wrap { position: relative; flex: 1 1 240px; min-width: 190px; }
+  .search-wrap input { width: 100%; padding-right: 34px; }
+  .search-hint {
+    position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+    font-size: 11px; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 4px; padding: 0 5px; pointer-events: none;
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tab-btn {
+    padding: 5px 10px; font-size: 12px; border-radius: 999px; border-color: transparent;
+    background: transparent; color: var(--muted); font-weight: 500;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--panel-hover); }
+  .tab-btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(229,62,78,0.3); font-weight: 600; }
+  .tab-count { font-size: 11px; opacity: 0.8; font-variant-numeric: tabular-nums; }
+  .sort-wrap { display: flex; align-items: center; gap: 6px; }
+  .label-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .label-pill {
+    font-size: 11px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg-elev); color: var(--muted); cursor: pointer;
+  }
+  .label-pill.active { background: var(--info-soft); color: var(--info); border-color: var(--info); font-weight: 600; }
+  .bulk-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  .bulk-left, .bulk-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .bulk-left label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+
+  /* Torrent List */
+  .torrent-list { display: flex; flex-direction: column; gap: 9px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 14px; cursor: pointer; transition: border-color 0.12s, background 0.12s;
+  }
+  .card:hover { border-color: var(--border-strong); background: var(--panel-hover); }
+  .card.selected { border-color: var(--info); }
+  .card.inspected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+  .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .card-title-wrap { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+  .card-chk { margin-top: 3px; width: 15px; height: 15px; cursor: pointer; flex: 0 0 auto; }
+  .name-block { min-width: 0; flex: 1; }
+  .t-name { font-weight: 600; font-size: 14px; word-break: break-word; }
+  .badges { display: inline-flex; flex-wrap: wrap; gap: 5px; margin-left: 6px; vertical-align: middle; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
+  .pill.dl { color: var(--info); background: var(--info-soft); border-color: transparent; }
+  .pill.seed { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+  .pill.stop { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+  .pill.err { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+  .pill.meta-pill { color: var(--purple); background: rgba(183, 139, 250, 0.15); border-color: transparent; }
+  .card-actions { display: flex; flex-wrap: wrap; gap: 5px; flex: 0 0 auto; }
+  .progress-track { height: 6px; background: var(--bg); border-radius: 999px; overflow: hidden; margin: 9px 0 7px 25px; }
+  .progress-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s ease; }
+  .progress-fill.dl { background: var(--info); }
+  .progress-fill.seed { background: var(--ok); }
+  .progress-fill.stop { background: var(--warn); }
+  .meta-row {
+    display: flex; flex-wrap: wrap; gap: 12px; margin-left: 25px;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .meta-row .err-text { color: var(--accent); font-weight: 500; }
+  .empty {
+    text-align: center; padding: 54px 18px; color: var(--muted);
+    border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--panel);
+  }
+
+  /* Drag and Drop Overlay */
+  .drop-overlay {
+    position: fixed; inset: 0; z-index: 200;
+    background: rgba(12, 14, 19, 0.82); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; padding: 24px;
+  }
+  .drop-overlay.show { display: flex; }
+  .drop-box {
+    border: 2px dashed var(--accent); border-radius: 16px; background: var(--panel);
+    padding: 44px 56px; text-align: center; box-shadow: var(--shadow);
+  }
+  .drop-box h2 { margin: 0 0 8px; font-size: 20px; }
+  .drop-box p { margin: 0; color: var(--muted); font-size: 14px; }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(0, 0, 0, 0.58); backdrop-filter: blur(2px);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow); display: flex; flex-direction: column;
+  }
+  .modal.wide { max-width: 700px; }
+  .modal-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+  }
+  .modal-head h3 { margin: 0; font-size: 16px; }
+  .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+  .modal-foot {
+    display: flex; justify-content: flex-end; gap: 8px;
+    padding: 12px 18px; border-top: 1px solid var(--border);
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  .chk-line { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+  .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); font-weight: 700; margin-top: 4px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .days-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  /* Inspector Drawer */
+  .drawer-backdrop {
+    position: fixed; inset: 0; z-index: 90;
+    background: rgba(0, 0, 0, 0.45); display: none; justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer {
+    width: min(680px, 100vw); height: 100vh; background: var(--bg-elev);
+    border-left: 1px solid var(--border); box-shadow: var(--shadow);
+    display: flex; flex-direction: column;
+  }
+  .drawer-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  }
+  .drawer-title { font-weight: 700; font-size: 15px; word-break: break-word; }
+  .drawer-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .drawer-tabs {
+    display: flex; gap: 4px; padding: 8px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
+  table.data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.data-table th, table.data-table td {
+    text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  table.data-table th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  .mini-bar { height: 5px; background: var(--bg); border-radius: 999px; overflow: hidden; min-width: 70px; margin-top: 4px; }
+  .mini-bar > div { height: 100%; background: var(--info); }
+  .kv-grid { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; font-size: 12.5px; margin-bottom: 14px; }
+  .kv-k { color: var(--muted); }
+  .kv-v { word-break: break-all; }
+  .inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .inline-form input[type=text] { flex: 1; min-width: 180px; }
+  .card-box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 10px; }
+
+  /* Toasts */
+  .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 300; display: flex; flex-direction: column; gap: 8px; max-width: 390px; }
+  .toast {
+    background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+    border-left: 4px solid var(--info); border-radius: 8px; padding: 10px 14px;
+    font-size: 13px; box-shadow: var(--shadow); cursor: pointer; word-break: break-word;
+  }
   .toast.ok { border-left-color: var(--ok); }
   .toast.warn { border-left-color: var(--warn); }
-  .toast.err { border-left-color: var(--accent); color: #ffd4d9; }
+  .toast.err { border-left-color: var(--accent); }
+
+  @media (max-width: 680px) {
+    header.topbar { padding: 10px 12px; }
+    main.workspace { padding: 0 10px; }
+    .card-head { flex-direction: column; }
+    .progress-track, .meta-row { margin-left: 0; }
+    .kv-grid { grid-template-columns: 1fr; gap: 2px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand"><span class="dot"></span>BitBlood <span style="font-weight:400;font-size:12px;color:var(--muted)">Blood BitTorrent Daemon</span></div>
-  <div class="stats" id="stats">Connecting...</div>
-</header>
-<main>
-  <div class="toolbar">
-    <input id="magnet" type="text" placeholder="Paste magnet:?xt=urn:btih:... or http(s)://... .torrent URL">
-    <input id="dldir" type="text" style="flex:0 1 200px;min-width:140px" placeholder="Download dir (optional)">
-    <button class="primary" onclick="addMagnet()">Add</button>
-    <input id="file" type="file" accept=".torrent" onchange="addFile(this)">
-    <button onclick="refresh()">Refresh</button>
+<header class="topbar">
+  <div class="brand-wrap">
+    <div class="brand"><span class="dot"></span>BitBlood</div>
+    <span id="liveBadge" class="live-badge">Connecting</span>
   </div>
-  <div id="list" class="list"></div>
+  <div class="global-stats" id="stats">
+    <span class="metric">&#8595; <b class="dl-val" id="gDown">0 B/s</b></span>
+    <span class="metric">&#8593; <b class="ul-val" id="gUp">0 B/s</b></span>
+    <span class="metric">Active: <b id="gActive">0</b>/<b id="gTotal">0</b></span>
+  </div>
+  <div class="top-actions">
+    <button id="turtleBtn" title="Toggle Alt-Speed (Turtle) Limits" onclick="toggleAltSpeed()">&#128034; Alt Speed</button>
+    <button id="themeBtn" title="Cycle Theme (System / Dark / Light)" onclick="cycleTheme()">Theme: System</button>
+    <button id="settingsBtn" onclick="openSettingsModal()">Settings</button>
+    <button id="addBtn" class="primary" onclick="openAddModal()">+ Add Torrent</button>
+  </div>
+</header>
+
+<main class="workspace">
+  <section class="controls-bar" aria-label="Filter and Bulk Controls">
+    <div class="controls-row">
+      <div class="search-wrap">
+        <input id="searchInput" type="search" placeholder="Search torrents by name, hash, label, or dir..." oninput="onFilterChanged()">
+        <span class="search-hint">/</span>
+      </div>
+      <div class="tabs" id="statusTabs" role="tablist">
+        <button class="tab-btn active" data-status="all" onclick="setStatusFilter('all')">All <span class="tab-count" id="cnt-all">0</span></button>
+        <button class="tab-btn" data-status="downloading" onclick="setStatusFilter('downloading')">Downloading <span class="tab-count" id="cnt-downloading">0</span></button>
+        <button class="tab-btn" data-status="seeding" onclick="setStatusFilter('seeding')">Seeding <span class="tab-count" id="cnt-seeding">0</span></button>
+        <button class="tab-btn" data-status="queued" onclick="setStatusFilter('queued')">Queued <span class="tab-count" id="cnt-queued">0</span></button>
+        <button class="tab-btn" data-status="stopped" onclick="setStatusFilter('stopped')">Stopped <span class="tab-count" id="cnt-stopped">0</span></button>
+        <button class="tab-btn" data-status="error" onclick="setStatusFilter('error')">Error <span class="tab-count" id="cnt-error">0</span></button>
+      </div>
+      <div class="sort-wrap">
+        <select id="sortSelect" aria-label="Sort torrents" onchange="onFilterChanged()">
+          <option value="added">Sort: Added</option>
+          <option value="name">Sort: Name</option>
+          <option value="progress">Sort: Progress</option>
+          <option value="size">Sort: Size</option>
+          <option value="down">Sort: Down Speed</option>
+          <option value="up">Sort: Up Speed</option>
+          <option value="ratio">Sort: Ratio</option>
+        </select>
+        <button id="sortDirBtn" class="icon-btn" title="Toggle sort direction" onclick="toggleSortDir()">&#8595;</button>
+      </div>
+    </div>
+    <div id="labelPills" class="label-bar" style="display:none"></div>
+    <div id="bulkBar" class="bulk-bar">
+      <div class="bulk-left">
+        <label><input type="checkbox" id="selectAllChk" onchange="toggleSelectAll(this.checked)"> Select All</label>
+        <span id="selectedCount" style="font-size:12px;color:var(--muted)">0 selected</span>
+      </div>
+      <div class="bulk-right">
+        <button class="sm" onclick="bulkAction('torrent-start')">Start</button>
+        <button class="sm" onclick="bulkAction('torrent-stop')">Stop</button>
+        <button class="sm" onclick="bulkAction('torrent-verify')">Verify</button>
+        <button class="sm" onclick="bulkRemove(false)">Remove</button>
+        <button class="sm danger" onclick="bulkRemove(true)">Delete Data</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="list" class="torrent-list"></div>
 </main>
+
+<!-- Drag-and-Drop Overlay -->
+<div id="dropOverlay" class="drop-overlay" aria-hidden="true">
+  <div class="drop-box">
+    <h2>Drop .torrent files anywhere</h2>
+    <p>Release to upload directly to BitBlood</p>
+  </div>
+</div>
+
+<!-- Add Torrent Modal -->
+<div id="addModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="addModalTitle" onclick="if(event.target===this)closeAddModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="addModalTitle">Add Torrent</h3>
+      <button class="sm" onclick="closeAddModal()">Esc</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="addUri">Magnet URI or HTTP(S) .torrent URL</label>
+        <input id="addUri" type="text" placeholder="magnet:?xt=urn:btih:... or https://example.org/file.torrent">
+      </div>
+      <div class="field">
+        <label for="addFile">Or choose local .torrent file(s)</label>
+        <input id="addFile" type="file" accept=".torrent" multiple>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="addDir">Download Directory (optional)</label>
+          <input id="addDir" type="text" placeholder="Default download-dir">
+        </div>
+        <div class="field">
+          <label for="addLabels">Labels (comma-separated)</label>
+          <input id="addLabels" type="text" placeholder="tv, movies, linux">
+        </div>
+      </div>
+      <label class="chk-line"><input type="checkbox" id="addPaused"> Start paused</label>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeAddModal()">Cancel</button>
+      <button class="primary" onclick="submitAddModal()">Add Torrent</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div id="settingsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" onclick="if(event.target===this)closeSettingsModal()">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3 id="settingsModalTitle">Daemon Settings</h3>
+      <button class="sm" onclick="closeSettingsModal()">Esc</button>
+    </div>
+    <div class="modal-body">
+      <div class="section-title">Directories &amp; Transfers</div>
+      <div class="field-row">
+        <div class="field"><label for="setDlDir">Download Directory</label><input id="setDlDir" type="text"></div>
+        <div class="field"><label for="setIncDir">Incomplete Directory</label><input id="setIncDir" type="text"></div>
+      </div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setIncEn"> Use incomplete directory</label>
+        <label class="chk-line"><input type="checkbox" id="setPart"> Append .part to incomplete files</label>
+        <label class="chk-line"><input type="checkbox" id="setStartAdded"> Start added torrents automatically</label>
+      </div>
+
+      <div class="section-title">Speed Limits (KB/s)</div>
+      <div class="field-row">
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="setDlLimEn"> Download Limit (KB/s)</label>
+          <input id="setDlLim" type="number" min="0">
+        </div>
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="setUlLimEn"> Upload Limit (KB/s)</label>
+          <input id="setUlLim" type="number" min="0">
+        </div>
+      </div>
+
+      <div class="section-title">Alt-Speed (Turtle) &amp; Schedule</div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setAltEn"> Alt-Speed Enabled Now</label>
+        <div class="field"><label for="setAltDl">Alt Download (KB/s)</label><input id="setAltDl" type="number" min="0"></div>
+        <div class="field"><label for="setAltUl">Alt Upload (KB/s)</label><input id="setAltUl" type="number" min="0"></div>
+      </div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setAltTimeEn"> Scheduled Alt-Speed</label>
+        <div class="field"><label for="setAltBegin">Begin Time</label><input id="setAltBegin" type="time"></div>
+        <div class="field"><label for="setAltEnd">End Time</label><input id="setAltEnd" type="time"></div>
+      </div>
+      <div class="days-grid" id="setAltDays">
+        <label class="chk-line"><input type="checkbox" data-daybit="1"> Sun</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="2"> Mon</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="4"> Tue</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="8"> Wed</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="16"> Thu</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="32"> Fri</label>
+        <label class="chk-line"><input type="checkbox" data-daybit="64"> Sat</label>
+      </div>
+
+      <div class="section-title">Queue &amp; Seeding Limits</div>
+      <div class="field-row">
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="setQueueEn"> Download Queue Size</label>
+          <input id="setQueueSize" type="number" min="1">
+        </div>
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="setRatioEn"> Stop Seeding at Ratio</label>
+          <input id="setRatioLim" type="number" min="0" step="0.05">
+        </div>
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="setIdleEn"> Stop Idle Seeding (min)</label>
+          <input id="setIdleLim" type="number" min="1">
+        </div>
+      </div>
+
+      <div class="section-title">Network &amp; Peers</div>
+      <div class="field-row">
+        <div class="field"><label for="setPeerPort">Peer Listen Port</label><input id="setPeerPort" type="number" min="1" max="65535"></div>
+        <div class="field"><label for="setPeerGlobal">Global Peer Limit</label><input id="setPeerGlobal" type="number" min="1"></div>
+        <div class="field"><label for="setPeerPer">Per-Torrent Peer Limit</label><input id="setPeerPer" type="number" min="1"></div>
+        <div class="field">
+          <label for="setEnc">Encryption</label>
+          <select id="setEnc">
+            <option value="preferred">Preferred</option>
+            <option value="required">Required</option>
+            <option value="tolerated">Tolerated</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setDht"> DHT Enabled</label>
+        <label class="chk-line"><input type="checkbox" id="setPex"> PEX Enabled</label>
+        <label class="chk-line"><input type="checkbox" id="setLpd"> LPD Enabled</label>
+        <label class="chk-line"><input type="checkbox" id="setPortFwd"> Port Forwarding (UPnP/NAT-PMP)</label>
+      </div>
+
+      <div class="section-title">Completion Script &amp; Webhook</div>
+      <label class="chk-line"><input type="checkbox" id="setScriptEn"> Run script on torrent completion</label>
+      <div class="field-row">
+        <div class="field"><label for="setScriptPath">Completion Script Path</label><input id="setScriptPath" type="text" placeholder="/config/scripts/on-done.sh"></div>
+        <div class="field"><label for="setWebhookUrl">Webhook URL (optional)</label><input id="setWebhookUrl" type="text" placeholder="https://hooks.example.com/torrent"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeSettingsModal()">Cancel</button>
+      <button class="primary" onclick="saveSettingsModal()">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<!-- Torrent Inspector Drawer -->
+<div id="inspectorDrawer" class="drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" onclick="if(event.target===this)closeInspector()">
+  <aside class="drawer">
+    <div class="drawer-head">
+      <div style="min-width:0;flex:1">
+        <div id="drawerTitle" class="drawer-title">Torrent Inspector</div>
+        <div id="drawerSub" class="drawer-sub"></div>
+      </div>
+      <div style="display:flex;gap:6px;flex:0 0 auto">
+        <button class="sm" onclick="refreshInspector(true)">Refresh</button>
+        <button class="sm" onclick="closeInspector()">Esc</button>
+      </div>
+    </div>
+    <div class="drawer-tabs" role="tablist">
+      <button class="tab-btn active" data-tab="files" onclick="setInspectorTab('files')">Files</button>
+      <button class="tab-btn" data-tab="peers" onclick="setInspectorTab('peers')">Peers</button>
+      <button class="tab-btn" data-tab="trackers" onclick="setInspectorTab('trackers')">Trackers</button>
+      <button class="tab-btn" data-tab="info" onclick="setInspectorTab('info')">Info &amp; Controls</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+</div>
+
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
 <script>
 const DEFAULT_RPC_PATH = "__BITBLOOD_DEFAULT_RPC__";
+const DEFAULT_EVENTS_PATH = "__BITBLOOD_DEFAULT_EVENTS__";
 const STATUS = {0:"Stopped",1:"CheckWait",2:"Checking",3:"Queued",4:"Downloading",5:"SeedWait",6:"Seeding"};
+const THEMES = ["system", "dark", "light"];
+
 let sessionId = "";
 let refreshInFlight = false;
+let lastEventsEtag = "";
+let torrents = [];
+let sessionInfo = { "alt-speed-enabled": false, "alt-speed-down": 50, "alt-speed-up": 50, "download-dir": "" };
 const torrentNames = new Map();
+const selectedIds = new Set();
+
+let statusFilter = "all";
+let labelFilter = "";
+let sortDir = "desc";
+
+let inspectedId = null;
+let inspectedTab = "files";
+let inspectedDetail = null;
+let inspectorFormDirty = false;
+let dragDepth = 0;
+
+function resolveBasePrefix() {
+  const p = window.location.pathname || "/";
+  const webMatch = p.match(/^(.*)\/web(?:\/.*)?$/);
+  if (webMatch) return webMatch[1] || "";
+  const baseDir = p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
+  return baseDir;
+}
 
 function resolveRpcUrl() {
   const p = window.location.pathname || "/";
-  const webMatch = p.match(/^(.*)\/web\/?$/);
-  if (webMatch) {
-    return (webMatch[1] || "") + "/rpc";
-  }
+  const webMatch = p.match(/^(.*)\/web(?:\/.*)?$/);
+  if (webMatch) return (webMatch[1] || "") + "/rpc";
   const baseDir = p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
   const rel = DEFAULT_RPC_PATH.replace(/^\/+/, "");
   return baseDir + rel;
 }
 
+function resolveEventsUrl() {
+  const p = window.location.pathname || "/";
+  const webMatch = p.match(/^(.*)\/web(?:\/.*)?$/);
+  if (webMatch) return (webMatch[1] || "") + "/events";
+  const baseDir = p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
+  const rel = DEFAULT_EVENTS_PATH.replace(/^\/+/, "");
+  return baseDir + rel;
+}
+
 const RPC_URL = resolveRpcUrl();
+const EVENTS_URL = resolveEventsUrl();
+
+/* Theme persistence */
+function applyTheme(t) {
+  const mode = THEMES.includes(t) ? t : "system";
+  document.documentElement.setAttribute("data-theme", mode);
+  try { localStorage.setItem("bitblood_theme", mode); } catch (_) {}
+  const btn = document.getElementById("themeBtn");
+  if (btn) btn.textContent = "Theme: " + mode[0].toUpperCase() + mode.slice(1);
+}
+
+function cycleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "system";
+  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+  applyTheme(next);
+}
+
+(function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("bitblood_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+})();
 
 function showToast(msg, kind = "info") {
   const host = document.getElementById("toasts");
@@ -109,34 +646,9 @@ function showToast(msg, kind = "info") {
   setTimeout(() => { if (node.parentNode) node.remove(); }, 4500);
 }
 
-async function rpc(method, args = {}) {
-  const send = () => fetch(RPC_URL, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-Transmission-Session-Id": sessionId },
-    body: JSON.stringify({ method, arguments: args })
-  });
-  let r = await send();
-  if (r.status === 409) {
-    sessionId = r.headers.get("X-Transmission-Session-Id") || "";
-    r = await send();
-  }
-  if (!r.ok) {
-    let detail = "";
-    try {
-      const txt = await r.text();
-      if (txt) {
-        try {
-          const parsed = JSON.parse(txt);
-          detail = parsed.result || txt;
-        } catch (_) {
-          detail = txt.replace(/<[^>]*>/g, " ").trim().slice(0, 160);
-        }
-      }
-    } catch (_) {}
-    throw new Error("HTTP " + r.status + (detail ? ": " + detail : ""));
-  }
-  return r.json();
+function esc(s) {
+  return String(s === undefined || s === null ? "" : s)
+    .replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
 function fmtBytes(n) {
@@ -158,148 +670,379 @@ function fmtEta(sec) {
   return d + "d " + (h % 24) + "h";
 }
 
-function esc(s) {
-  return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function fmtDate(ts) {
+  if (!ts || ts <= 0) return "\u2014";
+  try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
 }
 
-async function refresh() {
+function minsToTimeStr(m) {
+  const clamped = Math.max(0, Math.min(1439, Number(m) || 0));
+  const hh = String(Math.floor(clamped / 60)).padStart(2, "0");
+  const mm = String(clamped % 60).padStart(2, "0");
+  return hh + ":" + mm;
+}
+
+function timeStrToMins(s) {
+  const parts = String(s || "00:00").split(":");
+  const hh = parseInt(parts[0], 10) || 0;
+  const mm = parseInt(parts[1], 10) || 0;
+  return Math.max(0, Math.min(1439, hh * 60 + mm));
+}
+
+async function rpc(method, args = {}) {
+  const send = () => fetch(RPC_URL, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-Transmission-Session-Id": sessionId },
+    body: JSON.stringify({ method, arguments: args })
+  });
+  let r = await send();
+  if (r.status === 409) {
+    sessionId = r.headers.get("X-Transmission-Session-Id") || "";
+    r = await send();
+  }
+  if (!r.ok) {
+    let detail = "";
+    try {
+      const txt = await r.text();
+      if (txt) {
+        try { detail = JSON.parse(txt).result || txt; }
+        catch (_) { detail = txt.replace(/<[^>]*>/g, " ").trim().slice(0, 160); }
+      }
+    } catch (_) {}
+    throw new Error("HTTP " + r.status + (detail ? ": " + detail : ""));
+  }
+  return r.json();
+}
+
+function parseSseSnapshot(text) {
+  const lines = text.split(/\r?\n/);
+  const dataLines = [];
+  for (const line of lines) {
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (!dataLines.length) return null;
+  return JSON.parse(dataLines.join("\n"));
+}
+
+function applySnapshot(snap) {
+  if (!snap) return;
+  const sa = snap.stats || {};
+  document.getElementById("gDown").textContent = fmtBytes(sa.downloadSpeed || 0) + "/s";
+  document.getElementById("gUp").textContent = fmtBytes(sa.uploadSpeed || 0) + "/s";
+  document.getElementById("gActive").textContent = String(sa.activeTorrentCount || 0);
+  document.getElementById("gTotal").textContent = String(sa.torrentCount || 0);
+
+  if (snap.session) {
+    sessionInfo = Object.assign({}, sessionInfo, snap.session);
+    updateTurtleButton();
+  }
+  if (Array.isArray(snap.torrents)) {
+    torrents = snap.torrents;
+    torrentNames.clear();
+    const validIds = new Set();
+    torrents.forEach(t => {
+      torrentNames.set(t.id, t.name || ("#" + t.id));
+      validIds.add(t.id);
+    });
+    for (const sid of Array.from(selectedIds)) {
+      if (!validIds.has(sid)) selectedIds.delete(sid);
+    }
+    renderAll();
+  }
+}
+
+function updateTurtleButton() {
+  const btn = document.getElementById("turtleBtn");
+  if (!btn) return;
+  const on = !!sessionInfo["alt-speed-enabled"];
+  btn.classList.toggle("active-toggle", on);
+  btn.title = "Alt-Speed (Turtle): " + (on ? "ON" : "OFF") +
+    " (\u2193 " + (sessionInfo["alt-speed-down"] || 0) + " KB/s, \u2191 " + (sessionInfo["alt-speed-up"] || 0) + " KB/s)";
+}
+
+async function refresh(forceFull = false) {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const badge = document.getElementById("liveBadge");
   try {
-    const [st, tr] = await Promise.all([
+    const hdrs = {};
+    if (!forceFull && lastEventsEtag) hdrs["If-None-Match"] = lastEventsEtag;
+    const evResp = await fetch(EVENTS_URL, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: hdrs
+    });
+    if (evResp.status === 304) {
+      if (badge) { badge.textContent = "Live"; badge.classList.remove("err"); }
+      if (inspectedId !== null) await refreshInspector(false);
+      return;
+    }
+    if (evResp.ok) {
+      const etag = evResp.headers.get("ETag");
+      if (etag) lastEventsEtag = etag;
+      const body = await evResp.text();
+      const parsed = parseSseSnapshot(body);
+      if (parsed) {
+        applySnapshot(parsed);
+        if (badge) { badge.textContent = "Live"; badge.classList.remove("err"); }
+        if (inspectedId !== null) await refreshInspector(false);
+        return;
+      }
+    }
+    // Fallback to standard Transmission RPC polling
+    const [st, tr, sg] = await Promise.all([
       rpc("session-stats"),
-      rpc("torrent-get", { fields: ["id","name","status","totalSize","leftUntilDone","percentDone","metadataPercentComplete","rateDownload","rateUpload","eta","uploadedEver","downloadedEver","peersConnected","downloadDir","labels","errorString"] })
+      rpc("torrent-get", {
+        fields: ["id","hashString","name","status","totalSize","leftUntilDone","percentDone","metadataPercentComplete","rateDownload","rateUpload","eta","uploadedEver","downloadedEver","uploadRatio","addedDate","doneDate","peersConnected","queuePosition","downloadDir","labels","error","errorString","isFinished","isPrivate","sequentialDownload"]
+      }),
+      rpc("session-get")
     ]);
     if (st.result !== "success") throw new Error(st.result || "session-stats failed");
     if (tr.result !== "success") throw new Error(tr.result || "torrent-get failed");
-    const sa = st.arguments || {};
-    document.getElementById("stats").innerHTML =
-      `<span>Torrents: <b>${sa.torrentCount || 0}</b></span>` +
-      `<span>Active: <b>${sa.activeTorrentCount || 0}</b></span>` +
-      `<span>Down: <b>${fmtBytes(sa.downloadSpeed || 0)}/s</b></span>` +
-      `<span>Up: <b>${fmtBytes(sa.uploadSpeed || 0)}/s</b></span>`;
-    const items = (tr.arguments && tr.arguments.torrents) || [];
-    torrentNames.clear();
-    items.forEach(t => torrentNames.set(t.id, t.name || ("#" + t.id)));
-    const el = document.getElementById("list");
-    if (!items.length) {
-      el.innerHTML = `<div class="empty">No torrents yet. Paste a magnet link, upload a .torrent, or point Sonarr/Radarr at <code>${esc(RPC_URL)}</code>.</div>`;
-      return;
-    }
-    el.innerHTML = items.map(t => {
-      const pct = Math.round((t.percentDone || 0) * 1000) / 10;
-      const metaPct = (t.metadataPercentComplete === undefined || t.metadataPercentComplete === null) ? 1 : t.metadataPercentComplete;
-      const metaBadge = metaPct < 1 ? `<span class="pill meta-pill">Metadata ${Math.round(metaPct * 100)}%</span>` : "";
-      const cls = t.status === 6 ? "seed" : (t.status === 4 ? "dl" : "stop");
-      const lbls = (t.labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join(" ");
-      const etaText = (t.leftUntilDone === 0 && metaPct >= 1) ? "Done" : fmtEta(t.eta);
-      return `<div class="card">
-        <div class="row">
-          <div class="name">${esc(t.name)} <span class="pill ${cls}">${STATUS[t.status] || t.status}</span> ${metaBadge} ${lbls}</div>
-          <div class="actions">
-            ${t.status === 0
-              ? `<button onclick="act('torrent-start', ${t.id})">Start</button>`
-              : `<button onclick="act('torrent-stop', ${t.id})">Stop</button>`}
-            <button onclick="act('torrent-verify', ${t.id})">Verify</button>
-            <button onclick="rm(${t.id}, false)">Remove</button>
-            <button class="danger" onclick="rm(${t.id}, true)">Delete Data</button>
-          </div>
-        </div>
-        <div class="bar ${cls}"><div style="width:${pct}%"></div></div>
-        <div class="meta">
-          <span>${pct}% of ${fmtBytes(t.totalSize)}</span>
-          <span>\u2193 ${fmtBytes(t.rateDownload || 0)}/s</span>
-          <span>\u2191 ${fmtBytes(t.rateUpload || 0)}/s</span>
-          <span>ETA: ${esc(etaText)}</span>
-          <span>Peers: ${t.peersConnected || 0}</span>
-          <span>Down: ${fmtBytes(t.downloadedEver || 0)}</span>
-          <span>Up: ${fmtBytes(t.uploadedEver || 0)}</span>
-          <span>Dir: ${esc(t.downloadDir)}</span>
-          ${t.errorString ? `<span style="color:var(--accent)">${esc(t.errorString)}</span>` : ""}
-        </div>
-      </div>`;
-    }).join("");
+    applySnapshot({
+      stats: st.arguments || {},
+      session: sg.result === "success" ? sg.arguments : null,
+      torrents: (tr.arguments && tr.arguments.torrents) || []
+    });
+    if (badge) { badge.textContent = "Polling"; badge.classList.remove("err"); }
+    if (inspectedId !== null) await refreshInspector(false);
   } catch (e) {
-    document.getElementById("stats").textContent = "RPC error: " + (e && e.message ? e.message : e);
+    if (badge) {
+      badge.textContent = "Offline";
+      badge.classList.add("err");
+      badge.title = e && e.message ? e.message : String(e);
+    }
   } finally {
     refreshInFlight = false;
   }
 }
 
-async function addMagnet() {
-  const inp = document.getElementById("magnet");
-  const dir = document.getElementById("dldir").value.trim();
-  const uri = inp.value.trim();
-  if (!uri) {
-    showToast("Enter a magnet link or .torrent URL first.", "warn");
+function matchesStatus(t, filter) {
+  if (filter === "all") return true;
+  if (filter === "downloading") return t.status === 4 || t.status === 1 || t.status === 2;
+  if (filter === "seeding") return t.status === 6 || t.status === 5;
+  if (filter === "queued") return t.status === 3 || t.status === 5;
+  if (filter === "stopped") return t.status === 0;
+  if (filter === "error") return (t.error && t.error !== 0) || !!(t.errorString && t.errorString.length);
+  return true;
+}
+
+function getFilteredTorrents() {
+  const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
+  const sortBy = document.getElementById("sortSelect").value || "added";
+  const out = torrents.filter(t => {
+    if (!matchesStatus(t, statusFilter)) return false;
+    if (labelFilter && !(t.labels || []).includes(labelFilter)) return false;
+    if (q) {
+      const hay = [
+        t.name || "",
+        t.hashString || "",
+        t.downloadDir || "",
+        (t.labels || []).join(" ")
+      ].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const dir = sortDir === "asc" ? 1 : -1;
+  out.sort((a, b) => {
+    let av = 0, bv = 0;
+    if (sortBy === "name") return dir * String(a.name || "").localeCompare(String(b.name || ""));
+    if (sortBy === "progress") { av = a.percentDone || 0; bv = b.percentDone || 0; }
+    else if (sortBy === "size") { av = a.totalSize || 0; bv = b.totalSize || 0; }
+    else if (sortBy === "down") { av = a.rateDownload || 0; bv = b.rateDownload || 0; }
+    else if (sortBy === "up") { av = a.rateUpload || 0; bv = b.rateUpload || 0; }
+    else if (sortBy === "ratio") { av = a.uploadRatio || 0; bv = b.uploadRatio || 0; }
+    else { av = a.addedDate || 0; bv = b.addedDate || 0; }
+    if (av !== bv) return dir * (av - bv);
+    return (a.id || 0) - (b.id || 0);
+  });
+  return out;
+}
+
+function renderAll() {
+  // Update tab counts
+  const counts = { all: torrents.length, downloading: 0, seeding: 0, queued: 0, stopped: 0, error: 0 };
+  const labelSet = new Set();
+  for (const t of torrents) {
+    if (matchesStatus(t, "downloading")) counts.downloading++;
+    if (matchesStatus(t, "seeding")) counts.seeding++;
+    if (matchesStatus(t, "queued")) counts.queued++;
+    if (matchesStatus(t, "stopped")) counts.stopped++;
+    if (matchesStatus(t, "error")) counts.error++;
+    (t.labels || []).forEach(l => { if (l) labelSet.add(l); });
+  }
+  for (const k of Object.keys(counts)) {
+    const el = document.getElementById("cnt-" + k);
+    if (el) el.textContent = String(counts[k]);
+  }
+
+  // Dynamic label filter pills
+  const labelBar = document.getElementById("labelPills");
+  const sortedLabels = Array.from(labelSet).sort();
+  if (labelFilter && !labelSet.has(labelFilter)) labelFilter = "";
+  if (sortedLabels.length) {
+    labelBar.style.display = "flex";
+    labelBar.innerHTML =
+      `<button class="label-pill ${labelFilter === "" ? "active" : ""}" data-label="">All labels</button>` +
+      sortedLabels.map(l => `<button class="label-pill ${labelFilter === l ? "active" : ""}" data-label="${esc(l)}">${esc(l)}</button>`).join("");
+  } else {
+    labelBar.style.display = "none";
+    labelBar.innerHTML = "";
+  }
+
+  // Render torrent list
+  const visible = getFilteredTorrents();
+  const listEl = document.getElementById("list");
+  updateBulkHeader(visible);
+
+  if (!torrents.length) {
+    listEl.innerHTML = `<div class="empty">No torrents yet. Click <b>+ Add Torrent</b>, drag &amp; drop a <code>.torrent</code> file here, or point Sonarr/Radarr at <code>${esc(RPC_URL)}</code>.</div>`;
     return;
   }
-  const args = { filename: uri };
-  if (dir) args["download-dir"] = dir;
-  try {
-    const res = await rpc("torrent-add", args);
-    if (res.result !== "success") {
-      showToast("Add failed: " + (res.result || "unknown error"), "err");
-      return;
-    }
-    const a = res.arguments || {};
-    if (a["torrent-duplicate"]) {
-      showToast("Duplicate torrent: " + (a["torrent-duplicate"].name || uri), "warn");
-      refresh();
-      return;
-    }
-    const added = a["torrent-added"];
-    showToast("Added: " + (added && added.name ? added.name : uri), "ok");
-    inp.value = "";
-    refresh();
-  } catch (e) {
-    showToast("Add failed: " + (e && e.message ? e.message : e), "err");
+  if (!visible.length) {
+    listEl.innerHTML = `<div class="empty">No torrents match the current filter.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = visible.map(t => {
+    const pct = Math.round((t.percentDone || 0) * 1000) / 10;
+    const metaPct = (t.metadataPercentComplete === undefined || t.metadataPercentComplete === null) ? 1 : t.metadataPercentComplete;
+    const metaBadge = metaPct < 1 ? `<span class="pill meta-pill">Metadata ${Math.round(metaPct * 100)}%</span>` : "";
+    const hasErr = !!(t.errorString && t.errorString.length);
+    const cls = hasErr ? "err" : (t.status === 6 ? "seed" : (t.status === 4 ? "dl" : "stop"));
+    const lbls = (t.labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join("");
+    const etaText = (t.leftUntilDone === 0 && metaPct >= 1) ? "Done" : fmtEta(t.eta);
+    const ratio = (t.uploadRatio || 0).toFixed(2);
+    const isSel = selectedIds.has(t.id);
+    const isInsp = inspectedId === t.id;
+    return `<div class="card ${isSel ? "selected" : ""} ${isInsp ? "inspected" : ""}" data-tid="${t.id}" onclick="onCardClick(event, ${t.id})">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <input class="card-chk" type="checkbox" ${isSel ? "checked" : ""} onclick="event.stopPropagation(); toggleSelectOne(${t.id}, this.checked)" aria-label="Select torrent">
+          <div class="name-block">
+            <span class="t-name">${esc(t.name)}</span>
+            <span class="badges">
+              <span class="pill ${cls}">${esc(STATUS[t.status] || t.status)}</span>
+              ${metaBadge}
+              ${t.sequentialDownload ? `<span class="pill meta-pill">Seq</span>` : ""}
+              ${lbls}
+            </span>
+          </div>
+        </div>
+        <div class="card-actions" onclick="event.stopPropagation()">
+          ${t.status === 0
+            ? `<button class="sm" onclick="act('torrent-start', ${t.id})">Start</button>`
+            : `<button class="sm" onclick="act('torrent-stop', ${t.id})">Stop</button>`}
+          <button class="sm" onclick="openInspector(${t.id})">Inspect</button>
+          <button class="sm" onclick="rm(${t.id}, false)">Remove</button>
+          <button class="sm danger" onclick="rm(${t.id}, true)">Delete Data</button>
+        </div>
+      </div>
+      <div class="progress-track"><div class="progress-fill ${cls}" style="width:${pct}%"></div></div>
+      <div class="meta-row">
+        <span><b>${pct}%</b> of ${fmtBytes(t.totalSize)}</span>
+        <span>&#8595; ${fmtBytes(t.rateDownload || 0)}/s</span>
+        <span>&#8593; ${fmtBytes(t.rateUpload || 0)}/s</span>
+        <span>ETA: ${esc(etaText)}</span>
+        <span>Peers: ${t.peersConnected || 0}</span>
+        <span>Ratio: ${ratio}</span>
+        <span>Q#${t.queuePosition !== undefined ? t.queuePosition : 0}</span>
+        <span>${esc(t.downloadDir)}</span>
+        ${hasErr ? `<span class="err-text">${esc(t.errorString)}</span>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function updateBulkHeader(visible) {
+  const selEl = document.getElementById("selectedCount");
+  if (selEl) selEl.textContent = selectedIds.size + " selected";
+  const chk = document.getElementById("selectAllChk");
+  if (chk) {
+    chk.checked = visible.length > 0 && visible.every(t => selectedIds.has(t.id));
   }
 }
 
-async function addFile(el) {
-  const f = el.files && el.files[0];
-  if (!f) return;
+document.getElementById("labelPills").addEventListener("click", ev => {
+  const btn = ev.target.closest("button[data-label]");
+  if (!btn) return;
+  labelFilter = btn.dataset.label || "";
+  renderAll();
+});
+
+function setStatusFilter(s) {
+  statusFilter = s;
+  document.querySelectorAll("#statusTabs .tab-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.status === s);
+  });
+  renderAll();
+}
+
+function toggleSortDir() {
+  sortDir = sortDir === "desc" ? "asc" : "desc";
+  document.getElementById("sortDirBtn").innerHTML = sortDir === "desc" ? "&#8595;" : "&#8593;";
+  renderAll();
+}
+
+function onFilterChanged() { renderAll(); }
+
+function toggleSelectOne(id, checked) {
+  if (checked) selectedIds.add(id); else selectedIds.delete(id);
+  renderAll();
+}
+
+function toggleSelectAll(checked) {
+  const visible = getFilteredTorrents();
+  if (checked) visible.forEach(t => selectedIds.add(t.id));
+  else visible.forEach(t => selectedIds.delete(t.id));
+  renderAll();
+}
+
+function onCardClick(ev, id) {
+  if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "BUTTON")) return;
+  openInspector(id);
+}
+
+/* Actions */
+async function toggleAltSpeed() {
+  const next = !sessionInfo["alt-speed-enabled"];
   try {
-    const buf = await f.arrayBuffer();
-    let bin = "";
-    const bytes = new Uint8Array(buf);
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    const b64 = btoa(bin);
-    const dir = document.getElementById("dldir").value.trim();
-    const args = { metainfo: b64 };
-    if (dir) args["download-dir"] = dir;
-    const res = await rpc("torrent-add", args);
-    if (res.result !== "success") {
-      showToast("Upload failed: " + (res.result || "unknown error"), "err");
-      return;
-    }
-    const a = res.arguments || {};
-    if (a["torrent-duplicate"]) {
-      showToast("Duplicate torrent: " + (a["torrent-duplicate"].name || f.name), "warn");
-      refresh();
-      return;
-    }
-    const added = a["torrent-added"];
-    showToast("Added: " + (added && added.name ? added.name : f.name), "ok");
-    el.value = "";
-    refresh();
+    const res = await rpc("session-set", { "alt-speed-enabled": next });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    sessionInfo["alt-speed-enabled"] = next;
+    updateTurtleButton();
+    showToast("Alt-Speed (Turtle) " + (next ? "enabled" : "disabled"), "ok");
+    refresh(true);
   } catch (e) {
-    showToast("Upload failed: " + (e && e.message ? e.message : e), "err");
+    showToast("Alt-Speed toggle failed: " + (e.message || e), "err");
   }
 }
 
 async function act(method, id) {
   try {
     const res = await rpc(method, { ids: [id] });
-    if (res.result !== "success") {
-      showToast(method + " failed: " + (res.result || "unknown error"), "err");
-      return;
-    }
+    if (res.result !== "success") throw new Error(res.result || "unknown error");
     showToast(method.replace("torrent-", "") + " requested for #" + id, "ok");
-    refresh();
+    refresh(true);
   } catch (e) {
-    showToast(method + " failed: " + (e && e.message ? e.message : e), "err");
+    showToast(method + " failed: " + (e.message || e), "err");
+  }
+}
+
+async function bulkAction(method) {
+  const ids = Array.from(selectedIds);
+  if (!ids.length) { showToast("Select one or more torrents first.", "warn"); return; }
+  try {
+    const res = await rpc(method, { ids });
+    if (res.result !== "success") throw new Error(res.result || "unknown error");
+    showToast(method.replace("torrent-", "") + " applied to " + ids.length + " torrent(s)", "ok");
+    refresh(true);
+  } catch (e) {
+    showToast("Bulk " + method + " failed: " + (e.message || e), "err");
   }
 }
 
@@ -313,24 +1056,667 @@ async function rm(id, del) {
   }
   try {
     const res = await rpc("torrent-remove", { ids: [id], "delete-local-data": !!del });
-    if (res.result !== "success") {
-      showToast("Remove failed: " + (res.result || "unknown error"), "err");
-      return;
-    }
+    if (res.result !== "success") throw new Error(res.result || "unknown error");
+    selectedIds.delete(id);
+    if (inspectedId === id) closeInspector();
     showToast((del ? "Deleted data & removed: " : "Removed: ") + name, "ok");
-    refresh();
+    refresh(true);
   } catch (e) {
-    showToast("Remove failed: " + (e && e.message ? e.message : e), "err");
+    showToast("Remove failed: " + (e.message || e), "err");
   }
 }
 
-refresh();
-setInterval(refresh, 2000);
+async function bulkRemove(del) {
+  const ids = Array.from(selectedIds);
+  if (!ids.length) { showToast("Select one or more torrents first.", "warn"); return; }
+  if (del) {
+    const confirmed = window.confirm(
+      "Permanently delete " + ids.length + " selected torrent(s) AND all local downloaded data on disk?\n\nThis cannot be undone."
+    );
+    if (!confirmed) return;
+  }
+  try {
+    const res = await rpc("torrent-remove", { ids, "delete-local-data": !!del });
+    if (res.result !== "success") throw new Error(res.result || "unknown error");
+    ids.forEach(id => {
+      selectedIds.delete(id);
+      if (inspectedId === id) closeInspector();
+    });
+    showToast((del ? "Deleted data & removed " : "Removed ") + ids.length + " torrent(s)", "ok");
+    refresh(true);
+  } catch (e) {
+    showToast("Bulk remove failed: " + (e.message || e), "err");
+  }
+}
+
+/* Add Torrent Modal + File Upload + Drag & Drop */
+function openAddModal(prefillUri = "") {
+  document.getElementById("addUri").value = prefillUri;
+  document.getElementById("addFile").value = "";
+  const dirInp = document.getElementById("addDir");
+  dirInp.value = "";
+  dirInp.placeholder = sessionInfo["download-dir"] || "Default download-dir";
+  document.getElementById("addLabels").value = "";
+  document.getElementById("addPaused").checked = false;
+  document.getElementById("addModal").classList.add("open");
+  setTimeout(() => document.getElementById("addUri").focus(), 30);
+}
+
+function closeAddModal() {
+  document.getElementById("addModal").classList.remove("open");
+}
+
+function parseLabelsInput(raw) {
+  return String(raw || "").split(",").map(s => s.trim()).filter(Boolean);
+}
+
+async function uploadTorrentFile(file, extraArgs = {}) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  const args = Object.assign({ metainfo: btoa(bin) }, extraArgs);
+  const res = await rpc("torrent-add", args);
+  if (res.result !== "success") throw new Error(res.result || "upload failed");
+  const a = res.arguments || {};
+  if (a["torrent-duplicate"]) {
+    showToast("Duplicate torrent: " + (a["torrent-duplicate"].name || file.name), "warn");
+  } else {
+    const added = a["torrent-added"];
+    showToast("Added: " + (added && added.name ? added.name : file.name), "ok");
+  }
+}
+
+async function submitAddModal() {
+  const uri = document.getElementById("addUri").value.trim();
+  const fileEl = document.getElementById("addFile");
+  const files = fileEl.files ? Array.from(fileEl.files) : [];
+  const dir = document.getElementById("addDir").value.trim();
+  const labels = parseLabelsInput(document.getElementById("addLabels").value);
+  const paused = document.getElementById("addPaused").checked;
+
+  if (!uri && !files.length) {
+    showToast("Enter a magnet/URL or choose a .torrent file.", "warn");
+    return;
+  }
+  const common = { paused };
+  if (dir) common["download-dir"] = dir;
+  if (labels.length) common.labels = labels;
+
+  try {
+    if (uri) {
+      const res = await rpc("torrent-add", Object.assign({ filename: uri }, common));
+      if (res.result !== "success") throw new Error(res.result || "add failed");
+      const a = res.arguments || {};
+      if (a["torrent-duplicate"]) {
+        showToast("Duplicate torrent: " + (a["torrent-duplicate"].name || uri), "warn");
+      } else {
+        const added = a["torrent-added"];
+        showToast("Added: " + (added && added.name ? added.name : uri), "ok");
+      }
+    }
+    for (const f of files) {
+      await uploadTorrentFile(f, common);
+    }
+    closeAddModal();
+    refresh(true);
+  } catch (e) {
+    showToast("Add failed: " + (e.message || e), "err");
+  }
+}
+
+window.addEventListener("dragenter", ev => {
+  ev.preventDefault();
+  dragDepth++;
+  document.getElementById("dropOverlay").classList.add("show");
+});
+window.addEventListener("dragover", ev => { ev.preventDefault(); });
+window.addEventListener("dragleave", ev => {
+  ev.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) document.getElementById("dropOverlay").classList.remove("show");
+});
+window.addEventListener("drop", async ev => {
+  ev.preventDefault();
+  dragDepth = 0;
+  document.getElementById("dropOverlay").classList.remove("show");
+  const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];
+  const torrentFiles = files.filter(f => f.name.toLowerCase().endsWith(".torrent"));
+  if (torrentFiles.length) {
+    for (const f of torrentFiles) {
+      try { await uploadTorrentFile(f); }
+      catch (e) { showToast("Upload failed (" + f.name + "): " + (e.message || e), "err"); }
+    }
+    refresh(true);
+    return;
+  }
+  const text = ev.dataTransfer ? (ev.dataTransfer.getData("text/plain") || "").trim() : "";
+  if (text.startsWith("magnet:?") || text.startsWith("http://") || text.startsWith("https://")) {
+    openAddModal(text);
+  } else if (files.length) {
+    showToast("Drop .torrent files or a magnet link.", "warn");
+  }
+});
+
+/* Settings Modal */
+async function openSettingsModal() {
+  try {
+    const res = await rpc("session-get");
+    if (res.result !== "success") throw new Error(res.result || "session-get failed");
+    const s = res.arguments || {};
+    document.getElementById("setDlDir").value = s["download-dir"] || "";
+    document.getElementById("setIncDir").value = s["incomplete-dir"] || "";
+    document.getElementById("setIncEn").checked = !!s["incomplete-dir-enabled"];
+    document.getElementById("setPart").checked = !!s["rename-partial-files"];
+    document.getElementById("setStartAdded").checked = !!s["start-added-torrents"];
+    document.getElementById("setDlLimEn").checked = !!s["speed-limit-down-enabled"];
+    document.getElementById("setDlLim").value = s["speed-limit-down"] || 0;
+    document.getElementById("setUlLimEn").checked = !!s["speed-limit-up-enabled"];
+    document.getElementById("setUlLim").value = s["speed-limit-up"] || 0;
+    document.getElementById("setAltEn").checked = !!s["alt-speed-enabled"];
+    document.getElementById("setAltDl").value = s["alt-speed-down"] || 50;
+    document.getElementById("setAltUl").value = s["alt-speed-up"] || 50;
+    document.getElementById("setAltTimeEn").checked = !!s["alt-speed-time-enabled"];
+    document.getElementById("setAltBegin").value = minsToTimeStr(s["alt-speed-time-begin"]);
+    document.getElementById("setAltEnd").value = minsToTimeStr(s["alt-speed-time-end"]);
+    const dayMask = Number(s["alt-speed-time-day"] !== undefined ? s["alt-speed-time-day"] : 127);
+    document.querySelectorAll("#setAltDays input[data-daybit]").forEach(cb => {
+      const bit = Number(cb.dataset.daybit);
+      cb.checked = (dayMask & bit) !== 0;
+    });
+    document.getElementById("setQueueEn").checked = !!s["download-queue-enabled"];
+    document.getElementById("setQueueSize").value = s["download-queue-size"] || 5;
+    document.getElementById("setRatioEn").checked = !!s["seedRatioLimited"];
+    document.getElementById("setRatioLim").value = s["seedRatioLimit"] !== undefined ? s["seedRatioLimit"] : 2;
+    document.getElementById("setIdleEn").checked = !!s["idle-seeding-limit-enabled"];
+    document.getElementById("setIdleLim").value = s["idle-seeding-limit"] || 30;
+    document.getElementById("setPeerPort").value = s["peer-port"] || 33022;
+    document.getElementById("setPeerGlobal").value = s["peer-limit-global"] || 240;
+    document.getElementById("setPeerPer").value = s["peer-limit-per-torrent"] || 60;
+    document.getElementById("setEnc").value = s["encryption"] || "preferred";
+    document.getElementById("setDht").checked = !!s["dht-enabled"];
+    document.getElementById("setPex").checked = !!s["pex-enabled"];
+    document.getElementById("setLpd").checked = !!s["lpd-enabled"];
+    document.getElementById("setPortFwd").checked = !!s["port-forwarding-enabled"];
+    document.getElementById("setScriptEn").checked = !!s["script-torrent-done-enabled"];
+    document.getElementById("setScriptPath").value = s["script-torrent-done-filename"] || "";
+    document.getElementById("setWebhookUrl").value = s["webhook-url"] || "";
+    document.getElementById("settingsModal").classList.add("open");
+  } catch (e) {
+    showToast("Failed to load settings: " + (e.message || e), "err");
+  }
+}
+
+function closeSettingsModal() {
+  document.getElementById("settingsModal").classList.remove("open");
+}
+
+async function saveSettingsModal() {
+  let dayMask = 0;
+  document.querySelectorAll("#setAltDays input[data-daybit]").forEach(cb => {
+    if (cb.checked) dayMask |= Number(cb.dataset.daybit);
+  });
+  const payload = {
+    "download-dir": document.getElementById("setDlDir").value.trim(),
+    "incomplete-dir": document.getElementById("setIncDir").value.trim(),
+    "incomplete-dir-enabled": document.getElementById("setIncEn").checked,
+    "rename-partial-files": document.getElementById("setPart").checked,
+    "start-added-torrents": document.getElementById("setStartAdded").checked,
+    "speed-limit-down-enabled": document.getElementById("setDlLimEn").checked,
+    "speed-limit-down": Math.max(0, parseInt(document.getElementById("setDlLim").value, 10) || 0),
+    "speed-limit-up-enabled": document.getElementById("setUlLimEn").checked,
+    "speed-limit-up": Math.max(0, parseInt(document.getElementById("setUlLim").value, 10) || 0),
+    "alt-speed-enabled": document.getElementById("setAltEn").checked,
+    "alt-speed-down": Math.max(0, parseInt(document.getElementById("setAltDl").value, 10) || 0),
+    "alt-speed-up": Math.max(0, parseInt(document.getElementById("setAltUl").value, 10) || 0),
+    "alt-speed-time-enabled": document.getElementById("setAltTimeEn").checked,
+    "alt-speed-time-begin": timeStrToMins(document.getElementById("setAltBegin").value),
+    "alt-speed-time-end": timeStrToMins(document.getElementById("setAltEnd").value),
+    "alt-speed-time-day": dayMask,
+    "download-queue-enabled": document.getElementById("setQueueEn").checked,
+    "download-queue-size": Math.max(1, parseInt(document.getElementById("setQueueSize").value, 10) || 5),
+    "seedRatioLimited": document.getElementById("setRatioEn").checked,
+    "seedRatioLimit": Math.max(0, parseFloat(document.getElementById("setRatioLim").value) || 0),
+    "idle-seeding-limit-enabled": document.getElementById("setIdleEn").checked,
+    "idle-seeding-limit": Math.max(1, parseInt(document.getElementById("setIdleLim").value, 10) || 30),
+    "peer-port": Math.max(1, Math.min(65535, parseInt(document.getElementById("setPeerPort").value, 10) || 33022)),
+    "peer-limit-global": Math.max(1, parseInt(document.getElementById("setPeerGlobal").value, 10) || 240),
+    "peer-limit-per-torrent": Math.max(1, parseInt(document.getElementById("setPeerPer").value, 10) || 60),
+    "encryption": document.getElementById("setEnc").value,
+    "dht-enabled": document.getElementById("setDht").checked,
+    "pex-enabled": document.getElementById("setPex").checked,
+    "lpd-enabled": document.getElementById("setLpd").checked,
+    "port-forwarding-enabled": document.getElementById("setPortFwd").checked,
+    "script-torrent-done-enabled": document.getElementById("setScriptEn").checked,
+    "script-torrent-done-filename": document.getElementById("setScriptPath").value.trim(),
+    "webhook-url": document.getElementById("setWebhookUrl").value.trim()
+  };
+  try {
+    const res = await rpc("session-set", payload);
+    if (res.result !== "success") throw new Error(res.result || "session-set failed");
+    showToast("Settings saved.", "ok");
+    closeSettingsModal();
+    refresh(true);
+  } catch (e) {
+    showToast("Save failed: " + (e.message || e), "err");
+  }
+}
+
+/* Torrent Inspector Drawer */
+async function openInspector(id) {
+  inspectedId = id;
+  inspectorFormDirty = false;
+  document.getElementById("inspectorDrawer").classList.add("open");
+  renderAll();
+  await refreshInspector(true);
+}
+
+function closeInspector() {
+  inspectedId = null;
+  inspectedDetail = null;
+  inspectorFormDirty = false;
+  document.getElementById("inspectorDrawer").classList.remove("open");
+  renderAll();
+}
+
+function setInspectorTab(tab) {
+  inspectedTab = tab;
+  inspectorFormDirty = false;
+  document.querySelectorAll(".drawer-tabs .tab-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  });
+  renderInspectorBody();
+}
+
+async function refreshInspector(forceRenderInfo) {
+  if (inspectedId === null) return;
+  try {
+    const res = await rpc("torrent-get", { ids: [inspectedId] });
+    if (res.result !== "success") return;
+    const arr = (res.arguments && res.arguments.torrents) || [];
+    if (!arr.length) { closeInspector(); return; }
+    inspectedDetail = arr[0];
+    document.getElementById("drawerTitle").textContent = inspectedDetail.name || ("#" + inspectedId);
+    const pct = Math.round((inspectedDetail.percentDone || 0) * 1000) / 10;
+    document.getElementById("drawerSub").textContent =
+      (STATUS[inspectedDetail.status] || inspectedDetail.status) + " \u2022 " +
+      pct + "% of " + fmtBytes(inspectedDetail.totalSize) + " \u2022 " +
+      "\u2193 " + fmtBytes(inspectedDetail.rateDownload || 0) + "/s \u2022 \u2191 " + fmtBytes(inspectedDetail.rateUpload || 0) + "/s";
+    if (inspectedTab !== "info" || forceRenderInfo || !inspectorFormDirty) {
+      renderInspectorBody();
+    }
+  } catch (_) {}
+}
+
+function renderInspectorBody() {
+  const host = document.getElementById("drawerBody");
+  const t = inspectedDetail;
+  if (!t) {
+    host.innerHTML = `<div class="empty">Loading torrent details...</div>`;
+    return;
+  }
+
+  if (inspectedTab === "files") {
+    const files = t.files || [];
+    const stats = t.fileStats || [];
+    if (!files.length) {
+      host.innerHTML = `<div class="empty">No file metadata available yet (waiting for magnet metadata).</div>`;
+      return;
+    }
+    const rows = files.map((f, idx) => {
+      const st = stats[idx] || { wanted: true, priority: 0, bytesCompleted: f.bytesCompleted || 0 };
+      const done = st.bytesCompleted !== undefined ? st.bytesCompleted : (f.bytesCompleted || 0);
+      const pct = f.length > 0 ? Math.min(100, Math.round((done / f.length) * 1000) / 10) : 100;
+      const prio = st.priority !== undefined ? st.priority : 0;
+      return `<tr>
+        <td><input type="checkbox" ${st.wanted !== false ? "checked" : ""} onchange="setFileWanted(${t.id}, ${idx}, this.checked)"></td>
+        <td>
+          <div style="word-break:break-word">${esc(f.name)}</div>
+          <div class="mini-bar"><div style="width:${pct}%"></div></div>
+        </td>
+        <td style="white-space:nowrap">${fmtBytes(done)} / ${fmtBytes(f.length)} (${pct}%)</td>
+        <td>
+          <select onchange="setFilePriority(${t.id}, ${idx}, parseInt(this.value, 10))">
+            <option value="-1" ${prio === -1 ? "selected" : ""}>Low</option>
+            <option value="0" ${prio === 0 ? "selected" : ""}>Normal</option>
+            <option value="1" ${prio === 1 ? "selected" : ""}>High</option>
+          </select>
+        </td>
+      </tr>`;
+    }).join("");
+    host.innerHTML = `
+      <div style="display:flex;gap:8px;margin-bottom:10px">
+        <button class="sm" onclick="setAllFilesWanted(${t.id}, true)">Want All</button>
+        <button class="sm" onclick="setAllFilesWanted(${t.id}, false)">Unwant All</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Get</th><th>File</th><th>Progress</th><th>Priority</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    return;
+  }
+
+  if (inspectedTab === "peers") {
+    const peers = t.peers || [];
+    if (!peers.length) {
+      host.innerHTML = `<div class="empty">No connected peers right now.</div>`;
+      return;
+    }
+    const rows = peers.map(p => `<tr>
+      <td><code>${esc(p.address)}:${p.port || 0}</code></td>
+      <td><code>${esc(p.flagStr || "-")}</code></td>
+      <td>${p.isIncoming ? "Inbound" : "Outbound"}</td>
+      <td>${fmtBytes(p.rateToClient || 0)}/s</td>
+      <td>${fmtBytes(p.rateToPeer || 0)}/s</td>
+    </tr>`).join("");
+    host.innerHTML = `<table class="data-table">
+      <thead><tr><th>Address</th><th>Flags</th><th>Direction</th><th>Down</th><th>Up</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+    return;
+  }
+
+  if (inspectedTab === "trackers") {
+    const list = t.trackerStats || t.trackers || [];
+    const rows = list.length ? list.map((tr, idx) => {
+      const tid = tr.id !== undefined ? tr.id : idx;
+      const statusTxt = tr.hasAnnounced
+        ? (tr.lastAnnounceSucceeded ? "OK (" + (tr.lastAnnounceResult || "Success") + ")" : (tr.lastAnnounceResult || "Failed"))
+        : "Pending";
+      const sl = (tr.seederCount >= 0 ? tr.seederCount : "?") + " / " + (tr.leecherCount >= 0 ? tr.leecherCount : "?");
+      return `<tr>
+        <td>${tr.tier !== undefined ? tr.tier : 0}</td>
+        <td style="word-break:break-all"><code>${esc(tr.announce || "")}</code></td>
+        <td>${esc(statusTxt)}</td>
+        <td style="white-space:nowrap">${tr.lastAnnouncePeerCount || 0} (${esc(sl)})</td>
+        <td><button class="sm danger" onclick="removeTracker(${t.id}, ${tid})">Remove</button></td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="5" style="text-align:center;color:var(--muted)">No trackers configured.</td></tr>`;
+
+    host.innerHTML = `
+      <div class="inline-form" style="margin-bottom:12px">
+        <input id="newTrackerUrl" type="text" placeholder="http:// or udp:// tracker announce URL">
+        <button class="primary sm" onclick="addTracker(${t.id})">Add Tracker</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Tier</th><th>Tracker URL</th><th>Status</th><th>Peers (S/L)</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    return;
+  }
+
+  // Info & Controls tab
+  const seqOn = !!(t["sequential-download"] || t.sequentialDownload);
+  host.innerHTML = `
+    <div class="card-box">
+      <div class="kv-grid">
+        <div class="kv-k">Info Hash</div><div class="kv-v"><code>${esc(t.hashString)}</code></div>
+        <div class="kv-k">Download Dir</div><div class="kv-v"><code>${esc(t.downloadDir)}</code></div>
+        <div class="kv-k">Size / Pieces</div><div class="kv-v">${fmtBytes(t.totalSize)} (${t.pieceCount || 0} &times; ${fmtBytes(t.pieceSize || 0)})</div>
+        <div class="kv-k">Added / Done</div><div class="kv-v">${esc(fmtDate(t.addedDate))} / ${esc(fmtDate(t.doneDate))}</div>
+        <div class="kv-k">Private</div><div class="kv-v">${t.isPrivate ? "Yes (DHT/PEX/LPD disabled)" : "No"}</div>
+        <div class="kv-k">Queue Position</div><div class="kv-v">#${t.queuePosition !== undefined ? t.queuePosition : 0}</div>
+        ${t.errorString ? `<div class="kv-k">Error</div><div class="kv-v" style="color:var(--accent)">${esc(t.errorString)}</div>` : ""}
+      </div>
+      <div class="inline-form">
+        <button class="sm" onclick="copyMagnet()">Copy Magnet</button>
+        <button class="sm" onclick="queueMove('queue-move-top', ${t.id})">Queue Top</button>
+        <button class="sm" onclick="queueMove('queue-move-up', ${t.id})">Queue Up</button>
+        <button class="sm" onclick="queueMove('queue-move-down', ${t.id})">Queue Down</button>
+        <button class="sm" onclick="queueMove('queue-move-bottom', ${t.id})">Queue Bottom</button>
+      </div>
+      <label class="chk-line">
+        <input type="checkbox" ${seqOn ? "checked" : ""} onchange="toggleSequential(${t.id}, this.checked)">
+        Sequential Download
+      </label>
+    </div>
+
+    <div class="card-box" oninput="inspectorFormDirty=true">
+      <div class="section-title" style="margin-top:0">Labels</div>
+      <div class="inline-form">
+        <input id="inspLabels" type="text" value="${esc((t.labels || []).join(", "))}" placeholder="comma, separated, labels">
+        <button class="sm primary" onclick="saveTorrentLabels(${t.id})">Save Labels</button>
+      </div>
+    </div>
+
+    <div class="card-box" oninput="inspectorFormDirty=true">
+      <div class="section-title" style="margin-top:0">Move Location</div>
+      <div class="inline-form">
+        <input id="inspLocation" type="text" value="${esc(t.downloadDir || "")}">
+        <label class="chk-line"><input type="checkbox" id="inspMoveData" checked> Move Data</label>
+        <button class="sm primary" onclick="moveTorrentLocation(${t.id})">Apply</button>
+      </div>
+    </div>
+
+    <div class="card-box" oninput="inspectorFormDirty=true">
+      <div class="section-title" style="margin-top:0">Per-Torrent Speed &amp; Ratio Limits</div>
+      <div class="field-row">
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="inspDlLimEn" ${t.downloadLimited ? "checked" : ""}> Download Limit (KB/s)</label>
+          <input id="inspDlLim" type="number" min="0" value="${t.downloadLimit || 0}">
+        </div>
+        <div class="field">
+          <label class="chk-line"><input type="checkbox" id="inspUlLimEn" ${t.uploadLimited ? "checked" : ""}> Upload Limit (KB/s)</label>
+          <input id="inspUlLim" type="number" min="0" value="${t.uploadLimit || 0}">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="inspRatioMode">Seed Ratio Mode</label>
+          <select id="inspRatioMode">
+            <option value="0" ${(t.seedRatioMode || 0) === 0 ? "selected" : ""}>Use Global</option>
+            <option value="1" ${t.seedRatioMode === 1 ? "selected" : ""}>Override</option>
+            <option value="2" ${t.seedRatioMode === 2 ? "selected" : ""}>Unlimited</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="inspRatioLim">Ratio Limit</label>
+          <input id="inspRatioLim" type="number" min="0" step="0.05" value="${t.seedRatioLimit !== undefined ? t.seedRatioLimit : 2}">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="inspIdleMode">Seed Idle Mode</label>
+          <select id="inspIdleMode">
+            <option value="0" ${(t.seedIdleMode || 0) === 0 ? "selected" : ""}>Use Global</option>
+            <option value="1" ${t.seedIdleMode === 1 ? "selected" : ""}>Override</option>
+            <option value="2" ${t.seedIdleMode === 2 ? "selected" : ""}>Unlimited</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="inspIdleLim">Idle Limit (min)</label>
+          <input id="inspIdleLim" type="number" min="1" value="${t.seedIdleLimit !== undefined ? t.seedIdleLimit : 30}">
+        </div>
+      </div>
+      <label class="chk-line"><input type="checkbox" id="inspHonors" ${t.honorsSessionLimits !== false ? "checked" : ""}> Honors Session Speed Limits</label>
+      <div><button class="sm primary" onclick="saveTorrentLimits(${t.id})">Save Limits</button></div>
+    </div>`;
+}
+
+async function setFileWanted(tid, fileIdx, wanted) {
+  try {
+    const key = wanted ? "files-wanted" : "files-unwanted";
+    const res = await rpc("torrent-set", { ids: [tid], [key]: [fileIdx] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    await refreshInspector(false);
+  } catch (e) {
+    showToast("Update file wanted failed: " + (e.message || e), "err");
+  }
+}
+
+async function setAllFilesWanted(tid, wanted) {
+  try {
+    const key = wanted ? "files-wanted" : "files-unwanted";
+    const res = await rpc("torrent-set", { ids: [tid], [key]: [] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    showToast(wanted ? "All files marked wanted." : "All files marked unwanted.", "ok");
+    await refreshInspector(false);
+  } catch (e) {
+    showToast("Update files failed: " + (e.message || e), "err");
+  }
+}
+
+async function setFilePriority(tid, fileIdx, prio) {
+  try {
+    const key = prio > 0 ? "priority-high" : (prio < 0 ? "priority-low" : "priority-normal");
+    const res = await rpc("torrent-set", { ids: [tid], [key]: [fileIdx] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    await refreshInspector(false);
+  } catch (e) {
+    showToast("Update file priority failed: " + (e.message || e), "err");
+  }
+}
+
+async function addTracker(tid) {
+  const inp = document.getElementById("newTrackerUrl");
+  const url = inp ? inp.value.trim() : "";
+  if (!url) { showToast("Enter a tracker URL first.", "warn"); return; }
+  try {
+    const res = await rpc("torrent-set", { ids: [tid], trackerAdd: [url] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    showToast("Tracker added.", "ok");
+    await refreshInspector(false);
+  } catch (e) {
+    showToast("Add tracker failed: " + (e.message || e), "err");
+  }
+}
+
+async function removeTracker(tid, trackerId) {
+  try {
+    const res = await rpc("torrent-set", { ids: [tid], trackerRemove: [trackerId] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    showToast("Tracker removed.", "ok");
+    await refreshInspector(false);
+  } catch (e) {
+    showToast("Remove tracker failed: " + (e.message || e), "err");
+  }
+}
+
+async function copyMagnet() {
+  const mag = inspectedDetail && inspectedDetail.magnetLink;
+  if (!mag) { showToast("Magnet link unavailable.", "warn"); return; }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(mag);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = mag;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast("Magnet link copied to clipboard.", "ok");
+  } catch (e) {
+    showToast("Copy failed: " + (e.message || e), "err");
+  }
+}
+
+async function queueMove(method, tid) {
+  try {
+    const res = await rpc(method, { ids: [tid] });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    showToast("Queue order updated.", "ok");
+    refresh(true);
+    await refreshInspector(true);
+  } catch (e) {
+    showToast("Queue move failed: " + (e.message || e), "err");
+  }
+}
+
+async function toggleSequential(tid, enabled) {
+  try {
+    const res = await rpc("torrent-set", { ids: [tid], "sequential-download": !!enabled });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    showToast("Sequential download " + (enabled ? "enabled" : "disabled"), "ok");
+    refresh(true);
+  } catch (e) {
+    showToast("Sequential toggle failed: " + (e.message || e), "err");
+  }
+}
+
+async function saveTorrentLabels(tid) {
+  const labels = parseLabelsInput(document.getElementById("inspLabels").value);
+  try {
+    const res = await rpc("torrent-set", { ids: [tid], labels });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    inspectorFormDirty = false;
+    showToast("Labels updated.", "ok");
+    refresh(true);
+  } catch (e) {
+    showToast("Update labels failed: " + (e.message || e), "err");
+  }
+}
+
+async function moveTorrentLocation(tid) {
+  const location = document.getElementById("inspLocation").value.trim();
+  const move = document.getElementById("inspMoveData").checked;
+  if (!location) { showToast("Enter a destination directory.", "warn"); return; }
+  try {
+    const res = await rpc("torrent-set-location", { ids: [tid], location, move });
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    inspectorFormDirty = false;
+    showToast("Location updated.", "ok");
+    refresh(true);
+    await refreshInspector(true);
+  } catch (e) {
+    showToast("Move location failed: " + (e.message || e), "err");
+  }
+}
+
+async function saveTorrentLimits(tid) {
+  const payload = {
+    ids: [tid],
+    downloadLimited: document.getElementById("inspDlLimEn").checked,
+    downloadLimit: Math.max(0, parseInt(document.getElementById("inspDlLim").value, 10) || 0),
+    uploadLimited: document.getElementById("inspUlLimEn").checked,
+    uploadLimit: Math.max(0, parseInt(document.getElementById("inspUlLim").value, 10) || 0),
+    seedRatioMode: parseInt(document.getElementById("inspRatioMode").value, 10) || 0,
+    seedRatioLimit: Math.max(0, parseFloat(document.getElementById("inspRatioLim").value) || 0),
+    seedIdleMode: parseInt(document.getElementById("inspIdleMode").value, 10) || 0,
+    seedIdleLimit: Math.max(1, parseInt(document.getElementById("inspIdleLim").value, 10) || 30),
+    honorsSessionLimits: document.getElementById("inspHonors").checked
+  };
+  try {
+    const res = await rpc("torrent-set", payload);
+    if (res.result !== "success") throw new Error(res.result || "failed");
+    inspectorFormDirty = false;
+    showToast("Torrent limits saved.", "ok");
+    refresh(true);
+    await refreshInspector(true);
+  } catch (e) {
+    showToast("Save limits failed: " + (e.message || e), "err");
+  }
+}
+
+/* Keyboard Shortcuts */
+document.addEventListener("keydown", ev => {
+  const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (ev.key === "/" && !typing) {
+    ev.preventDefault();
+    const s = document.getElementById("searchInput");
+    if (s) { s.focus(); s.select(); }
+    return;
+  }
+  if (ev.key === "Escape") {
+    if (document.getElementById("addModal").classList.contains("open")) closeAddModal();
+    else if (document.getElementById("settingsModal").classList.contains("open")) closeSettingsModal();
+    else if (document.getElementById("inspectorDrawer").classList.contains("open")) closeInspector();
+  }
+});
+
+refresh(true);
+setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
 """##
-    std.text.replace(html_template, "__BITBLOOD_DEFAULT_RPC__", default_rpc)
+    let step1 = std.text.replace(html_template, "__BITBLOOD_DEFAULT_RPC__", default_rpc)
+    std.text.replace(step1, "__BITBLOOD_DEFAULT_EVENTS__", default_events)
 }
 
 priv fn normalize_base_url(raw: str) -> str {
