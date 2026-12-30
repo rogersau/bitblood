@@ -126,3 +126,134 @@ test "BEP 9 rejects oversized or zero metadata_size to prevent OOM DoS" {
     let ok_asm = bitblood_proto.wire.MetadataAssembler.new(hash, 32768)?
     assert ok_asm.piece_count == 2
 }
+
+test "BEP 6 Fast Extension reserved bit and message codec roundtrip" {
+    let hash: [u8; 20] = [0x33u8; 20]
+    let pid: [u8; 20] = [0x44u8; 20]
+    let h = bitblood_proto.wire.Handshake.new(hash, pid, true)
+    assert !h.supports_fast()
+    assert !bitblood_proto.wire.supports_fast(h.reserved)
+
+    let res_fast = bitblood_proto.wire.set_fast_bit(h.reserved)
+    assert bitblood_proto.wire.supports_fast(res_fast)
+    assert (res_fast[7] & 0x04u8) == 0x04u8
+    assert (res_fast[7] & 0x01u8) == 0x01u8 // preserves DHT bit
+
+    h.set_fast_bit()
+    assert h.supports_fast()
+    let raw_hs = bitblood_proto.wire.encode_handshake(h)
+    let dec_hs = bitblood_proto.wire.decode_handshake(raw_hs)?
+    assert dec_hs.supports_fast()
+    assert dec_hs.supports_dht()
+    assert dec_hs.supports_extensions()
+
+    let fast_msgs: Vec<bitblood_proto.wire.FastMessage> = [
+        bitblood_proto.wire.FastMessage.SuggestPiece { piece: 19u32 },
+        bitblood_proto.wire.FastMessage.HaveAll,
+        bitblood_proto.wire.FastMessage.HaveNone,
+        bitblood_proto.wire.FastMessage.RejectRequest { index: 4u32, begin: 16384u32, length: 16384u32 },
+        bitblood_proto.wire.FastMessage.AllowedFast { piece: 99u32 },
+    ]
+    let stream = std.bytes.Bytes.new()
+    for i in 0..fast_msgs.len() {
+        bitblood_proto.wire.encode_fast_message_into(fast_msgs[i], mut stream)
+    }
+    let raw = stream.into_vec()
+
+    let pos: u64 = 0
+    for i in 0..fast_msgs.len() {
+        let .Some((dec_f, consumed)) = bitblood_proto.wire.try_decode_fast_frame(raw[pos..raw.len()])? else {
+            assert false
+            return
+        }
+        assert dec_f == fast_msgs[i]
+
+        let .Some((dec_v2, consumed2)) = bitblood_proto.wire.try_decode_frame_v2(raw[pos..raw.len()])? else {
+            assert false
+            return
+        }
+        assert dec_v2 == bitblood_proto.wire.WireMessage.Fast { msg: fast_msgs[i] }
+        assert consumed == consumed2
+        pos += consumed
+    }
+    assert pos == raw.len()
+
+    // Mixed core + fast stream via try_decode_frame_v2.
+    let mixed = std.bytes.Bytes.new()
+    bitblood_proto.wire.encode_wire_message_into(
+        bitblood_proto.wire.WireMessage.Core { msg: bitblood_proto.wire.Message.Unchoke },
+        mut mixed,
+    )
+    bitblood_proto.wire.encode_wire_message_into(
+        bitblood_proto.wire.WireMessage.Fast { msg: bitblood_proto.wire.FastMessage.HaveAll },
+        mut mixed,
+    )
+    let mraw = mixed.into_vec()
+    let .Some((m1, c1)) = bitblood_proto.wire.try_decode_frame_v2(mraw)? else {
+        assert false
+        return
+    }
+    assert m1 == bitblood_proto.wire.WireMessage.Core { msg: bitblood_proto.wire.Message.Unchoke }
+    let .Some((m2, c2)) = bitblood_proto.wire.try_decode_frame_v2(mraw[c1..mraw.len()])? else {
+        assert false
+        return
+    }
+    assert m2 == bitblood_proto.wire.WireMessage.Fast { msg: bitblood_proto.wire.FastMessage.HaveAll }
+    assert c1 + c2 == mraw.len()
+
+    // Reject bad payload lengths on BEP 6 messages (e.g. HaveAll with 1 extra payload byte).
+    let bad_have_all: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 14u8, 0xFFu8]
+    assert (try bitblood_proto.wire.try_decode_fast_frame(bad_have_all))
+        == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+}
+
+test "IPv6 PEX (added6/added6.f/dropped6) and HTTP tracker peers6 compact decoding" {
+    let p4_a = bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 1u8], port: 6881u16 }
+    let p4_d = bitblood_proto.wire.PeerAddr { ip: [203u8, 0u8, 113u8, 9u8], port: 6889u16 }
+
+    let ip6_a = bitblood_proto.tracker.parse_ipv6("2001:db8::1") ?? [0u8; 16]
+    let ip6_b = bitblood_proto.tracker.parse_ipv6("fe80::abcd:1234") ?? [0u8; 16]
+    let ip6_d = bitblood_proto.tracker.parse_ipv6("::1") ?? [0u8; 16]
+    let p6_a = bitblood_proto.wire.PeerAddr6 { ip: ip6_a, port: 51413u16 }
+    let p6_b = bitblood_proto.wire.PeerAddr6 { ip: ip6_b, port: 6882u16 }
+    let p6_d = bitblood_proto.wire.PeerAddr6 { ip: ip6_d, port: 33022u16 }
+
+    assert p6_a.to_ip_string() == "2001:db8::1"
+    assert p6_a.to_addr_string() == "[2001:db8::1]:51413"
+    assert p6_d.to_ip_string() == "::1"
+
+    // Full IPv4 + IPv6 PEX roundtrip.
+    let pex = bitblood_proto.wire.PexData {
+        added: [p4_a],
+        added_flags: [0x01u8],
+        dropped: [p4_d],
+        added6: [p6_a, p6_b],
+        added6_flags: [0x01u8, 0x04u8],
+        dropped6: [p6_d],
+    }
+    let raw_pex = bitblood_proto.wire.encode_pex_data(pex)
+    let dec_pex = bitblood_proto.wire.decode_pex_data(raw_pex)?
+    assert dec_pex == pex
+    // Legacy decode_pex still returns IPv4 added peers cleanly.
+    let legacy_v4 = bitblood_proto.wire.decode_pex(raw_pex)?
+    assert legacy_v4 == [p4_a]
+
+    // HTTP tracker response with both `peers` (6B compact IPv4) and `peers6` (18B compact IPv6).
+    let compact4 = bitblood_proto.wire.encode_compact_peers_v4([p4_a])
+    let compact6 = bitblood_proto.wire.encode_compact_peers_v6([p6_a, p6_b])
+    let resp_dict = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("interval"), value: bitblood_proto.bencode.Value.from_int(900) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("complete"), value: bitblood_proto.bencode.Value.from_int(5) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("incomplete"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers"), value: bitblood_proto.bencode.Value.from_bytes(move compact4) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers6"), value: bitblood_proto.bencode.Value.from_bytes(move compact6) },
+    ])
+    let parsed = bitblood_proto.tracker.parse_http_announce_response(bitblood_proto.bencode.encode(resp_dict))?
+    assert parsed.peers == [p4_a]
+    assert parsed.peers6 == [p6_a, p6_b]
+
+    // Invalid IPv6 strings rejected cleanly.
+    assert bitblood_proto.tracker.parse_ipv6("2001::db8::1").is_none()
+    assert bitblood_proto.tracker.parse_ipv6("not-an-ipv6").is_none()
+    assert bitblood_proto.tracker.parse_ipv6("2001:db8:1:2:3:4:5:6:7").is_none()
+}

@@ -1,0 +1,535 @@
+namespace bitblood_proto.utp
+
+// BEP 29 uTorrent Transport Protocol (uTP) v1 packet codec, Selective ACK (SACK),
+// and LEDBAT delay-based congestion controller (RFC 6817 / BEP 29).
+// Pure zero-capability Blood (`caps: []`).
+
+pub const UTP_VERSION: u8 = 1u8
+pub const UTP_HEADER_LEN: u64 = 20
+pub const EXT_NONE: u8 = 0u8
+pub const EXT_SACK: u8 = 1u8
+pub const MAX_EXTENSIONS: u64 = 16
+pub const MAX_SACK_BYTES: u64 = 252 // largest multiple of 4 that fits in u8 extension length
+
+// LEDBAT defaults per BEP 29 / RFC 6817.
+pub const LEDBAT_TARGET_DELAY_US: u32 = 100000u32 // 100 ms
+pub const LEDBAT_BASE_HISTORY_SLOTS: u64 = 10
+pub const LEDBAT_SLOT_DURATION_MS: u64 = 60000 // 1 minute per base-delay bucket
+pub const LEDBAT_MAX_CWND_INCREASE_PER_RTT: u32 = 3000u32
+pub const LEDBAT_DEFAULT_MIN_CWND: u32 = 1500u32
+pub const LEDBAT_DEFAULT_MAX_CWND: u32 = 1048576u32 // 1 MiB
+
+@derive(Copy, Eq, Show)
+pub enum UtpError {
+    PacketTooShort { len: u64 },
+    UnsupportedVersion { version: u8 },
+    InvalidPacketType { raw_type: u8 },
+    TruncatedExtension,
+    TooManyExtensions,
+    InvalidSackLength { len: u64 },
+    ExtensionTooLarge { len: u64 },
+}
+
+/// BEP 29 uTP packet types (`ST_*`).
+@derive(Copy, Eq, Show)
+pub enum PacketType {
+    Data,  // ST_DATA = 0
+    Fin,   // ST_FIN = 1
+    State, // ST_STATE = 2
+    Reset, // ST_RESET = 3
+    Syn,   // ST_SYN = 4
+}
+
+pub fn PacketType.to_u8(t: PacketType) -> u8 {
+    match t {
+        PacketType.Data => 0u8,
+        PacketType.Fin => 1u8,
+        PacketType.State => 2u8,
+        PacketType.Reset => 3u8,
+        PacketType.Syn => 4u8,
+    }
+}
+
+pub fn PacketType.from_u8(v: u8) -> PacketType fails { UtpError } {
+    match v {
+        0u8 => PacketType.Data,
+        1u8 => PacketType.Fin,
+        2u8 => PacketType.State,
+        3u8 => PacketType.Reset,
+        4u8 => PacketType.Syn,
+        _ => fail UtpError.InvalidPacketType { raw_type: v },
+    }
+}
+
+/// BEP 29 v1 20-byte fixed header.
+@derive(Copy, Eq, Show)
+pub struct UtpHeader {
+    pub packet_type: PacketType,
+    pub version: u8 = UTP_VERSION,
+    pub extension: u8 = EXT_NONE,
+    pub connection_id: u16,
+    pub timestamp_us: u32,
+    pub timestamp_diff_us: u32,
+    pub wnd_size: u32,
+    pub seq_nr: u16,
+    pub ack_nr: u16,
+}
+
+/// Raw extension TLV entry in the uTP extension chain.
+@derive(Eq, Show)
+pub struct UtpExtension {
+    pub ext_type: u8,
+    pub data: Vec<u8>,
+}
+
+/// Complete decoded/encodable uTP v1 packet.
+@derive(Eq, Show)
+pub struct UtpPacket {
+    pub header: UtpHeader,
+    pub sack: Option<Vec<u8>> = .None,
+    pub extensions: Vec<UtpExtension> = [],
+    pub payload: Vec<u8> = [],
+}
+
+/// Compute wrapping 32-bit microsecond timestamp difference `(now_us - remote_ts_us) mod 2^32`.
+pub fn timestamp_diff_us(now_us: u32, remote_ts_us: u32) -> u32 {
+    if now_us >= remote_ts_us {
+        now_us - remote_ts_us
+    } else {
+        ((0x100000000u64 + now_us.to_u64()) - remote_ts_us.to_u64()).to_u32()
+    }
+}
+
+/// Encode a 20-byte BEP 29 v1 header.
+pub fn encode_header(h: UtpHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(UTP_HEADER_LEN)
+    encode_header_into(h, mut out)
+    out.into_vec()
+}
+
+pub fn encode_header_into(h: UtpHeader, mut out: std.bytes.Bytes) {
+    let type_ver = ((h.packet_type.to_u8() & 0x0Fu8) << 4u8) | (h.version & 0x0Fu8)
+    out.push_byte(type_ver)
+    out.push_byte(h.extension)
+    out.push_u16_be(h.connection_id)
+    out.push_u32_be(h.timestamp_us)
+    out.push_u32_be(h.timestamp_diff_us)
+    out.push_u32_be(h.wnd_size)
+    out.push_u16_be(h.seq_nr)
+    out.push_u16_be(h.ack_nr)
+}
+
+/// Decode a 20-byte BEP 29 v1 header from the start of `raw`.
+pub fn decode_header(raw: [u8]) -> UtpHeader fails { UtpError } {
+    if raw.len() < UTP_HEADER_LEN {
+        fail UtpError.PacketTooShort { len: raw.len() }
+    }
+    let type_ver = raw[0]
+    let raw_type = (type_ver >> 4u8) & 0x0Fu8
+    let version = type_ver & 0x0Fu8
+    if version != UTP_VERSION {
+        fail UtpError.UnsupportedVersion { version: version }
+    }
+    let packet_type = PacketType.from_u8(raw_type)?
+    UtpHeader {
+        packet_type: packet_type,
+        version: version,
+        extension: raw[1],
+        connection_id: read_u16_be(raw, 2),
+        timestamp_us: read_u32_be(raw, 4),
+        timestamp_diff_us: read_u32_be(raw, 8),
+        wnd_size: read_u32_be(raw, 12),
+        seq_nr: read_u16_be(raw, 16),
+        ack_nr: read_u16_be(raw, 18),
+    }
+}
+
+/// Encode a full BEP 29 v1 packet (20-byte header + extension chain + payload).
+pub fn encode_packet(pkt: UtpPacket) -> Vec<u8> fails { UtpError } {
+    if pkt.header.version != UTP_VERSION {
+        fail UtpError.UnsupportedVersion { version: pkt.header.version }
+    }
+
+    // Build ordered extension list: SACK (if provided) followed by any additional extensions.
+    let chain: Vec<UtpExtension> = []
+    if pkt.sack is .Some(sack_bits) {
+        if sack_bits.len() < 4 || (sack_bits.len() % 4) != 0 || sack_bits.len() > MAX_SACK_BYTES {
+            fail UtpError.InvalidSackLength { len: sack_bits.len() }
+        }
+        chain.push(UtpExtension { ext_type: EXT_SACK, data: sack_bits.clone() })
+    }
+    for i in 0..pkt.extensions.len() {
+        let ext = pkt.extensions[i]
+        if ext.data.len() > 255 {
+            fail UtpError.ExtensionTooLarge { len: ext.data.len() }
+        }
+        if ext.ext_type == EXT_SACK {
+            if ext.data.len() < 4 || (ext.data.len() % 4) != 0 {
+                fail UtpError.InvalidSackLength { len: ext.data.len() }
+            }
+        }
+        chain.push(UtpExtension { ext_type: ext.ext_type, data: ext.data.clone() })
+    }
+    if chain.len() > MAX_EXTENSIONS {
+        fail UtpError.TooManyExtensions
+    }
+
+    let hdr = pkt.header
+    hdr.extension = if chain.len() > 0 { chain[0].ext_type } else { EXT_NONE }
+
+    let out = std.bytes.Bytes.with_capacity(UTP_HEADER_LEN + pkt.payload.len() + chain.len() * 8)
+    encode_header_into(hdr, mut out)
+
+    for i in 0..chain.len() {
+        let next_type = if i + 1 < chain.len() { chain[i + 1].ext_type } else { EXT_NONE }
+        out.push_byte(next_type)
+        out.push_byte(chain[i].data.len().to_u8())
+        out.push_bytes(chain[i].data)
+    }
+    out.push_bytes(pkt.payload)
+    out.into_vec()
+}
+
+/// Decode a full BEP 29 v1 packet (header + bounded extension chain + payload).
+pub fn decode_packet(raw: [u8]) -> UtpPacket fails { UtpError } {
+    let hdr = decode_header(raw)?
+    let pos: u64 = UTP_HEADER_LEN
+    let cur_ext = hdr.extension
+    let ext_count: u64 = 0
+    let sack: Option<Vec<u8>> = .None
+    let other_exts: Vec<UtpExtension> = []
+
+    while cur_ext != EXT_NONE {
+        ext_count += 1
+        if ext_count > MAX_EXTENSIONS {
+            fail UtpError.TooManyExtensions
+        }
+        if pos + 2 > raw.len() {
+            fail UtpError.TruncatedExtension
+        }
+        let next_ext = raw[pos]
+        let ext_len = raw[pos + 1].to_u64()
+        pos += 2
+        if pos + ext_len > raw.len() {
+            fail UtpError.TruncatedExtension
+        }
+        let ext_data = raw[pos..(pos + ext_len)].to_vec()
+        pos += ext_len
+
+        if cur_ext == EXT_SACK {
+            if ext_len < 4 || (ext_len % 4) != 0 {
+                fail UtpError.InvalidSackLength { len: ext_len }
+            }
+            if sack.is_none() {
+                sack = .Some(move ext_data)
+            } else {
+                other_exts.push(UtpExtension { ext_type: cur_ext, data: move ext_data })
+            }
+        } else {
+            other_exts.push(UtpExtension { ext_type: cur_ext, data: move ext_data })
+        }
+        cur_ext = next_ext
+    }
+
+    UtpPacket {
+        header: hdr,
+        sack: sack,
+        extensions: move other_exts,
+        payload: raw[pos..raw.len()].to_vec(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEP 29 Selective ACK (SACK) Bitmask Codec
+// ---------------------------------------------------------------------------
+
+/// Encode a BEP 29 SACK bitmask given cumulative `ack_nr` and a list of out-of-order
+/// received sequence numbers (`ack_nr + 2` maps to bit 0 of byte 0, LSB-first per byte).
+/// Output length is always a multiple of 4 bytes (>= 4, capped at `MAX_SACK_BYTES = 252`).
+pub fn encode_sack_bitmask(ack_nr: u16, received_seqs: [u16]) -> Vec<u8> {
+    let max_bit: u64 = 0
+    let has_any = false
+    let max_supported_bit: u64 = (MAX_SACK_BYTES * 8) - 1
+
+    for i in 0..received_seqs.len() {
+        let diff = seq_diff_u16(received_seqs[i], ack_nr)
+        if diff >= 2 {
+            let bit = diff - 2
+            if bit <= max_supported_bit {
+                has_any = true
+                if bit > max_bit {
+                    max_bit = bit
+                }
+            }
+        }
+    }
+
+    let raw_bytes = if has_any { (max_bit / 8) + 1 } else { 4 }
+    let padded_bytes = ((raw_bytes + 3) / 4) * 4
+    let mask: Vec<u8> = Vec.filled(padded_bytes, 0u8)
+
+    for i in 0..received_seqs.len() {
+        let diff = seq_diff_u16(received_seqs[i], ack_nr)
+        if diff >= 2 {
+            let bit = diff - 2
+            if bit <= max_supported_bit {
+                let byte_idx = bit / 8
+                let bit_in_byte = (bit % 8).to_u8()
+                mask[byte_idx] = mask[byte_idx] | (1u8 << bit_in_byte)
+            }
+        }
+    }
+    mask
+}
+
+/// Decode a BEP 29 SACK bitmask into the list of selectively acknowledged `seq_nr`s.
+pub fn decode_sack_bitmask(ack_nr: u16, bitmask: [u8]) -> Vec<u16> fails { UtpError } {
+    if bitmask.len() < 4 || (bitmask.len() % 4) != 0 {
+        fail UtpError.InvalidSackLength { len: bitmask.len() }
+    }
+    let out: Vec<u16> = []
+    for byte_idx in 0..bitmask.len() {
+        let b = bitmask[byte_idx]
+        if b == 0u8 {
+            continue
+        }
+        for bit_in_byte in 0..8 {
+            if ((b >> bit_in_byte.to_u8()) & 1u8) != 0u8 {
+                let bit_pos = byte_idx * 8 + bit_in_byte
+                let seq = ((ack_nr.to_u64() + 2 + bit_pos) & 0xFFFFu64).to_u16()
+                out.push(seq)
+            }
+        }
+    }
+    out
+}
+
+/// Check whether a specific `seq_nr` is acknowledged by `bitmask` relative to `ack_nr`.
+pub fn sack_is_acked(ack_nr: u16, bitmask: [u8], seq_nr: u16) -> bool {
+    let diff = seq_diff_u16(seq_nr, ack_nr)
+    if diff < 2 {
+        return false
+    }
+    let bit = diff - 2
+    let byte_idx = bit / 8
+    if byte_idx >= bitmask.len() {
+        return false
+    }
+    let bit_in_byte = (bit % 8).to_u8()
+    ((bitmask[byte_idx] >> bit_in_byte) & 1u8) != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// LEDBAT Delay-Based Congestion Window Controller (BEP 29 / RFC 6817)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LedbatController {
+    pub target_delay_us: u32,
+    pub cwnd: u32,
+    pub min_cwnd: u32,
+    pub max_cwnd: u32,
+    pub max_increase_per_rtt: u32,
+    pub base_delays: Vec<Option<u32>>,
+    pub current_slot: u64,
+    pub last_slot_advance_ms: u64,
+    pub slot_duration_ms: u64,
+    pub srtt_us: u32,
+    pub rtt_var_us: u32,
+}
+
+pub fn LedbatController.new(initial_cwnd: u32, max_cwnd: u32) -> LedbatController {
+    let cap = if max_cwnd < LEDBAT_DEFAULT_MIN_CWND { LEDBAT_DEFAULT_MIN_CWND } else { max_cwnd }
+    let init = clamp_u32(initial_cwnd, LEDBAT_DEFAULT_MIN_CWND, cap)
+    LedbatController {
+        target_delay_us: LEDBAT_TARGET_DELAY_US,
+        cwnd: init,
+        min_cwnd: LEDBAT_DEFAULT_MIN_CWND,
+        max_cwnd: cap,
+        max_increase_per_rtt: LEDBAT_MAX_CWND_INCREASE_PER_RTT,
+        base_delays: Vec.filled(LEDBAT_BASE_HISTORY_SLOTS, .None),
+        current_slot: 0,
+        last_slot_advance_ms: 0,
+        slot_duration_ms: LEDBAT_SLOT_DURATION_MS,
+        srtt_us: 0u32,
+        rtt_var_us: 0u32,
+    }
+}
+
+/// Record a one-way delay measurement (`delay_us`) into the sliding base-delay window.
+pub fn LedbatController.record_delay(mut c: LedbatController, delay_us: u32, now_ms: u64) {
+    let n = c.base_delays.len()
+    if n == 0 {
+        return
+    }
+    if c.last_slot_advance_ms == 0 && c.base_delays[c.current_slot].is_none() {
+        c.last_slot_advance_ms = now_ms
+    } else if now_ms > c.last_slot_advance_ms && c.slot_duration_ms > 0 {
+        let elapsed = now_ms - c.last_slot_advance_ms
+        let steps = elapsed / c.slot_duration_ms
+        if steps > 0 {
+            let clear_steps = std.num.min(steps, n)
+            for _ in 0..clear_steps {
+                c.current_slot = (c.current_slot + 1) % n
+                c.base_delays[c.current_slot] = .None
+            }
+            c.last_slot_advance_ms += steps * c.slot_duration_ms
+        }
+    }
+    if c.base_delays[c.current_slot] is .Some(prev) {
+        if delay_us < prev {
+            c.base_delays[c.current_slot] = .Some(delay_us)
+        }
+    } else {
+        c.base_delays[c.current_slot] = .Some(delay_us)
+    }
+}
+
+/// Minimum observed one-way delay across the active sliding base-delay window.
+pub fn LedbatController.base_delay_us(c: LedbatController) -> Option<u32> {
+    let best: Option<u32> = .None
+    for i in 0..c.base_delays.len() {
+        if c.base_delays[i] is .Some(v) {
+            if best is .Some(cur) {
+                if v < cur {
+                    best = .Some(v)
+                }
+            } else {
+                best = .Some(v)
+            }
+        }
+    }
+    best
+}
+
+/// Queuing delay = `max(0, current_delay_us - base_delay_us)`.
+pub fn LedbatController.queuing_delay_us(c: LedbatController, current_delay_us: u32) -> u32 {
+    if c.base_delay_us() is .Some(base) {
+        if current_delay_us > base { current_delay_us - base } else { 0u32 }
+    } else {
+        0u32
+    }
+}
+
+/// Process an ACK with `acked_bytes` and measured one-way `delay_us` at `now_ms`.
+/// Adjusts `cwnd` proportionally to `(target_delay - queuing_delay) / target_delay`
+/// scaled by `acked_bytes / max(cwnd, 1)` per BEP 29 / RFC 6817.
+pub fn LedbatController.on_ack(
+    mut c: LedbatController,
+    acked_bytes: u32,
+    bytes_in_flight: u32,
+    delay_us: u32,
+    now_ms: u64,
+) -> u32 {
+    c.record_delay(delay_us, now_ms)
+    if acked_bytes == 0u32 {
+        return c.cwnd
+    }
+
+    let our_delay = c.queuing_delay_us(delay_us)
+    let target = if c.target_delay_us == 0u32 { LEDBAT_TARGET_DELAY_US } else { c.target_delay_us }
+    let off_target: i64 = target.to_i64() - our_delay.to_i64()
+
+    // BEP 29: window_factor = min(acked_bytes, cwnd) / max(cwnd, 1)
+    // scaled_gain = MAX_CWND_INCREASE_PER_RTT * (off_target / target) * window_factor
+    let denom_cwnd: i64 = if c.cwnd > 0u32 { c.cwnd.to_i64() } else { 1 }
+    let eff_acked: i64 = std.num.min(acked_bytes.to_u64(), c.cwnd.to_u64()).to_i64()
+    // Cap positive growth when bytes_in_flight is far below cwnd? Keep BEP 29 gain bounded.
+    let _ = bytes_in_flight
+    let max_step: i64 = c.max_increase_per_rtt.to_i64()
+    let numer: i64 = max_step * off_target * eff_acked
+    let denom: i64 = target.to_i64() * denom_cwnd
+    let delta: i64 = if denom > 0 { numer / denom } else { 0 }
+
+    // Clamp single-ACK adjustment to [-max_step, +max_step].
+    if delta > max_step {
+        delta = max_step
+    } else if delta < -max_step {
+        delta = -max_step
+    }
+
+    let next_cwnd_i64 = c.cwnd.to_i64() + delta
+    if next_cwnd_i64 <= c.min_cwnd.to_i64() {
+        c.cwnd = c.min_cwnd
+    } else if next_cwnd_i64 >= c.max_cwnd.to_i64() {
+        c.cwnd = c.max_cwnd
+    } else {
+        c.cwnd = next_cwnd_i64.to_u64().to_u32()
+    }
+    c.cwnd
+}
+
+/// Halve congestion window on packet loss (triple duplicate ACK / SACK loss signal),
+/// respecting `min_cwnd`.
+pub fn LedbatController.on_packet_loss(mut c: LedbatController) -> u32 {
+    let halved = c.cwnd / 2u32
+    c.cwnd = if halved < c.min_cwnd { c.min_cwnd } else { halved }
+    c.cwnd
+}
+
+/// Collapse congestion window to `min_cwnd` on retransmission timeout.
+pub fn LedbatController.on_timeout(mut c: LedbatController) -> u32 {
+    c.cwnd = c.min_cwnd
+    c.cwnd
+}
+
+/// Update smoothed RTT and RTT variance (RFC 6298 / BEP 29).
+pub fn LedbatController.update_rtt(mut c: LedbatController, rtt_sample_us: u32) {
+    if c.srtt_us == 0u32 {
+        c.srtt_us = rtt_sample_us
+        c.rtt_var_us = rtt_sample_us / 2u32
+    } else {
+        let diff = if rtt_sample_us >= c.srtt_us {
+            rtt_sample_us - c.srtt_us
+        } else {
+            c.srtt_us - rtt_sample_us
+        }
+        // rtt_var = (3 * rtt_var + diff) / 4
+        c.rtt_var_us = ((3u64 * c.rtt_var_us.to_u64() + diff.to_u64()) / 4u64).to_u32()
+        // srtt = (7 * srtt + sample) / 8
+        c.srtt_us = ((7u64 * c.srtt_us.to_u64() + rtt_sample_us.to_u64()) / 8u64).to_u32()
+    }
+}
+
+/// Recommended retransmission timeout in milliseconds (clamped to `[500, 60000]`).
+pub fn LedbatController.rto_ms(c: LedbatController) -> u32 {
+    if c.srtt_us == 0u32 {
+        return 1000u32
+    }
+    let rto_us = c.srtt_us.to_u64() + 4u64 * c.rtt_var_us.to_u64()
+    let ms = (rto_us + 999u64) / 1000u64
+    if ms < 500u64 {
+        500u32
+    } else if ms > 60000u64 {
+        60000u32
+    } else {
+        ms.to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn seq_diff_u16(seq: u16, ack_nr: u16) -> u64 {
+    if seq >= ack_nr {
+        (seq - ack_nr).to_u64()
+    } else {
+        (0x10000u64 + seq.to_u64()) - ack_nr.to_u64()
+    }
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}

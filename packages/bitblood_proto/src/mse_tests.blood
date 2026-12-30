@@ -1,0 +1,267 @@
+namespace bitblood_proto.mse_tests
+
+test "BEP 8 768-bit DH public key and shared secret match reference vectors" {
+    let xa = bitblood_proto.metainfo.hex_to_hash("1234567890abcdef1234567890abcdef12345678")?
+    let xb = bitblood_proto.metainfo.hex_to_hash("fedcba0987654321fedcba0987654321fedcba09")?
+
+    let ya = bitblood_proto.mse.dh_public_key(xa)
+    let yb = bitblood_proto.mse.dh_public_key(xb)
+    assert bitblood_proto.mse.validate_public_key(ya)
+    assert bitblood_proto.mse.validate_public_key(yb)
+
+    assert bitblood_proto.metainfo.hash_to_hex(std.crypto.sha1(ya))
+        == "c1734f5fe8b861d6c33df3e98d8b4b56a449303d"
+    assert bitblood_proto.metainfo.hash_to_hex(std.crypto.sha1(yb))
+        == "a0d58cc55fe5978a4d3f3cf0df951acbb77d6cc7"
+
+    let sa = bitblood_proto.mse.dh_shared_secret(yb, xa)?
+    let sb = bitblood_proto.mse.dh_shared_secret(ya, xb)?
+    assert sa == sb
+    assert bitblood_proto.metainfo.hash_to_hex(std.crypto.sha1(sa))
+        == "526c9b4ebda5363c0ed1186751f8d979dea4546b"
+
+    let req1 = bitblood_proto.mse.derive_req1(sa)
+    assert bitblood_proto.metainfo.hash_to_hex(req1)
+        == "7f0dce3132c7e0200782c2a288c81c4a3522cdf5"
+
+    // Reject trivial / out-of-range DH public keys (0, 1, P, P - 1).
+    let zero_pk: [u8; 96] = [0u8; 96]
+    let one_pk: [u8; 96] = [0u8; 96]
+    one_pk[95] = 1u8
+    let p_pk = bitblood_proto.mse.dh_prime_bytes()
+    let pm1_pk = p_pk
+    pm1_pk[95] = pm1_pk[95] - 1u8
+
+    assert !bitblood_proto.mse.validate_public_key(zero_pk)
+    assert !bitblood_proto.mse.validate_public_key(one_pk)
+    assert !bitblood_proto.mse.validate_public_key(p_pk)
+    assert !bitblood_proto.mse.validate_public_key(pm1_pk)
+    assert (try bitblood_proto.mse.dh_shared_secret(zero_pk, xa)) == .Err(bitblood_proto.mse.MseError.InvalidPublicKey)
+    assert (try bitblood_proto.mse.dh_shared_secret(pm1_pk, xa)) == .Err(bitblood_proto.mse.MseError.InvalidPublicKey)
+}
+
+test "RC4 raw vector and BEP 8 1024-byte initial discard" {
+    // Classic RC4 test vector: key "Key", plaintext "Plaintext" -> BBF316E8D940AF0AD3
+    let raw_rc4 = bitblood_proto.mse.Rc4State.new_raw(std.bytes.of_str("Key"))
+    let ct = raw_rc4.apply(std.bytes.of_str("Plaintext"))
+    let expected: Vec<u8> = [0xBBu8, 0xF3u8, 0x16u8, 0xE8u8, 0xD9u8, 0x40u8, 0xAFu8, 0x0Au8, 0xD3u8]
+    assert ct == expected
+
+    // BEP 8 MSE RC4 discards first 1024 bytes, so keystream differs from raw RC4
+    // and matches manual 1024-byte discard.
+    let key = std.bytes.of_str("bep8-test-key")
+    let mse_enc = bitblood_proto.mse.Rc4State.new_mse(key)
+    let mse_dec = bitblood_proto.mse.Rc4State.new_mse(key)
+    let manual = bitblood_proto.mse.Rc4State.new_raw(key)
+    manual.discard(1024)
+
+    let plain = std.bytes.of_str("BitTorrent encrypted payload")
+    let c1 = mse_enc.apply(plain)
+    let c2 = manual.apply(plain)
+    assert c1 == c2
+    assert c1 != plain
+    let roundtrip = mse_dec.apply(c1)
+    assert roundtrip == plain
+}
+
+test "BEP 8 full initiator <-> responder DH + RC4 handshake and encrypted payload roundtrip" {
+    let xa: [u8; 20] = [
+        0x31u8, 0x41u8, 0x59u8, 0x26u8, 0x53u8, 0x58u8, 0x97u8, 0x93u8, 0x23u8, 0x84u8,
+        0x62u8, 0x64u8, 0x33u8, 0x83u8, 0x27u8, 0x95u8, 0x02u8, 0x88u8, 0x41u8, 0x97u8,
+    ]
+    let xb: [u8; 20] = [
+        0x27u8, 0x18u8, 0x28u8, 0x18u8, 0x28u8, 0x45u8, 0x90u8, 0x45u8, 0x23u8, 0x53u8,
+        0x60u8, 0x28u8, 0x74u8, 0x71u8, 0x35u8, 0x26u8, 0x62u8, 0x49u8, 0x77u8, 0x57u8,
+    ]
+    let info_hash: [u8; 20] = [0xAAu8; 20]
+    let other_hash: [u8; 20] = [0x55u8; 20]
+    let peer_id: [u8; 20] = [0x2Du8; 20]
+
+    // Step 1: Initiator sends PubA || PadA (37 bytes of padding).
+    let pub_a = bitblood_proto.mse.dh_public_key(xa)
+    let pad_a = Vec.filled(37, 0xC3u8)
+    let step1_wire = bitblood_proto.mse.build_pubkey_message(pub_a, pad_a)?
+    let recv_pub_a = bitblood_proto.mse.parse_pubkey_message(step1_wire)?
+    assert recv_pub_a == pub_a
+
+    // Step 2: Responder sends PubB || PadB (53 bytes of padding).
+    let pub_b = bitblood_proto.mse.dh_public_key(xb)
+    let pad_b = Vec.filled(53, 0x7Au8)
+    let step2_wire = bitblood_proto.mse.build_pubkey_message(pub_b, pad_b)?
+    let recv_pub_b = bitblood_proto.mse.parse_pubkey_message(step2_wire)?
+    assert recv_pub_b == pub_b
+
+    // Both derive identical 768-bit shared secret S.
+    let s_init = bitblood_proto.mse.dh_shared_secret(recv_pub_b, xa)?
+    let s_resp = bitblood_proto.mse.dh_shared_secret(recv_pub_a, xb)?
+    assert s_init == s_resp
+
+    // Step 3: Initiator sends req1 || req2^req3 || ENCRYPT_A(VC || crypto_provide || PadC || IA).
+    let bt_hs = bitblood_proto.wire.encode_handshake(
+        bitblood_proto.wire.Handshake.new(info_hash, peer_id, true)
+    )
+    let pad_c = Vec.filled(19, 0x11u8)
+    let step3_out = bitblood_proto.mse.build_initiator_handshake(
+        s_init,
+        info_hash,
+        bitblood_proto.mse.EncryptionPolicy.Preferred.crypto_provide(),
+        pad_c,
+        bt_hs,
+    )?
+
+    // Responder receives PadA || Step 3 (starting right after 96-byte PubA).
+    let resp_stream = std.bytes.Bytes.new()
+    resp_stream.push_bytes(step1_wire[96..step1_wire.len()])
+    resp_stream.push_bytes(step3_out.message)
+    let resp_buf = resp_stream.into_vec()
+
+    let known: Vec<[u8; 20]> = [other_hash, info_hash]
+    let resp_step3 = bitblood_proto.mse.parse_initiator_handshake(
+        resp_buf,
+        s_resp,
+        known,
+        bitblood_proto.mse.EncryptionPolicy.Preferred,
+    )?
+    assert resp_step3.info_hash == info_hash
+    assert resp_step3.crypto_select == bitblood_proto.mse.CRYPTO_RC4
+    assert resp_step3.initial_payload == bt_hs
+    assert resp_step3.bytes_consumed == resp_buf.len()
+
+    // Step 4: Responder sends ENCRYPT_B(VC || crypto_select || PadD).
+    let pad_d = Vec.filled(29, 0x99u8)
+    let step4_out = bitblood_proto.mse.build_responder_handshake(
+        resp_step3.enc_b,
+        resp_step3.crypto_select,
+        pad_d,
+    )?
+
+    // Initiator receives PadB || Step 4 (starting right after 96-byte PubB).
+    let init_stream = std.bytes.Bytes.new()
+    init_stream.push_bytes(step2_wire[96..step2_wire.len()])
+    init_stream.push_bytes(step4_out.message)
+    let init_buf = init_stream.into_vec()
+
+    let init_step4 = bitblood_proto.mse.parse_responder_handshake(
+        init_buf,
+        step3_out.dec_b,
+        bitblood_proto.mse.EncryptionPolicy.Preferred,
+    )?
+    assert init_step4.crypto_select == bitblood_proto.mse.CRYPTO_RC4
+    assert init_step4.bytes_consumed == init_buf.len()
+
+    // Step 5: Post-handshake bidirectional RC4 encrypted stream roundtrip!
+    let init_cipher = bitblood_proto.mse.MseCipher.new(
+        init_step4.crypto_select,
+        step3_out.enc_a,
+        init_step4.dec_b,
+    )
+    let resp_cipher = bitblood_proto.mse.MseCipher.new(
+        resp_step3.crypto_select,
+        step4_out.enc_b,
+        resp_step3.dec_a,
+    )
+    assert init_cipher.is_encrypted()
+    assert resp_cipher.is_encrypted()
+
+    let msg_a_to_b = bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Have { piece: 77u32 })
+    let enc_a_to_b = init_cipher.encrypt_bytes(msg_a_to_b)
+    assert enc_a_to_b != msg_a_to_b
+    let dec_a_to_b = resp_cipher.decrypt_bytes(enc_a_to_b)
+    assert dec_a_to_b == msg_a_to_b
+
+    let msg_b_to_a = bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke)
+    let enc_b_to_a = resp_cipher.encrypt_bytes(msg_b_to_a)
+    assert enc_b_to_a != msg_b_to_a
+    let dec_b_to_a = init_cipher.decrypt_bytes(enc_b_to_a)
+    assert dec_b_to_a == msg_b_to_a
+}
+
+test "BEP 8 rejects wrong info_hash, policy violations, and oversized padding" {
+    let xa: [u8; 20] = [0x12u8; 20]
+    let xb: [u8; 20] = [0x34u8; 20]
+    let pub_a = bitblood_proto.mse.dh_public_key(xa)
+    let pub_b = bitblood_proto.mse.dh_public_key(xb)
+    let s = bitblood_proto.mse.dh_shared_secret(pub_b, xa)?
+    let s_b = bitblood_proto.mse.dh_shared_secret(pub_a, xb)?
+    assert s == s_b
+
+    let real_ih: [u8; 20] = [0xDEu8; 20]
+    let wrong_ih: [u8; 20] = [0xADu8; 20]
+
+    // Wrong info_hash must fail with UnknownInfoHash.
+    let hs = bitblood_proto.mse.build_initiator_handshake(
+        s,
+        real_ih,
+        bitblood_proto.mse.CRYPTO_RC4,
+        [],
+        std.bytes.of_str("hello"),
+    )?
+    let wrong_res = try {
+        let _ = bitblood_proto.mse.parse_initiator_handshake(
+            hs.message,
+            s_b,
+            [wrong_ih],
+            bitblood_proto.mse.EncryptionPolicy.Preferred,
+        )?
+        true
+    } catch {
+        bitblood_proto.mse.MseError.UnknownInfoHash => false,
+        _ => true,
+    }
+    assert !wrong_res
+
+    // Policy Required rejects plaintext-only offer on responder side.
+    let plain_offer = bitblood_proto.mse.build_initiator_handshake(
+        s,
+        real_ih,
+        bitblood_proto.mse.CRYPTO_PLAINTEXT,
+        [],
+        [],
+    )?
+    let policy_rej = try {
+        let _ = bitblood_proto.mse.parse_initiator_handshake(
+            plain_offer.message,
+            s_b,
+            [real_ih],
+            bitblood_proto.mse.EncryptionPolicy.Required,
+        )?
+        true
+    } catch {
+        bitblood_proto.mse.MseError.UnsupportedCrypto { .. } => false,
+        _ => true,
+    }
+    assert !policy_rej
+
+    // Tolerated policy accepts plaintext negotiation cleanly.
+    let tol_res = bitblood_proto.mse.parse_initiator_handshake(
+        plain_offer.message,
+        s_b,
+        [real_ih],
+        bitblood_proto.mse.EncryptionPolicy.Tolerated,
+    )?
+    assert tol_res.crypto_select == bitblood_proto.mse.CRYPTO_PLAINTEXT
+
+    // Initiator with Required policy rejects responder selecting CRYPTO_PLAINTEXT.
+    let step4_plain = bitblood_proto.mse.build_responder_handshake(
+        tol_res.enc_b,
+        bitblood_proto.mse.CRYPTO_PLAINTEXT,
+        [],
+    )?
+    let downgrade_rej = try {
+        let _ = bitblood_proto.mse.parse_responder_handshake(
+            step4_plain.message,
+            plain_offer.dec_b,
+            bitblood_proto.mse.EncryptionPolicy.Required,
+        )?
+        true
+    } catch {
+        bitblood_proto.mse.MseError.PolicyViolation { selected: 1u32 } => false,
+        _ => true,
+    }
+    assert !downgrade_rej
+
+    // Padding > 512 bytes must be rejected to bound memory/search.
+    let huge_pad = Vec.filled(bitblood_proto.mse.MAX_PAD_LEN + 1, 0x00u8)
+    assert (try bitblood_proto.mse.build_pubkey_message(pub_a, huge_pad))
+        == .Err(bitblood_proto.mse.MseError.PadTooLarge { len: 513 })
+}

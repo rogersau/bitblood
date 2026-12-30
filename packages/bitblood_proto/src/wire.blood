@@ -6,6 +6,7 @@ pub const METADATA_PIECE_SIZE: u64 = 16384
 pub const MAX_METADATA_SIZE: u64 = 16777216 // 16 MiB BEP 9 OOM DoS cap
 pub const LOCAL_EXT_UT_METADATA: u8 = 1u8
 pub const LOCAL_EXT_UT_PEX: u8 = 2u8
+pub const FAST_EXTENSION_BIT: u8 = 0x04u8 // BEP 6 reserved byte 7 bit 2
 
 @derive(Copy, Eq, Show)
 pub enum WireError {
@@ -61,6 +62,85 @@ pub fn encode_compact_peers_v4(peers: [PeerAddr]) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Compact IPv6 peer endpoint shared across trackers (BEP 7), PEX (BEP 11), and DHT (BEP 32).
+@derive(Copy, Eq, Hash, Show)
+pub struct PeerAddr6 {
+    pub ip: [u8; 16],
+    pub port: u16,
+}
+
+pub fn PeerAddr6.to_ip_string(p: PeerAddr6) -> str {
+    let groups: [u16; 8] = [0u16; 8]
+    for i in 0..8 {
+        groups[i] = (p.ip[i * 2].to_u16() << 8u16) | p.ip[i * 2 + 1].to_u16()
+    }
+    // RFC 5952 longest run of consecutive zero groups (length >= 2).
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8 {
+        if groups[i] == 0u16 {
+            if cur_len == 0 {
+                cur_start = i
+            }
+            cur_len += 1
+            if cur_len > best_len && cur_len >= 2 {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(39)
+    let i: u64 = 0
+    while i < 8 {
+        if i == best_start && best_len >= 2 {
+            out.push_str("::")
+            i += best_len
+            continue
+        }
+        if i > 0 && !(best_len >= 2 && i == best_start + best_len) {
+            out.push_byte(':')
+        }
+        push_hex_u16(mut out, groups[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn PeerAddr6.to_addr_string(p: PeerAddr6) -> str {
+    "[${p.to_ip_string()}]:${p.port}"
+}
+
+pub fn decode_compact_peers_v6(data: [u8]) -> Vec<PeerAddr6> {
+    let count = data.len() / 18
+    let out: Vec<PeerAddr6> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * 18
+        let port = (data[off + 16].to_u16() << 8u16) | data[off + 17].to_u16()
+        if port > 0u16 {
+            let ip: [u8; 16] = [0u8; 16]
+            for j in 0..16 {
+                ip[j] = data[off + j]
+            }
+            out.push(PeerAddr6 { ip: ip, port: port })
+        }
+    }
+    out
+}
+
+pub fn encode_compact_peers_v6(peers: [PeerAddr6]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(peers.len() * 18)
+    for i in 0..peers.len() {
+        let p = peers[i]
+        out.push_bytes(p.ip)
+        out.push_u16_be(p.port)
+    }
+    out.into_vec()
+}
+
 /// BEP 3 68-byte peer handshake.
 @derive(Copy, Eq)
 pub struct Handshake {
@@ -90,6 +170,26 @@ pub fn Handshake.supports_extensions(h: Handshake) -> bool {
 
 pub fn Handshake.supports_dht(h: Handshake) -> bool {
     (h.reserved[7] & 0x01u8) != 0u8
+}
+
+/// Set the BEP 6 Fast Extension reserved bit (`0x04` in byte 7).
+pub fn set_fast_bit(reserved: [u8; 8]) -> [u8; 8] {
+    let out = reserved
+    out[7] = out[7] | FAST_EXTENSION_BIT
+    out
+}
+
+/// Check whether the BEP 6 Fast Extension reserved bit (`0x04` in byte 7) is set.
+pub fn supports_fast(reserved: [u8; 8]) -> bool {
+    (reserved[7] & FAST_EXTENSION_BIT) != 0u8
+}
+
+pub fn Handshake.set_fast_bit(mut h: Handshake) {
+    h.reserved[7] = h.reserved[7] | FAST_EXTENSION_BIT
+}
+
+pub fn Handshake.supports_fast(h: Handshake) -> bool {
+    (h.reserved[7] & FAST_EXTENSION_BIT) != 0u8
 }
 
 pub fn encode_handshake(h: Handshake) -> Vec<u8> {
@@ -296,6 +396,157 @@ pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError }
         _ => fail WireError.InvalidMessageId { id: id },
     }
     .Some((msg, total))
+}
+
+// ---------------------------------------------------------------------------
+// BEP 6 Fast Extension Messages
+// ---------------------------------------------------------------------------
+
+/// BEP 6 Fast Extension wire messages (IDs 13..=17).
+@derive(Copy, Eq, Show)
+pub enum FastMessage {
+    SuggestPiece { piece: u32 },
+    HaveAll,
+    HaveNone,
+    RejectRequest { index: u32, begin: u32, length: u32 },
+    AllowedFast { piece: u32 },
+}
+
+/// Unified peer wire message wrapper covering both core BEP 3/5/10 messages and BEP 6 Fast messages.
+@derive(Eq, Show)
+pub enum WireMessage {
+    Core { msg: Message },
+    Fast { msg: FastMessage },
+}
+
+pub fn encode_fast_message(msg: FastMessage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_fast_message_into(msg, mut out)
+    out.into_vec()
+}
+
+pub fn encode_fast_message_into(msg: FastMessage, mut out: std.bytes.Bytes) {
+    match msg {
+        FastMessage.SuggestPiece { piece } => {
+            out.push_u32_be(5u32)
+            out.push_byte(13u8)
+            out.push_u32_be(piece)
+        },
+        FastMessage.HaveAll => {
+            out.push_u32_be(1u32)
+            out.push_byte(14u8)
+        },
+        FastMessage.HaveNone => {
+            out.push_u32_be(1u32)
+            out.push_byte(15u8)
+        },
+        FastMessage.RejectRequest { index, begin, length } => {
+            out.push_u32_be(13u32)
+            out.push_byte(16u8)
+            out.push_u32_be(index)
+            out.push_u32_be(begin)
+            out.push_u32_be(length)
+        },
+        FastMessage.AllowedFast { piece } => {
+            out.push_u32_be(5u32)
+            out.push_byte(17u8)
+            out.push_u32_be(piece)
+        },
+    }
+}
+
+pub fn encode_wire_message(msg: WireMessage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_wire_message_into(msg, mut out)
+    out.into_vec()
+}
+
+pub fn encode_wire_message_into(msg: WireMessage, mut out: std.bytes.Bytes) {
+    match msg {
+        WireMessage.Core { msg } => encode_message_into(msg, mut out),
+        WireMessage.Fast { msg } => encode_fast_message_into(msg, mut out),
+    }
+}
+
+/// Attempt to decode a BEP 6 Fast Extension frame (message IDs 13..=17) from `buf`.
+pub fn try_decode_fast_frame(buf: [u8]) -> Option<(FastMessage, u64)> fails { WireError } {
+    if buf.len() < 4 {
+        return .None
+    }
+    let frame_len = read_u32_be(buf, 0)
+    if frame_len > MAX_FRAME_LEN {
+        fail WireError.FrameTooLarge { len: frame_len }
+    }
+    let total = 4 + frame_len.to_u64()
+    if buf.len() < total {
+        return .None
+    }
+    if frame_len == 0u32 {
+        fail WireError.InvalidPayload
+    }
+    let id = buf[4]
+    let payload = buf[5..total]
+    let msg = decode_fast_payload(id, payload)?
+    .Some((msg, total))
+}
+
+/// Attempt to decode any BEP 3/5/6/10 peer wire frame from `buf`.
+pub fn try_decode_frame_v2(buf: [u8]) -> Option<(WireMessage, u64)> fails { WireError } {
+    if buf.len() < 4 {
+        return .None
+    }
+    let frame_len = read_u32_be(buf, 0)
+    if frame_len > MAX_FRAME_LEN {
+        fail WireError.FrameTooLarge { len: frame_len }
+    }
+    let total = 4 + frame_len.to_u64()
+    if buf.len() < total {
+        return .None
+    }
+    if frame_len == 0u32 {
+        return .Some((WireMessage.Core { msg: Message.KeepAlive }, 4))
+    }
+    let id = buf[4]
+    if id >= 13u8 && id <= 17u8 {
+        let payload = buf[5..total]
+        let fast = decode_fast_payload(id, payload)?
+        return .Some((WireMessage.Fast { msg: fast }, total))
+    }
+    if try_decode_frame(buf)? is .Some((core_msg, consumed)) {
+        .Some((WireMessage.Core { msg: core_msg }, consumed))
+    } else {
+        .None
+    }
+}
+
+priv fn decode_fast_payload(id: u8, payload: [u8]) -> FastMessage fails { WireError } {
+    match id {
+        13u8 => {
+            if payload.len() != 4 { fail WireError.InvalidPayload }
+            FastMessage.SuggestPiece { piece: read_u32_be(payload, 0) }
+        },
+        14u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            FastMessage.HaveAll
+        },
+        15u8 => {
+            if payload.len() != 0 { fail WireError.InvalidPayload }
+            FastMessage.HaveNone
+        },
+        16u8 => {
+            if payload.len() != 12 { fail WireError.InvalidPayload }
+            FastMessage.RejectRequest {
+                index: read_u32_be(payload, 0),
+                begin: read_u32_be(payload, 4),
+                length: read_u32_be(payload, 8),
+            }
+        },
+        17u8 => {
+            if payload.len() != 4 { fail WireError.InvalidPayload }
+            FastMessage.AllowedFast { piece: read_u32_be(payload, 0) }
+        },
+        _ => fail WireError.InvalidMessageId { id: id },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -568,8 +819,145 @@ pub fn MetadataAssembler.finish(a: MetadataAssembler) -> Vec<u8> fails { WireErr
 }
 
 // ---------------------------------------------------------------------------
-// BEP 11 Peer Exchange (ut_pex)
+// BEP 11 Peer Exchange (ut_pex) — IPv4 + IPv6
 // ---------------------------------------------------------------------------
+
+/// Full BEP 11 Peer Exchange payload supporting IPv4 (`added`/`added.f`/`dropped`)
+/// and IPv6 (`added6`/`added6.f`/`dropped6`).
+@derive(Eq, Show)
+pub struct PexData {
+    pub added: Vec<PeerAddr> = [],
+    pub added_flags: Vec<u8> = [],
+    pub dropped: Vec<PeerAddr> = [],
+    pub added6: Vec<PeerAddr6> = [],
+    pub added6_flags: Vec<u8> = [],
+    pub dropped6: Vec<PeerAddr6> = [],
+}
+
+pub fn PexData.new() -> PexData {
+    PexData {}
+}
+
+pub fn encode_pex_data(pex: PexData) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    if pex.added.len() > 0 {
+        let compact4 = encode_compact_peers_v4(pex.added)
+        let flags4 = normalize_pex_flags(pex.added_flags, pex.added.len())
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added"),
+            value: bitblood_proto.bencode.Value.from_bytes(move compact4),
+        })
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added.f"),
+            value: bitblood_proto.bencode.Value.from_bytes(move flags4),
+        })
+    }
+    if pex.dropped.len() > 0 {
+        let dropped4 = encode_compact_peers_v4(pex.dropped)
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("dropped"),
+            value: bitblood_proto.bencode.Value.from_bytes(move dropped4),
+        })
+    }
+    if pex.added6.len() > 0 {
+        let compact6 = encode_compact_peers_v6(pex.added6)
+        let flags6 = normalize_pex_flags(pex.added6_flags, pex.added6.len())
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added6"),
+            value: bitblood_proto.bencode.Value.from_bytes(move compact6),
+        })
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("added6.f"),
+            value: bitblood_proto.bencode.Value.from_bytes(move flags6),
+        })
+    }
+    if pex.dropped6.len() > 0 {
+        let dropped6 = encode_compact_peers_v6(pex.dropped6)
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("dropped6"),
+            value: bitblood_proto.bencode.Value.from_bytes(move dropped6),
+        })
+    }
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+pub fn decode_pex_data(payload: [u8]) -> PexData fails { WireError } {
+    let val = try {
+        bitblood_proto.bencode.decode(payload)?
+    } catch {
+        _ => fail WireError.InvalidPayload,
+    }
+    match val {
+        bitblood_proto.bencode.Value.Dict { .. } => (),
+        _ => fail WireError.InvalidPayload,
+    }
+
+    let added: Vec<PeerAddr> = []
+    let added_flags: Vec<u8> = []
+    if val.dict_get_bytes("added") is .Some(raw4) {
+        let raw_flags = val.dict_get_bytes("added.f") ?? []
+        let count = raw4.len() / 6
+        for i in 0..count {
+            let off = i * 6
+            let port = (raw4[off + 4].to_u16() << 8u16) | raw4[off + 5].to_u16()
+            if port > 0u16 {
+                added.push(PeerAddr {
+                    ip: [raw4[off], raw4[off + 1], raw4[off + 2], raw4[off + 3]],
+                    port: port,
+                })
+                if i < raw_flags.len() {
+                    added_flags.push(raw_flags[i])
+                } else if raw_flags.len() > 0 {
+                    added_flags.push(0u8)
+                }
+            }
+        }
+    }
+
+    let dropped: Vec<PeerAddr> = if val.dict_get_bytes("dropped") is .Some(raw_d4) {
+        decode_compact_peers_v4(raw_d4)
+    } else {
+        []
+    }
+
+    let added6: Vec<PeerAddr6> = []
+    let added6_flags: Vec<u8> = []
+    if val.dict_get_bytes("added6") is .Some(raw6) {
+        let raw_flags6 = val.dict_get_bytes("added6.f") ?? []
+        let count = raw6.len() / 18
+        for i in 0..count {
+            let off = i * 18
+            let port = (raw6[off + 16].to_u16() << 8u16) | raw6[off + 17].to_u16()
+            if port > 0u16 {
+                let ip: [u8; 16] = [0u8; 16]
+                for j in 0..16 {
+                    ip[j] = raw6[off + j]
+                }
+                added6.push(PeerAddr6 { ip: ip, port: port })
+                if i < raw_flags6.len() {
+                    added6_flags.push(raw_flags6[i])
+                } else if raw_flags6.len() > 0 {
+                    added6_flags.push(0u8)
+                }
+            }
+        }
+    }
+
+    let dropped6: Vec<PeerAddr6> = if val.dict_get_bytes("dropped6") is .Some(raw_d6) {
+        decode_compact_peers_v6(raw_d6)
+    } else {
+        []
+    }
+
+    PexData {
+        added: move added,
+        added_flags: move added_flags,
+        dropped: move dropped,
+        added6: move added6,
+        added6_flags: move added6_flags,
+        dropped6: move dropped6,
+    }
+}
 
 pub fn encode_pex(added: [PeerAddr]) -> Vec<u8> {
     let compact = encode_compact_peers_v4(added)
@@ -588,15 +976,36 @@ pub fn encode_pex(added: [PeerAddr]) -> Vec<u8> {
 }
 
 pub fn decode_pex(payload: [u8]) -> Vec<PeerAddr> fails { WireError } {
-    let val = try {
-        bitblood_proto.bencode.decode(payload)?
-    } catch {
-        _ => fail WireError.InvalidPayload,
+    let pex = decode_pex_data(payload)?
+    pex.added
+}
+
+priv fn normalize_pex_flags(flags: [u8], peer_count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(peer_count)
+    for i in 0..peer_count {
+        if i < flags.len() {
+            out.push(flags[i])
+        } else {
+            out.push(0u8)
+        }
     }
-    if val.dict_get_bytes("added") is .Some(raw) {
-        decode_compact_peers_v4(raw)
-    } else {
-        []
+    out
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    for shift_idx in 0..4 {
+        let shift = ((3 - shift_idx) * 4).to_u16()
+        let nib = ((v >> shift) & 0x0Fu16).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            let ch = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+            out.push_byte(ch)
+        }
     }
 }
 

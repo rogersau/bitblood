@@ -1,0 +1,174 @@
+namespace bitblood_proto.utp_tests
+
+test "BEP 29 uTP v1 20-byte header encode/decode for all packet types" {
+    let types: Vec<bitblood_proto.utp.PacketType> = [
+        bitblood_proto.utp.PacketType.Data,
+        bitblood_proto.utp.PacketType.Fin,
+        bitblood_proto.utp.PacketType.State,
+        bitblood_proto.utp.PacketType.Reset,
+        bitblood_proto.utp.PacketType.Syn,
+    ]
+    for i in 0..types.len() {
+        let hdr = bitblood_proto.utp.UtpHeader {
+            packet_type: types[i],
+            version: bitblood_proto.utp.UTP_VERSION,
+            extension: bitblood_proto.utp.EXT_NONE,
+            connection_id: (0x1234 + i).to_u16(),
+            timestamp_us: 0x11223344u32,
+            timestamp_diff_us: 0x00001234u32,
+            wnd_size: 1048576u32,
+            seq_nr: (100 + i).to_u16(),
+            ack_nr: (99 + i).to_u16(),
+        }
+        let raw = bitblood_proto.utp.encode_header(hdr)
+        assert raw.len() == bitblood_proto.utp.UTP_HEADER_LEN
+        // Byte 0 is (type << 4) | version (1).
+        assert raw[0] == ((types[i].to_u8() << 4u8) | 1u8)
+        let dec = bitblood_proto.utp.decode_header(raw)?
+        assert dec == hdr
+    }
+
+    // Wrapping u32 timestamp difference.
+    assert bitblood_proto.utp.timestamp_diff_us(1000u32, 400u32) == 600u32
+    assert bitblood_proto.utp.timestamp_diff_us(50u32, 0xFFFFFFF0u32) == 66u32
+}
+
+test "BEP 29 uTP extension chain, SACK bitmask roundtrip, and wraparound" {
+    // SACK bitmask with u16 sequence wraparound:
+    // ack_nr = 65534 -> ack_nr + 1 = 65535 (missing), ack_nr + 2 = 0 (bit 0),
+    // ack_nr + 3 = 1 (bit 1), ack_nr + 10 = 8 (bit 8 -> byte 1 bit 0), ack_nr + 35 = 33 (bit 33 -> byte 4 bit 1).
+    let ack_nr: u16 = 65534u16
+    let received: Vec<u16> = [65534u16, 65535u16, 0u16, 1u16, 8u16, 33u16]
+    let mask = bitblood_proto.utp.encode_sack_bitmask(ack_nr, received)
+    // Bit 33 requires 5 bytes -> padded up to multiple of 4 = 8 bytes.
+    assert mask.len() == 8
+    assert mask[0] == 0x03u8 // bits 0 and 1 (seq 0, seq 1)
+    assert mask[1] == 0x01u8 // bit 8 (seq 8)
+    assert mask[4] == 0x02u8 // bit 33 (seq 33)
+
+    assert !bitblood_proto.utp.sack_is_acked(ack_nr, mask, 65535u16)
+    assert bitblood_proto.utp.sack_is_acked(ack_nr, mask, 0u16)
+    assert bitblood_proto.utp.sack_is_acked(ack_nr, mask, 1u16)
+    assert !bitblood_proto.utp.sack_is_acked(ack_nr, mask, 2u16)
+    assert bitblood_proto.utp.sack_is_acked(ack_nr, mask, 8u16)
+    assert bitblood_proto.utp.sack_is_acked(ack_nr, mask, 33u16)
+
+    let decoded_seqs = bitblood_proto.utp.decode_sack_bitmask(ack_nr, mask)?
+    assert decoded_seqs == [0u16, 1u16, 8u16, 33u16]
+
+    // Full packet with SACK + forward-compatible custom extension + payload.
+    let pkt = bitblood_proto.utp.UtpPacket {
+        header: bitblood_proto.utp.UtpHeader {
+            packet_type: bitblood_proto.utp.PacketType.State,
+            connection_id: 4242u16,
+            timestamp_us: 500000u32,
+            timestamp_diff_us: 12000u32,
+            wnd_size: 65536u32,
+            seq_nr: 10u16,
+            ack_nr: ack_nr,
+        },
+        sack: .Some(mask.clone()),
+        extensions: [
+            bitblood_proto.utp.UtpExtension { ext_type: 9u8, data: [0xCAu8, 0xFEu8] },
+        ],
+        payload: std.bytes.of_str("utp-data"),
+    }
+    let wire = bitblood_proto.utp.encode_packet(pkt)?
+    // 20 (hdr) + (2 + 8) (SACK) + (2 + 2) (ext 9) + 8 (payload) = 42 bytes.
+    assert wire.len() == 42
+    assert wire[1] == bitblood_proto.utp.EXT_SACK
+
+    let dec = bitblood_proto.utp.decode_packet(wire)?
+    assert dec.header.packet_type == bitblood_proto.utp.PacketType.State
+    assert dec.header.connection_id == 4242u16
+    assert dec.header.ack_nr == ack_nr
+    assert dec.sack == .Some(mask)
+    assert dec.extensions.len() == 1
+    assert dec.extensions[0].ext_type == 9u8
+    assert dec.extensions[0].data == [0xCAu8, 0xFEu8]
+    assert dec.payload == std.bytes.of_str("utp-data")
+}
+
+test "BEP 29 uTP rejects malformed headers, versions, SACK lengths, and truncated extensions" {
+    // Packet shorter than 20 bytes.
+    assert (try bitblood_proto.utp.decode_packet([0u8; 19]))
+        == .Err(bitblood_proto.utp.UtpError.PacketTooShort { len: 19 })
+
+    // Unsupported version (v2).
+    let bad_ver: Vec<u8> = Vec.filled(20, 0u8)
+    bad_ver[0] = 0x02u8
+    assert (try bitblood_proto.utp.decode_packet(bad_ver))
+        == .Err(bitblood_proto.utp.UtpError.UnsupportedVersion { version: 2u8 })
+
+    // Invalid packet type (5).
+    let bad_type: Vec<u8> = Vec.filled(20, 0u8)
+    bad_type[0] = 0x51u8
+    assert (try bitblood_proto.utp.decode_packet(bad_type))
+        == .Err(bitblood_proto.utp.UtpError.InvalidPacketType { raw_type: 5u8 })
+
+    // Truncated extension header.
+    let trunc_ext: Vec<u8> = Vec.filled(21, 0u8)
+    trunc_ext[0] = 0x21u8 // ST_STATE v1
+    trunc_ext[1] = bitblood_proto.utp.EXT_SACK
+    assert (try bitblood_proto.utp.decode_packet(trunc_ext))
+        == .Err(bitblood_proto.utp.UtpError.TruncatedExtension)
+
+    // Invalid SACK length (3 bytes, not a multiple of 4).
+    let bad_sack: Vec<u8> = Vec.filled(25, 0u8)
+    bad_sack[0] = 0x21u8
+    bad_sack[1] = bitblood_proto.utp.EXT_SACK
+    bad_sack[20] = 0u8 // next = none
+    bad_sack[21] = 3u8 // len = 3 (invalid)
+    assert (try bitblood_proto.utp.decode_packet(bad_sack))
+        == .Err(bitblood_proto.utp.UtpError.InvalidSackLength { len: 3 })
+}
+
+test "LEDBAT delay-based congestion controller adjusts cwnd, expires base-delay window, and halves on loss" {
+    let ctrl = bitblood_proto.utp.LedbatController.new(6000u32, 262144u32)
+    assert ctrl.target_delay_us == 100000u32
+    assert ctrl.cwnd == 6000u32
+
+    // Low queuing delay (base = 20ms, observed = 30ms -> queuing = 10ms < 100ms target): cwnd grows.
+    let c1 = ctrl.on_ack(1500u32, 6000u32, 20000u32, 1000)
+    assert ctrl.base_delay_us() == .Some(20000u32)
+    assert c1 > 6000u32
+    let c2 = ctrl.on_ack(3000u32, 6000u32, 30000u32, 1050)
+    assert c2 > c1
+
+    // Exact target delay (base = 20ms, observed = 120ms -> queuing = 100ms == target): cwnd unchanged.
+    let before_eq = ctrl.cwnd
+    let c_eq = ctrl.on_ack(1500u32, 6000u32, 120000u32, 1100)
+    assert c_eq == before_eq
+
+    // High queuing delay (base = 20ms, observed = 180ms -> queuing = 160ms > 100ms target): cwnd shrinks.
+    let c_shrink = ctrl.on_ack(3000u32, 6000u32, 180000u32, 1150)
+    assert c_shrink < before_eq
+
+    // Packet loss halves cwnd (bounded below by min_cwnd).
+    ctrl.cwnd = 16000u32
+    assert ctrl.on_packet_loss() == 8000u32
+    assert ctrl.on_packet_loss() == 4000u32
+    assert ctrl.on_packet_loss() == 2000u32
+    assert ctrl.on_packet_loss() == ctrl.min_cwnd
+
+    // Timeout drops cwnd directly to min_cwnd.
+    ctrl.cwnd = 32000u32
+    assert ctrl.on_timeout() == ctrl.min_cwnd
+
+    // Sliding base-delay window expires old minimum after > 10 slots (10 minutes).
+    let base_ctrl = bitblood_proto.utp.LedbatController.new(6000u32, 262144u32)
+    base_ctrl.record_delay(15000u32, 0)
+    assert base_ctrl.base_delay_us() == .Some(15000u32)
+    // 5 minutes later, 15ms sample is still in the 10-minute window.
+    base_ctrl.record_delay(40000u32, 5 * 60000)
+    assert base_ctrl.base_delay_us() == .Some(15000u32)
+    // 11 minutes later (slot 0 expired), base delay advances to 40ms.
+    base_ctrl.record_delay(45000u32, 11 * 60000)
+    assert base_ctrl.base_delay_us() == .Some(40000u32)
+
+    // RTT / RTO smoothing sanity.
+    base_ctrl.update_rtt(80000u32)
+    base_ctrl.update_rtt(100000u32)
+    assert base_ctrl.srtt_us > 80000u32 && base_ctrl.srtt_us < 100000u32
+    assert base_ctrl.rto_ms() >= 500u32
+}
