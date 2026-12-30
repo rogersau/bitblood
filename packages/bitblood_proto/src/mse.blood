@@ -1,0 +1,800 @@
+namespace bitblood_proto.mse
+
+// BEP 8 Message Stream Encryption / Protocol Encryption (MSE/PE).
+// Pure zero-capability Blood implementation (`caps: []`).
+
+pub const DH_BYTES: u64 = 96
+pub const DH_GENERATOR: u8 = 2u8
+pub const RC4_DISCARD_LEN: u64 = 1024
+pub const CRYPTO_PLAINTEXT: u32 = 0x01u32
+pub const CRYPTO_RC4: u32 = 0x02u32
+pub const MAX_PAD_LEN: u64 = 512
+pub const MAX_IA_LEN: u64 = 65535
+pub const VC_LEN: u64 = 8
+
+/// BEP 8 768-bit safe prime `P` in uppercase hex.
+pub const DH_PRIME_HEX: str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A63A36210000000000090563"
+
+// (-P[0]^{-1}) mod 2^32 for Montgomery CIOS reduction.
+priv const MONT_N0_PRIME: u64 = 0x95075BB5u64
+
+@derive(Copy, Eq, Show)
+pub enum MseError {
+    ShortBuffer,
+    InvalidPublicKey,
+    PadTooLarge { len: u64 },
+    InitialPayloadTooLarge { len: u64 },
+    SyncNotFound,
+    UnknownInfoHash,
+    InvalidVerificationConstant,
+    UnsupportedCrypto { offered: u32 },
+    PolicyViolation { selected: u32 },
+    InvalidCryptoSelect { selected: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum EncryptionPolicy {
+    Tolerated,
+    Preferred,
+    Required,
+}
+
+/// Bitmask of crypto methods advertised in `crypto_provide` for this policy.
+pub fn EncryptionPolicy.crypto_provide(p: EncryptionPolicy) -> u32 {
+    match p {
+        EncryptionPolicy.Tolerated => CRYPTO_PLAINTEXT | CRYPTO_RC4,
+        EncryptionPolicy.Preferred => CRYPTO_PLAINTEXT | CRYPTO_RC4,
+        EncryptionPolicy.Required => CRYPTO_RC4,
+    }
+}
+
+/// Choose a single `crypto_select` method from `offered` according to `policy`.
+pub fn EncryptionPolicy.select_crypto(p: EncryptionPolicy, offered: u32) -> u32 fails { MseError } {
+    match p {
+        EncryptionPolicy.Required => {
+            if (offered & CRYPTO_RC4) != 0u32 {
+                CRYPTO_RC4
+            } else {
+                fail MseError.UnsupportedCrypto { offered: offered }
+            }
+        },
+        EncryptionPolicy.Preferred => {
+            if (offered & CRYPTO_RC4) != 0u32 {
+                CRYPTO_RC4
+            } else if (offered & CRYPTO_PLAINTEXT) != 0u32 {
+                CRYPTO_PLAINTEXT
+            } else {
+                fail MseError.UnsupportedCrypto { offered: offered }
+            }
+        },
+        EncryptionPolicy.Tolerated => {
+            if (offered & CRYPTO_PLAINTEXT) != 0u32 {
+                CRYPTO_PLAINTEXT
+            } else if (offered & CRYPTO_RC4) != 0u32 {
+                CRYPTO_RC4
+            } else {
+                fail MseError.UnsupportedCrypto { offered: offered }
+            }
+        },
+    }
+}
+
+/// Verify that a responder's `crypto_select` choice is permitted by `policy`.
+pub fn EncryptionPolicy.accepts(p: EncryptionPolicy, selected: u32) -> bool {
+    if selected != CRYPTO_PLAINTEXT && selected != CRYPTO_RC4 {
+        return false
+    }
+    match p {
+        EncryptionPolicy.Required => selected == CRYPTO_RC4,
+        EncryptionPolicy.Preferred => true,
+        EncryptionPolicy.Tolerated => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 768-bit Diffie-Hellman (Big-Endian 96-byte Unsigned Integers, mod BEP 8 P)
+// ---------------------------------------------------------------------------
+
+/// Return the BEP 8 768-bit prime `P` as 96 big-endian bytes.
+pub fn dh_prime_bytes() -> [u8; 96] {
+    limbs_to_be96(bep8_prime_limbs())
+}
+
+/// Compute `base^exp mod P` where `base` is a 96-byte big-endian integer and
+/// `exp` is an arbitrary-length big-endian unsigned exponent.
+pub fn modexp_p(base: [u8; 96], exp: [u8]) -> [u8; 96] {
+    let p = bep8_prime_limbs()
+    let base_limbs = be96_to_limbs(base)
+    if limbs_gte(base_limbs, p) {
+        base_limbs = limbs_sub(base_limbs, p)
+    }
+    let r = r_mod_p(p)
+    let r2 = r2_mod_p(p, r)
+
+    // Convert 1 and base into Montgomery domain.
+    let acc = r
+    let base_m = mont_mul(base_limbs, r2, p)
+
+    // Square-and-multiply from MSB to LSB of `exp`.
+    for byte_idx in 0..exp.len() {
+        let b = exp[byte_idx]
+        for bit_offset in 0..8 {
+            acc = mont_mul(acc, acc, p)
+            let shift = (7 - bit_offset).to_u8()
+            if ((b >> shift) & 1u8) != 0u8 {
+                acc = mont_mul(acc, base_m, p)
+            }
+        }
+    }
+
+    // Convert out of Montgomery domain by multiplying by 1.
+    let one: [u32; 24] = [0u32; 24]
+    one[0] = 1u32
+    let out_limbs = mont_mul(acc, one, p)
+    limbs_to_be96(out_limbs)
+}
+
+/// Compute BEP 8 DH public key `2^private_key mod P`.
+pub fn dh_public_key(private_key: [u8]) -> [u8; 96] {
+    let g: [u8; 96] = [0u8; 96]
+    g[95] = DH_GENERATOR
+    modexp_p(g, private_key)
+}
+
+/// Validate a peer's 96-byte DH public key (must satisfy `1 < pub_key < P - 1`).
+pub fn validate_public_key(peer_public: [u8; 96]) -> bool {
+    let p = bep8_prime_limbs()
+    let y = be96_to_limbs(peer_public)
+    if limbs_gte(y, p) {
+        return false
+    }
+    // Reject 0 and 1.
+    let one: [u32; 24] = [0u32; 24]
+    one[0] = 1u32
+    if !limbs_gt(y, one) {
+        return false
+    }
+    // Reject P - 1 (small subgroup of order 2).
+    let p_minus_one = limbs_sub(p, one)
+    if limbs_gte(y, p_minus_one) {
+        return false
+    }
+    true
+}
+
+/// Compute BEP 8 DH shared secret `peer_public^private_key mod P`.
+pub fn dh_shared_secret(peer_public: [u8; 96], private_key: [u8]) -> [u8; 96] fails { MseError } {
+    if !validate_public_key(peer_public) {
+        fail MseError.InvalidPublicKey
+    }
+    modexp_p(peer_public, private_key)
+}
+
+// ---------------------------------------------------------------------------
+// BEP 8 SHA-1 Key Derivation
+// ---------------------------------------------------------------------------
+
+/// `HASH("req1" || S)`
+pub fn derive_req1(shared_secret: [u8; 96]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(4 + DH_BYTES)
+    buf.push_str("req1")
+    buf.push_bytes(shared_secret)
+    std.crypto.sha1(buf.into_vec())
+}
+
+/// `HASH("req2" || SKEY)`
+pub fn derive_req2(info_hash: [u8; 20]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(4 + 20)
+    buf.push_str("req2")
+    buf.push_bytes(info_hash)
+    std.crypto.sha1(buf.into_vec())
+}
+
+/// `HASH("req3" || S)`
+pub fn derive_req3(shared_secret: [u8; 96]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(4 + DH_BYTES)
+    buf.push_str("req3")
+    buf.push_bytes(shared_secret)
+    std.crypto.sha1(buf.into_vec())
+}
+
+/// `HASH("req2" || SKEY) XOR HASH("req3" || S)`
+pub fn derive_req2_xor_req3(info_hash: [u8; 20], shared_secret: [u8; 96]) -> [u8; 20] {
+    xor20(derive_req2(info_hash), derive_req3(shared_secret))
+}
+
+/// `HASH("keyA" || S || SKEY)` (initiator encrypt / responder decrypt).
+pub fn derive_key_a(shared_secret: [u8; 96], info_hash: [u8; 20]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(4 + DH_BYTES + 20)
+    buf.push_str("keyA")
+    buf.push_bytes(shared_secret)
+    buf.push_bytes(info_hash)
+    std.crypto.sha1(buf.into_vec())
+}
+
+/// `HASH("keyB" || S || SKEY)` (responder encrypt / initiator decrypt).
+pub fn derive_key_b(shared_secret: [u8; 96], info_hash: [u8; 20]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(4 + DH_BYTES + 20)
+    buf.push_str("keyB")
+    buf.push_bytes(shared_secret)
+    buf.push_bytes(info_hash)
+    std.crypto.sha1(buf.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// RC4 Stream Cipher (with BEP 8 1024-byte initial discard)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Rc4State {
+    s: [u8; 256],
+    i: u8,
+    j: u8,
+}
+
+/// Initialize raw RC4 state using the standard Key-Scheduling Algorithm (KSA).
+pub fn Rc4State.new_raw(key: [u8]) -> Rc4State {
+    let s: [u8; 256] = [0u8; 256]
+    for idx in 0..256 {
+        s[idx] = idx.to_u8()
+    }
+    if key.len() > 0 {
+        let j: u64 = 0
+        for idx in 0..256 {
+            j = (j + s[idx].to_u64() + key[idx % key.len()].to_u64()) & 0xFFu64
+            let tmp = s[idx]
+            s[idx] = s[j]
+            s[j] = tmp
+        }
+    }
+    Rc4State { s: s, i: 0u8, j: 0u8 }
+}
+
+/// Initialize RC4 state for BEP 8 MSE/PE, discarding the first 1024 keystream bytes.
+pub fn Rc4State.new_mse(key: [u8]) -> Rc4State {
+    let st = Rc4State.new_raw(key)
+    st.discard(RC4_DISCARD_LEN)
+    st
+}
+
+/// Advance the RC4 PRGA and discard `count` keystream bytes.
+pub fn Rc4State.discard(mut st: Rc4State, count: u64) {
+    for _ in 0..count {
+        let _ = st.next_byte()
+    }
+}
+
+/// Produce one keystream byte from the RC4 PRGA.
+pub fn Rc4State.next_byte(mut st: Rc4State) -> u8 {
+    let i = (st.i.to_u64() + 1) & 0xFFu64
+    let j = (st.j.to_u64() + st.s[i].to_u64()) & 0xFFu64
+    let tmp = st.s[i]
+    st.s[i] = st.s[j]
+    st.s[j] = tmp
+    st.i = i.to_u8()
+    st.j = j.to_u8()
+    let k_idx = (st.s[i].to_u64() + st.s[j].to_u64()) & 0xFFu64
+    st.s[k_idx]
+}
+
+/// XOR `data` with the RC4 keystream and return the transformed bytes.
+pub fn Rc4State.apply(mut st: Rc4State, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for idx in 0..data.len() {
+        out.push(data[idx] ^ st.next_byte())
+    }
+    out
+}
+
+/// Active MSE stream cipher pair for post-handshake payload encryption/decryption.
+@derive(Copy, Eq)
+pub struct MseCipher {
+    pub crypto_mode: u32,
+    encrypt: Rc4State,
+    decrypt: Rc4State,
+}
+
+pub fn MseCipher.new(crypto_mode: u32, encrypt: Rc4State, decrypt: Rc4State) -> MseCipher {
+    MseCipher {
+        crypto_mode: crypto_mode,
+        encrypt: encrypt,
+        decrypt: decrypt,
+    }
+}
+
+pub fn MseCipher.is_encrypted(c: MseCipher) -> bool {
+    c.crypto_mode == CRYPTO_RC4
+}
+
+pub fn MseCipher.encrypt_bytes(mut c: MseCipher, data: [u8]) -> Vec<u8> {
+    if c.crypto_mode == CRYPTO_RC4 {
+        c.encrypt.apply(data)
+    } else {
+        data.to_vec()
+    }
+}
+
+pub fn MseCipher.decrypt_bytes(mut c: MseCipher, data: [u8]) -> Vec<u8> {
+    if c.crypto_mode == CRYPTO_RC4 {
+        c.decrypt.apply(data)
+    } else {
+        data.to_vec()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEP 8 Handshake Message Builders & Parsers
+// ---------------------------------------------------------------------------
+
+/// Step 1 / Step 2: Build `Pubkey (96B) || Pad` with `pad.len() <= 512`.
+pub fn build_pubkey_message(pubkey: [u8; 96], pad: [u8]) -> Vec<u8> fails { MseError } {
+    if pad.len() > MAX_PAD_LEN {
+        fail MseError.PadTooLarge { len: pad.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(DH_BYTES + pad.len())
+    out.push_bytes(pubkey)
+    out.push_bytes(pad)
+    out.into_vec()
+}
+
+/// Extract the leading 96-byte DH public key from an incoming Step 1 or Step 2 buffer.
+pub fn parse_pubkey_message(raw: [u8]) -> [u8; 96] fails { MseError } {
+    if raw.len() < DH_BYTES {
+        fail MseError.ShortBuffer
+    }
+    let pk: [u8; 96] = [0u8; 96]
+    for i in 0..DH_BYTES {
+        pk[i] = raw[i]
+    }
+    if !validate_public_key(pk) {
+        fail MseError.InvalidPublicKey
+    }
+    pk
+}
+
+/// Output of `build_initiator_handshake` (Step 3).
+pub struct InitiatorHandshakeOutput {
+    pub message: Vec<u8>,
+    pub enc_a: Rc4State,
+    pub dec_b: Rc4State,
+}
+
+/// Step 3 (Initiator -> Responder):
+/// Builds `HASH('req1', S) || (HASH('req2', SKEY) XOR HASH('req3', S)) || ENCRYPT_A(VC || crypto_provide || len(PadC) || PadC || len(IA) || IA)`.
+pub fn build_initiator_handshake(
+    shared_secret: [u8; 96],
+    info_hash: [u8; 20],
+    crypto_provide: u32,
+    pad_c: [u8],
+    initial_payload: [u8],
+) -> InitiatorHandshakeOutput fails { MseError } {
+    if pad_c.len() > MAX_PAD_LEN {
+        fail MseError.PadTooLarge { len: pad_c.len() }
+    }
+    if initial_payload.len() > MAX_IA_LEN {
+        fail MseError.InitialPayloadTooLarge { len: initial_payload.len() }
+    }
+    if (crypto_provide & (CRYPTO_PLAINTEXT | CRYPTO_RC4)) == 0u32 {
+        fail MseError.UnsupportedCrypto { offered: crypto_provide }
+    }
+
+    let req1 = derive_req1(shared_secret)
+    let req2_xor_req3 = derive_req2_xor_req3(info_hash, shared_secret)
+    let enc_a = Rc4State.new_mse(derive_key_a(shared_secret, info_hash))
+    let dec_b = Rc4State.new_mse(derive_key_b(shared_secret, info_hash))
+
+    let plain = std.bytes.Bytes.with_capacity(VC_LEN + 4 + 2 + pad_c.len() + 2 + initial_payload.len())
+    plain.push_bytes([0u8; 8])
+    plain.push_u32_be(crypto_provide)
+    plain.push_u16_be(pad_c.len().to_u16())
+    plain.push_bytes(pad_c)
+    plain.push_u16_be(initial_payload.len().to_u16())
+    plain.push_bytes(initial_payload)
+
+    let encrypted = enc_a.apply(plain.into_vec())
+    let out = std.bytes.Bytes.with_capacity(40 + encrypted.len())
+    out.push_bytes(req1)
+    out.push_bytes(req2_xor_req3)
+    out.push_bytes(encrypted)
+
+    InitiatorHandshakeOutput {
+        message: out.into_vec(),
+        enc_a: enc_a,
+        dec_b: dec_b,
+    }
+}
+
+/// Output of `parse_initiator_handshake` (Responder side, Step 3).
+pub struct ResponderStep3Result {
+    pub info_hash: [u8; 20],
+    pub crypto_provide: u32,
+    pub crypto_select: u32,
+    pub initial_payload: Vec<u8>,
+    pub bytes_consumed: u64,
+    pub enc_b: Rc4State,
+    pub dec_a: Rc4State,
+}
+
+/// Step 3 Parser (Responder side):
+/// Given `stream` starting immediately after Initiator's 96-byte `PubA` (so it may begin with
+/// 0..=512 bytes of `PadA`), locates `HASH('req1', S)`, authenticates `info_hash` against
+/// `known_info_hashes`, decrypts & verifies `VC`, extracts `IA`, and selects crypto per `policy`.
+pub fn parse_initiator_handshake(
+    stream: [u8],
+    shared_secret: [u8; 96],
+    known_info_hashes: [[u8; 20]],
+    policy: EncryptionPolicy,
+) -> ResponderStep3Result fails { MseError } {
+    let want_req1 = derive_req1(shared_secret)
+    let sync_opt = find_bounded(stream, want_req1, MAX_PAD_LEN)
+    let .Some(sync_pos) = sync_opt else {
+        if stream.len() < 20 {
+            fail MseError.ShortBuffer
+        }
+        fail MseError.SyncNotFound
+    }
+
+    // Need at least: req1(20) + req2^req3(20) + VC(8) + crypto_provide(4) + padC_len(2) = 54 bytes.
+    let header_end = sync_pos + 54
+    if stream.len() < header_end {
+        fail MseError.ShortBuffer
+    }
+
+    let req2_xor_req3: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        req2_xor_req3[i] = stream[sync_pos + 20 + i]
+    }
+    let req3 = derive_req3(shared_secret)
+    let got_req2 = xor20(req2_xor_req3, req3)
+
+    let matched_opt: Option<[u8; 20]> = .None
+    for i in 0..known_info_hashes.len() {
+        let candidate = known_info_hashes[i]
+        let expected_req2 = derive_req2(candidate)
+        if std.crypto.ct_eq(got_req2, expected_req2) {
+            matched_opt = .Some(candidate)
+            break
+        }
+    }
+    let .Some(info_hash) = matched_opt else {
+        fail MseError.UnknownInfoHash
+    }
+
+    let dec_a = Rc4State.new_mse(derive_key_a(shared_secret, info_hash))
+    let enc_b = Rc4State.new_mse(derive_key_b(shared_secret, info_hash))
+
+    // Decrypt VC(8) + crypto_provide(4) + padC_len(2).
+    let enc_start = sync_pos + 40
+    let fixed_dec = dec_a.apply(stream[enc_start..(enc_start + 14)])
+    let zero_vc: [u8; 8] = [0u8; 8]
+    if !std.crypto.ct_eq(fixed_dec[0..8], zero_vc) {
+        fail MseError.InvalidVerificationConstant
+    }
+    let crypto_provide = read_u32_be(fixed_dec, 8)
+    let pad_c_len = read_u16_be(fixed_dec, 12).to_u64()
+    if pad_c_len > MAX_PAD_LEN {
+        fail MseError.PadTooLarge { len: pad_c_len }
+    }
+
+    let pad_c_start = enc_start + 14
+    let ia_len_start = pad_c_start + pad_c_len
+    if stream.len() < ia_len_start + 2 {
+        fail MseError.ShortBuffer
+    }
+    // Decrypt and discard PadC, then decrypt len(IA).
+    let _ = dec_a.apply(stream[pad_c_start..ia_len_start])
+    let ia_len_dec = dec_a.apply(stream[ia_len_start..(ia_len_start + 2)])
+    let ia_len = read_u16_be(ia_len_dec, 0).to_u64()
+
+    let ia_start = ia_len_start + 2
+    let ia_end = ia_start + ia_len
+    if stream.len() < ia_end {
+        fail MseError.ShortBuffer
+    }
+    let initial_payload = dec_a.apply(stream[ia_start..ia_end])
+    let crypto_select = policy.select_crypto(crypto_provide)?
+
+    ResponderStep3Result {
+        info_hash: info_hash,
+        crypto_provide: crypto_provide,
+        crypto_select: crypto_select,
+        initial_payload: move initial_payload,
+        bytes_consumed: ia_end,
+        enc_b: enc_b,
+        dec_a: dec_a,
+    }
+}
+
+/// Output of `build_responder_handshake` (Step 4).
+pub struct ResponderStep4Output {
+    pub message: Vec<u8>,
+    pub enc_b: Rc4State,
+}
+
+/// Step 4 (Responder -> Initiator):
+/// Builds `ENCRYPT_B(VC || crypto_select || len(PadD) || PadD)`.
+pub fn build_responder_handshake(
+    enc_b: Rc4State,
+    crypto_select: u32,
+    pad_d: [u8],
+) -> ResponderStep4Output fails { MseError } {
+    if crypto_select != CRYPTO_PLAINTEXT && crypto_select != CRYPTO_RC4 {
+        fail MseError.InvalidCryptoSelect { selected: crypto_select }
+    }
+    if pad_d.len() > MAX_PAD_LEN {
+        fail MseError.PadTooLarge { len: pad_d.len() }
+    }
+    let plain = std.bytes.Bytes.with_capacity(VC_LEN + 4 + 2 + pad_d.len())
+    plain.push_bytes([0u8; 8])
+    plain.push_u32_be(crypto_select)
+    plain.push_u16_be(pad_d.len().to_u16())
+    plain.push_bytes(pad_d)
+
+    let st = enc_b
+    let encrypted = st.apply(plain.into_vec())
+    ResponderStep4Output {
+        message: move encrypted,
+        enc_b: st,
+    }
+}
+
+/// Output of `parse_responder_handshake` (Initiator side, Step 4).
+pub struct InitiatorStep4Result {
+    pub crypto_select: u32,
+    pub bytes_consumed: u64,
+    pub dec_b: Rc4State,
+}
+
+/// Step 4 Parser (Initiator side):
+/// Given `stream` starting immediately after Responder's 96-byte `PubB` (so it may begin with
+/// 0..=512 bytes of `PadB`), locates `ENCRYPT_B(VC)`, decrypts `crypto_select` and `PadD`, and
+/// validates `crypto_select` against `policy`.
+pub fn parse_responder_handshake(
+    stream: [u8],
+    dec_b: Rc4State,
+    policy: EncryptionPolicy,
+) -> InitiatorStep4Result fails { MseError } {
+    // Peek ENCRYPT_B(VC) using a copy of dec_b (VC is 8 zero bytes).
+    let probe = dec_b
+    let expected_enc_vc = probe.apply([0u8; 8])
+
+    let sync_opt = find_bounded(stream, expected_enc_vc, MAX_PAD_LEN)
+    let .Some(sync_pos) = sync_opt else {
+        if stream.len() < VC_LEN {
+            fail MseError.ShortBuffer
+        }
+        fail MseError.SyncNotFound
+    }
+
+    if stream.len() < sync_pos + 14 {
+        fail MseError.ShortBuffer
+    }
+
+    let mut_dec = dec_b
+    let fixed_dec = mut_dec.apply(stream[sync_pos..(sync_pos + 14)])
+    let zero_vc: [u8; 8] = [0u8; 8]
+    if !std.crypto.ct_eq(fixed_dec[0..8], zero_vc) {
+        fail MseError.InvalidVerificationConstant
+    }
+    let crypto_select = read_u32_be(fixed_dec, 8)
+    let pad_d_len = read_u16_be(fixed_dec, 12).to_u64()
+    if pad_d_len > MAX_PAD_LEN {
+        fail MseError.PadTooLarge { len: pad_d_len }
+    }
+    if crypto_select != CRYPTO_PLAINTEXT && crypto_select != CRYPTO_RC4 {
+        fail MseError.InvalidCryptoSelect { selected: crypto_select }
+    }
+    if !policy.accepts(crypto_select) {
+        fail MseError.PolicyViolation { selected: crypto_select }
+    }
+
+    let pad_d_start = sync_pos + 14
+    let pad_d_end = pad_d_start + pad_d_len
+    if stream.len() < pad_d_end {
+        fail MseError.ShortBuffer
+    }
+    let _ = mut_dec.apply(stream[pad_d_start..pad_d_end])
+
+    InitiatorStep4Result {
+        crypto_select: crypto_select,
+        bytes_consumed: pad_d_end,
+        dec_b: mut_dec,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal 768-bit Big-Integer & Montgomery Arithmetic (24 x u32 LE limbs)
+// ---------------------------------------------------------------------------
+
+priv fn bep8_prime_limbs() -> [u32; 24] {
+    [
+        0x00090563u32, 0x00000000u32, 0xA63A3621u32, 0xF44C42E9u32,
+        0x625E7EC6u32, 0xE485B576u32, 0x6D51C245u32, 0x4FE1356Du32,
+        0xF25F1437u32, 0x302B0A6Du32, 0xCD3A431Bu32, 0xEF9519B3u32,
+        0x8E3404DDu32, 0x514A0879u32, 0x3B139B22u32, 0x020BBEA6u32,
+        0x8A67CC74u32, 0x29024E08u32, 0x80DC1CD1u32, 0xC4C6628Bu32,
+        0x2168C234u32, 0xC90FDAA2u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32,
+    ]
+}
+
+priv fn be96_to_limbs(raw: [u8; 96]) -> [u32; 24] {
+    let out: [u32; 24] = [0u32; 24]
+    for i in 0..24 {
+        let off = 96 - 4 * (i + 1)
+        out[i] = (raw[off].to_u32() << 24u32)
+            | (raw[off + 1].to_u32() << 16u32)
+            | (raw[off + 2].to_u32() << 8u32)
+            | raw[off + 3].to_u32()
+    }
+    out
+}
+
+priv fn limbs_to_be96(limbs: [u32; 24]) -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    for i in 0..24 {
+        let off = 96 - 4 * (i + 1)
+        let w = limbs[i]
+        out[off] = ((w >> 24u32) & 0xFFu32).to_u8()
+        out[off + 1] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[off + 2] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[off + 3] = (w & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn limbs_gte(a: [u32; 24], b: [u32; 24]) -> bool {
+    let idx: u64 = 24
+    while idx > 0 {
+        idx -= 1
+        if a[idx] > b[idx] {
+            return true
+        }
+        if a[idx] < b[idx] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn limbs_gt(a: [u32; 24], b: [u32; 24]) -> bool {
+    let idx: u64 = 24
+    while idx > 0 {
+        idx -= 1
+        if a[idx] > b[idx] {
+            return true
+        }
+        if a[idx] < b[idx] {
+            return false
+        }
+    }
+    false
+}
+
+priv fn limbs_sub(a: [u32; 24], b: [u32; 24]) -> [u32; 24] {
+    let out: [u32; 24] = [0u32; 24]
+    let borrow: u64 = 0u64
+    for i in 0..24 {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64() + borrow
+        if av >= bv {
+            out[i] = (av - bv).to_u32()
+            borrow = 0u64
+        } else {
+            out[i] = ((0x100000000u64 + av) - bv).to_u32()
+            borrow = 1u64
+        }
+    }
+    out
+}
+
+priv fn limbs_double_mod(a: [u32; 24], p: [u32; 24]) -> [u32; 24] {
+    let out: [u32; 24] = [0u32; 24]
+    let carry: u64 = 0u64
+    for i in 0..24 {
+        let v = (a[i].to_u64() << 1u64) | carry
+        out[i] = (v & 0xFFFFFFFFu64).to_u32()
+        carry = v >> 32u64
+    }
+    if carry != 0u64 || limbs_gte(out, p) {
+        limbs_sub(out, p)
+    } else {
+        out
+    }
+}
+
+// R mod P = 2^768 - P (valid because 2^767 < P < 2^768).
+priv fn r_mod_p(p: [u32; 24]) -> [u32; 24] {
+    let out: [u32; 24] = [0u32; 24]
+    let borrow: u64 = 0u64
+    for i in 0..24 {
+        let sub = p[i].to_u64() + borrow
+        if sub == 0u64 {
+            out[i] = 0u32
+            borrow = 0u64
+        } else {
+            out[i] = ((0x100000000u64 - sub) & 0xFFFFFFFFu64).to_u32()
+            borrow = 1u64
+        }
+    }
+    out
+}
+
+// R^2 mod P via 768 modular doublings of R mod P.
+priv fn r2_mod_p(p: [u32; 24], r: [u32; 24]) -> [u32; 24] {
+    let cur = r
+    for _ in 0..768 {
+        cur = limbs_double_mod(cur, p)
+    }
+    cur
+}
+
+// Montgomery CIOS multiplication: computes (a * b * R^{-1}) mod P.
+priv fn mont_mul(a: [u32; 24], b: [u32; 24], p: [u32; 24]) -> [u32; 24] {
+    let t: [u32; 26] = [0u32; 26]
+    for i in 0..24 {
+        let carry: u64 = 0u64
+        let ai = a[i].to_u64()
+        for j in 0..24 {
+            let sum = t[j].to_u64() + ai * b[j].to_u64() + carry
+            t[j] = (sum & 0xFFFFFFFFu64).to_u32()
+            carry = sum >> 32u64
+        }
+        let sum24 = t[24].to_u64() + carry
+        t[24] = (sum24 & 0xFFFFFFFFu64).to_u32()
+        t[25] = (sum24 >> 32u64).to_u32()
+
+        let m = (t[0].to_u64() * MONT_N0_PRIME) & 0xFFFFFFFFu64
+        let carry2 = (t[0].to_u64() + m * p[0].to_u64()) >> 32u64
+        for j in 1..24 {
+            let sum = t[j].to_u64() + m * p[j].to_u64() + carry2
+            t[j - 1] = (sum & 0xFFFFFFFFu64).to_u32()
+            carry2 = sum >> 32u64
+        }
+        let sum_top = t[24].to_u64() + carry2
+        t[23] = (sum_top & 0xFFFFFFFFu64).to_u32()
+        t[24] = (t[25].to_u64() + (sum_top >> 32u64)).to_u32()
+        t[25] = 0u32
+    }
+    let res: [u32; 24] = [0u32; 24]
+    for i in 0..24 {
+        res[i] = t[i]
+    }
+    if t[24] != 0u32 || limbs_gte(res, p) {
+        limbs_sub(res, p)
+    } else {
+        res
+    }
+}
+
+priv fn xor20(a: [u8; 20], b: [u8; 20]) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = a[i] ^ b[i]
+    }
+    out
+}
+
+// Find `needle` in `haystack` starting at offset in `0..=max_offset` using constant-time equality.
+priv fn find_bounded(haystack: [u8], needle: [u8], max_offset: u64) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return .None
+    }
+    let limit = std.num.min(max_offset, haystack.len() - needle.len())
+    for off in 0..(limit + 1) {
+        if std.crypto.ct_eq(haystack[off..(off + needle.len())], needle) {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+priv fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}

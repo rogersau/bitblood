@@ -1,0 +1,319 @@
+namespace bitblood_proto.lpd
+
+// BEP 14 Local Peer Discovery (LPD) multicast packet codec.
+// Pure zero-capability Blood (`caps: []`).
+
+pub const LPD_MULTICAST_V4: str = "239.192.152.143"
+pub const LPD_MULTICAST_V6: str = "ff15::efc0:988f"
+pub const LPD_PORT: u16 = 6771u16
+pub const LPD_DEFAULT_HOST: str = "239.192.152.143:6771"
+pub const MAX_LPD_PACKET_LEN: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum LpdError {
+    PacketTooLarge,
+    InvalidRequestLine,
+    MalformedHeader,
+    MissingHost,
+    MissingPort,
+    InvalidPort,
+    MissingInfohash,
+    InvalidInfohash,
+    InvalidCookie,
+}
+
+@derive(Eq, Show)
+pub struct LpdAnnounce {
+    pub host: str,
+    pub port: u16,
+    pub info_hash: [u8; 20],
+    pub cookie: Option<str> = .None,
+}
+
+/// Encode a BEP 14 `BT-SEARCH * HTTP/1.1` multicast announce datagram.
+pub fn encode_lpd_announce(msg: LpdAnnounce) -> Vec<u8> fails { LpdError } {
+    if msg.port == 0u16 {
+        fail LpdError.InvalidPort
+    }
+    let host = std.text.trim(msg.host)
+    if host.is_empty() || has_crlf(host) {
+        fail LpdError.MalformedHeader
+    }
+    if msg.cookie is .Some(c) {
+        let trimmed = std.text.trim(c)
+        if trimmed.is_empty() || has_crlf(trimmed) {
+            fail LpdError.InvalidCookie
+        }
+    }
+
+    let hash_hex = bitblood_proto.metainfo.hash_to_hex(msg.info_hash)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("BT-SEARCH * HTTP/1.1\r\n")
+    out.push_str("Host: ")
+    out.push_str(host)
+    out.push_str("\r\n")
+    out.push_str("Port: ")
+    out.push_u64(msg.port.to_u64())
+    out.push_str("\r\n")
+    out.push_str("Infohash: ")
+    out.push_str(hash_hex)
+    out.push_str("\r\n")
+    if msg.cookie is .Some(c) {
+        out.push_str("cookie: ")
+        out.push_str(std.text.trim(c))
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    let raw = out.into_vec()
+    if raw.len() > MAX_LPD_PACKET_LEN {
+        fail LpdError.PacketTooLarge
+    }
+    raw
+}
+
+/// Parse and validate a BEP 14 `BT-SEARCH * HTTP/1.1` datagram.
+pub fn decode_lpd_announce(raw: [u8]) -> LpdAnnounce fails { LpdError } {
+    if raw.len() > MAX_LPD_PACKET_LEN {
+        fail LpdError.PacketTooLarge
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail LpdError.MalformedHeader,
+    }
+    let lines = std.text.split(text, "\r\n")
+    if lines.len() < 4 {
+        fail LpdError.InvalidRequestLine
+    }
+    if lines[0] != "BT-SEARCH * HTTP/1.1" {
+        fail LpdError.InvalidRequestLine
+    }
+
+    let host_opt: Option<str> = .None
+    let port_opt: Option<u16> = .None
+    let hash_opt: Option<[u8; 20]> = .None
+    let cookie_opt: Option<str> = .None
+    let saw_blank = false
+
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            saw_blank = true
+            continue
+        }
+        if saw_blank {
+            // Non-empty trailing garbage after header terminator.
+            fail LpdError.MalformedHeader
+        }
+        if line.contains("\n") || line.contains("\r") {
+            fail LpdError.MalformedHeader
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            NotFound => fail LpdError.MalformedHeader,
+        }
+        if colon == 0 {
+            fail LpdError.MalformedHeader
+        }
+        let raw_name = line[0..colon].clone()
+        if raw_name.is_empty() || !is_valid_header_name(raw_name) {
+            fail LpdError.MalformedHeader
+        }
+        let name = std.text.ascii_lower_str(raw_name)
+        let val = std.text.trim(line[(colon + 1)..line.len()].clone())
+
+        if name == "host" {
+            if val.is_empty() {
+                fail LpdError.MissingHost
+            }
+            host_opt = .Some(val)
+        } else if name == "port" {
+            let p = parse_strict_port(val)?
+            port_opt = .Some(p)
+        } else if name == "infohash" {
+            let h = try {
+                bitblood_proto.metainfo.hex_to_hash(val)?
+            } catch {
+                _ => fail LpdError.InvalidInfohash,
+            }
+            hash_opt = .Some(h)
+        } else if name == "cookie" {
+            if val.is_empty() {
+                fail LpdError.InvalidCookie
+            }
+            cookie_opt = .Some(val)
+        }
+    }
+
+    let .Some(host) = host_opt else {
+        fail LpdError.MissingHost
+    }
+    let .Some(port) = port_opt else {
+        fail LpdError.MissingPort
+    }
+    let .Some(info_hash) = hash_opt else {
+        fail LpdError.MissingInfohash
+    }
+    LpdAnnounce {
+        host: host,
+        port: port,
+        info_hash: info_hash,
+        cookie: cookie_opt,
+    }
+}
+
+priv fn has_crlf(s: str) -> bool {
+    s.contains("\r") || s.contains("\n")
+}
+
+priv fn is_valid_header_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_port(val: str) -> u16 fails { LpdError } {
+    if val.is_empty() || val.len() > 5 {
+        fail LpdError.InvalidPort
+    }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < '0' || b > '9' {
+            fail LpdError.InvalidPort
+        }
+    }
+    let n = try {
+        std.num.parse_u64(val)?
+    } catch {
+        _ => fail LpdError.InvalidPort,
+    }
+    if n == 0 || n > 65535 {
+        fail LpdError.InvalidPort
+    }
+    n.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// BEP 14 LPD Unit Tests
+// ---------------------------------------------------------------------------
+
+test "BEP 14 LPD announce encode/decode roundtrip with and without cookie" {
+    let ih: [u8; 20] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x32u8,
+        0x54u8, 0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+    ]
+    let ann = LpdAnnounce {
+        host: LPD_DEFAULT_HOST,
+        port: 51413u16,
+        info_hash: ih,
+        cookie: .Some("bitblood-session-42"),
+    }
+    let wire = encode_lpd_announce(ann)?
+    let dec = decode_lpd_announce(wire)?
+    assert dec == ann
+
+    // Without optional cookie + IPv6 multicast host.
+    let ann_v6 = LpdAnnounce {
+        host: "[ff15::efc0:988f]:6771",
+        port: 6881u16,
+        info_hash: ih,
+        cookie: .None,
+    }
+    let wire6 = encode_lpd_announce(ann_v6)?
+    let dec6 = decode_lpd_announce(wire6)?
+    assert dec6 == ann_v6
+
+    // Case-insensitive headers and BEP 14 triple CRLF trailer.
+    let raw_mixed = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nhost: 239.192.152.143:6771\r\nPORT: 6889\r\niNfOhAsH: 0123456789ABCDEF1032547698BADCFEAABBCCDD\r\nCOOKIE: abc123\r\n\r\n\r\n"
+    )
+    let dec_mixed = decode_lpd_announce(raw_mixed)?
+    assert dec_mixed.port == 6889u16
+    assert dec_mixed.info_hash == ih
+    assert dec_mixed.cookie == .Some("abc123")
+}
+
+test "BEP 14 LPD rejects malformed request lines, headers, ports, info-hashes, and CRLF injection" {
+    let ih: [u8; 20] = [0x42u8; 20]
+
+    // Wrong request line.
+    let bad_req = std.bytes.of_str(
+        "GET / HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(bad_req)) == .Err(LpdError.InvalidRequestLine)
+
+    // Malformed header (missing colon after Host name, space in header name, and no colon at all).
+    let bad_hdr = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(bad_hdr)) == .Err(LpdError.MalformedHeader)
+
+    let no_colon_hdr = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHostNoColon\r\nPort: 6881\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(no_colon_hdr)) == .Err(LpdError.MalformedHeader)
+
+    // Port 0 and Port 70000 and non-numeric port.
+    let port0 = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 0\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(port0)) == .Err(LpdError.InvalidPort)
+
+    let port_big = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 70000\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(port_big)) == .Err(LpdError.InvalidPort)
+
+    let port_alpha = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 68a1\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(port_alpha)) == .Err(LpdError.InvalidPort)
+
+    // Short & non-hex infohash.
+    let short_ih = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: deadbeef\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(short_ih)) == .Err(LpdError.InvalidInfohash)
+
+    let bad_hex_ih = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(bad_hex_ih)) == .Err(LpdError.InvalidInfohash)
+
+    // Missing Host / Port / Infohash.
+    let no_host = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nPort: 6881\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(no_host)) == .Err(LpdError.MissingHost)
+
+    let no_port = std.bytes.of_str(
+        "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nInfohash: 4242424242424242424242424242424242424242\r\n\r\n"
+    )
+    assert (try decode_lpd_announce(no_port)) == .Err(LpdError.MissingPort)
+
+    // Encoder rejects port 0 and CRLF injection in host or cookie.
+    assert (try encode_lpd_announce(LpdAnnounce { host: LPD_DEFAULT_HOST, port: 0u16, info_hash: ih }))
+        == .Err(LpdError.InvalidPort)
+    assert (try encode_lpd_announce(LpdAnnounce { host: "bad\r\nhost", port: 6881u16, info_hash: ih }))
+        == .Err(LpdError.MalformedHeader)
+    assert (try encode_lpd_announce(LpdAnnounce { host: LPD_DEFAULT_HOST, port: 6881u16, info_hash: ih, cookie: .Some("x\r\nInject: 1") }))
+        == .Err(LpdError.InvalidCookie)
+
+    // Oversized packet rejected immediately.
+    let huge = Vec.filled(MAX_LPD_PACKET_LEN + 1, 0x41u8)
+    assert (try decode_lpd_announce(huge)) == .Err(LpdError.PacketTooLarge)
+}

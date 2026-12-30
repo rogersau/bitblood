@@ -62,6 +62,7 @@ pub struct AnnounceResponse {
     pub warning: Option<str>,
     pub warning_message: Option<str> = .None,
     pub failure_reason: Option<str> = .None,
+    pub peers6: Vec<bitblood_proto.wire.PeerAddr6> = [],
 }
 
 /// Return the effective re-announce interval (respecting `min_interval` if present and larger,
@@ -137,6 +138,7 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
     let warning_msg: Option<str> = if warning is .Some(w) { .Some(w.clone()) } else { .None }
 
     let peers: Vec<bitblood_proto.wire.PeerAddr> = []
+    let peers6: Vec<bitblood_proto.wire.PeerAddr6> = []
     if val.dict_get("peers") is .Some(pv) {
         if pv.as_bytes_view() is .Some(compact) {
             let decoded = bitblood_proto.wire.decode_compact_peers_v4(compact)
@@ -154,10 +156,24 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
                                     ip: ip,
                                     port: port_i.to_u16(),
                                 })
+                            } else if parse_ipv6(ip_str) is .Some(ip6) {
+                                peers6.push(bitblood_proto.wire.PeerAddr6 {
+                                    ip: ip6,
+                                    port: port_i.to_u16(),
+                                })
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+    // BEP 7 IPv6 compact peers (`peers6`: 18-byte entries = 16B IPv6 + 2B BE port).
+    if val.dict_get("peers6") is .Some(pv6) {
+        if pv6.as_bytes_view() is .Some(compact6) {
+            let decoded6 = bitblood_proto.wire.decode_compact_peers_v6(compact6)
+            for i in 0..decoded6.len() {
+                peers6.push(decoded6[i])
             }
         }
     }
@@ -171,6 +187,7 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
         warning: warning,
         warning_message: warning_msg,
         failure_reason: .None,
+        peers6: move peers6,
     }
 }
 
@@ -293,6 +310,7 @@ pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fail
         warning: .None,
         warning_message: .None,
         failure_reason: .None,
+        peers6: [],
     }
 }
 
@@ -315,6 +333,107 @@ pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
         out[i] = v.to_u8()
     }
     .Some(out)
+}
+
+/// Parse an IPv6 address literal (supporting `::` zero compression and optional surrounding brackets).
+pub fn parse_ipv6(raw: str) -> Option<[u8; 16]> {
+    let s = raw.clone()
+    if s.len() >= 2 && s.byte(0) == '[' && s.byte(s.len() - 1) == ']' {
+        s = s[1..(s.len() - 1)].clone()
+    }
+    if s.is_empty() || s.contains(":::") {
+        return .None
+    }
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let has_compress = false
+
+    let dcolon_pos: Option<u64> = try {
+        .Some(s.find("::")?)
+    } catch {
+        NotFound => .None,
+    }
+    if dcolon_pos is .Some(pos) {
+        has_compress = true
+        let left_str = s[0..pos].clone()
+        let right_str = s[(pos + 2)..s.len()].clone()
+        if right_str.contains("::") {
+            return .None
+        }
+        if !left_str.is_empty() {
+            if parse_ipv6_groups(left_str) is .Some(g) {
+                head = move g
+            } else {
+                return .None
+            }
+        }
+        if !right_str.is_empty() {
+            if parse_ipv6_groups(right_str) is .Some(g) {
+                tail = move g
+            } else {
+                return .None
+            }
+        }
+        if head.len() + tail.len() >= 8 {
+            return .None
+        }
+    } else {
+        if parse_ipv6_groups(s) is .Some(g) {
+            head = move g
+        } else {
+            return .None
+        }
+        if head.len() != 8 {
+            return .None
+        }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    for i in 0..head.len() {
+        groups[i] = head[i]
+    }
+    if has_compress {
+        let start = 8 - tail.len()
+        for i in 0..tail.len() {
+            groups[start + i] = tail[i]
+        }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        out[i * 2] = ((groups[i] >> 8u16) & 0xFFu16).to_u8()
+        out[i * 2 + 1] = (groups[i] & 0xFFu16).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_groups(part: str) -> Option<Vec<u16>> {
+    let segs = part.split(":")
+    if segs.len() == 0 || segs.len() > 8 {
+        return .None
+    }
+    let out: Vec<u16> = Vec.with_capacity(segs.len())
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg.len() > 4 {
+            return .None
+        }
+        let v: u16 = 0u16
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            let d: u16 = if b >= '0' && b <= '9' {
+                (b - '0').to_u16()
+            } else if b >= 'a' && b <= 'f' {
+                ((b - 'a') + 10u8).to_u16()
+            } else if b >= 'A' && b <= 'F' {
+                ((b - 'A') + 10u8).to_u16()
+            } else {
+                return .None
+            }
+            v = (v << 4u16) | d
+        }
+        out.push(v)
+    }
+    .Some(move out)
 }
 
 priv fn clamp_i64_to_u32(v: i64) -> u32 {
