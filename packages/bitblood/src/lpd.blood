@@ -1,0 +1,455 @@
+namespace bitblood.lpd
+
+/// BEP 14 Local Peer Discovery (LPD) multicast group (`239.192.152.143:6771`).
+pub const LPD_MULTICAST_IP: [u8; 4] = [239u8, 192u8, 152u8, 143u8]
+pub const LPD_PORT: u16 = 6771u16
+
+/// BEP 14 recommended minimum announce interval per info_hash (5 minutes).
+pub const LPD_ANNOUNCE_INTERVAL_MS: u64 = 300000
+/// Upper bound on an incoming BEP 14 datagram to prevent memory abuse.
+pub const LPD_MAX_PACKET_BYTES: u64 = 2048
+/// Maximum datagrams drained in a single `poll` call to stay bounded under multicast floods.
+pub const LPD_MAX_POLL_PACKETS: u64 = 128
+
+@derive(Eq, Show)
+pub enum LpdError {
+    InvalidPacket,
+    PrivateTorrent,
+    Io { err: std.sys.IoError },
+}
+
+/// Parsed BEP 14 `BT-SEARCH * HTTP/1.1` announce packet.
+///
+/// INTEGRATION NOTE (`proto-net`): `format_lpd_announce` and `parse_lpd_packet` are kept
+/// self-contained here so `bitblood` compiles standalone before `proto-net`'s `lpd_proto.blood`
+/// merges. Once `bitblood_proto.lpd` is on `main`, these helpers can delegate directly to it.
+@derive(Eq, Show)
+pub struct LpdPacket {
+    pub host: str,
+    pub port: u16,
+    pub info_hash: [u8; 20],
+    pub cookie: Option<str>,
+}
+
+/// A local peer discovered via BEP 14 multicast/loopback LPD.
+@derive(Copy, Eq, Hash, Show)
+pub struct LpdDiscovery {
+    pub info_hash: [u8; 20],
+    pub peer_ip: [u8; 4],
+    pub port: u16,
+}
+
+pub fn LpdDiscovery.to_peer_addr(d: LpdDiscovery) -> bitblood_proto.wire.PeerAddr {
+    bitblood_proto.wire.PeerAddr {
+        ip: d.peer_ip,
+        port: d.port,
+    }
+}
+
+pub fn LpdDiscovery.to_tuple(d: LpdDiscovery) -> ([u8; 20], [u8; 4], u16) {
+    (d.info_hash, d.peer_ip, d.port)
+}
+
+/// Format a BEP 14 `BT-SEARCH * HTTP/1.1` packet.
+/// Strips CR/LF characters from `host` and `cookie` to prevent header injection.
+pub fn format_lpd_announce(
+    host: str,
+    port: u16,
+    info_hash: [u8; 20],
+    cookie: Option<str>,
+) -> Vec<u8> {
+    let safe_host = sanitize_header_value(host)
+    let ih_hex = bitblood_proto.metainfo.hash_to_hex(info_hash)
+    let b = std.text.Builder.with_capacity(192)
+    b.push_str("BT-SEARCH * HTTP/1.1\r\n")
+    b.push_str("Host: ")
+    b.push_str(safe_host)
+    b.push_str("\r\n")
+    b.push_str("Port: ")
+    b.push_u64(port.to_u64())
+    b.push_str("\r\n")
+    b.push_str("Infohash: ")
+    b.push_str(ih_hex)
+    b.push_str("\r\n")
+    if cookie is .Some(c) {
+        let safe_cookie = sanitize_header_value(c)
+        if !safe_cookie.is_empty() {
+            b.push_str("cookie: ")
+            b.push_str(safe_cookie)
+            b.push_str("\r\n")
+        }
+    }
+    b.push_str("\r\n")
+    b.into_bytes().into_vec()
+}
+
+/// Parse a BEP 14 `BT-SEARCH * HTTP/1.1` datagram.
+/// Header names are matched case-insensitively (`Host`, `Port`, `Infohash`, `cookie`).
+pub fn parse_lpd_packet(raw: [u8]) -> LpdPacket fails { LpdError } {
+    if raw.len() == 0 || raw.len() > LPD_MAX_PACKET_BYTES {
+        fail LpdError.InvalidPacket
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail LpdError.InvalidPacket,
+    }
+
+    let lines = split_http_lines(text)
+    if lines.len() < 3 {
+        fail LpdError.InvalidPacket
+    }
+
+    // Request line MUST be `BT-SEARCH * HTTP/1.1`.
+    let req_line = std.text.trim(lines[0])
+    if req_line != "BT-SEARCH * HTTP/1.1" {
+        fail LpdError.InvalidPacket
+    }
+
+    let host_opt: Option<str> = .None
+    let port_opt: Option<u16> = .None
+    let ih_opt: Option<[u8; 20]> = .None
+    let cookie_opt: Option<str> = .None
+
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            break
+        }
+        let colon_opt: Option<u64> = try {
+            .Some(std.text.find(line, ":")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(colon_idx) = colon_opt else {
+            continue
+        }
+        let raw_name = slice_str(line, 0, colon_idx)
+        let raw_val = slice_str(line, colon_idx + 1, line.len())
+        let name = std.text.ascii_lower_str(std.text.trim(raw_name))
+        let val = std.text.trim(raw_val)
+
+        if name == "host" {
+            host_opt = .Some(val)
+        } else if name == "port" {
+            let p_opt: Option<u64> = try {
+                .Some(std.text.parse_u64(val)?)
+            } catch {
+                _ => .None,
+            }
+            if p_opt is .Some(p) {
+                if p > 0 && p <= 65535 {
+                    port_opt = .Some(p.to_u16())
+                } else {
+                    fail LpdError.InvalidPacket
+                }
+            } else {
+                fail LpdError.InvalidPacket
+            }
+        } else if name == "infohash" {
+            ih_opt = .Some(parse_hex_hash20(val)?)
+        } else if name == "cookie" {
+            if !val.is_empty() {
+                cookie_opt = .Some(val)
+            }
+        }
+    }
+
+    let .Some(port) = port_opt else {
+        fail LpdError.InvalidPacket
+    }
+    let .Some(info_hash) = ih_opt else {
+        fail LpdError.InvalidPacket
+    }
+    let host = host_opt ?? ""
+    LpdPacket {
+        host: host,
+        port: port,
+        info_hash: info_hash,
+        cookie: cookie_opt,
+    }
+}
+
+/// Live BEP 14 Local Peer Discovery UDP service.
+pub linear struct LpdService {
+    pub sock: std.os.Fd,
+    pub bind_port: u16,
+    pub target_addr: std.sys.SocketAddr,
+    pub host_header: str,
+    pub cookie: str,
+    pub last_announced_ms: Map<str, u64>,
+}
+
+/// Bind the standard BEP 14 multicast LPD service on `0.0.0.0:6771`, joining `239.192.152.143`.
+pub fn LpdService.bind_multicast() -> LpdService needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let bind_addr = std.sys.SocketAddr.unspecified(LPD_PORT)
+    let target_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(LPD_MULTICAST_IP), LPD_PORT)
+    LpdService.bind_custom(bind_addr, target_addr, true)?
+}
+
+/// Bind an LPD service on a custom bind/target address (for loopback testing or custom multicast).
+pub fn LpdService.bind_custom(
+    bind_addr: std.sys.SocketAddr,
+    target_addr: std.sys.SocketAddr,
+    join_multicast: bool,
+) -> LpdService needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let sock = std.sys.bind_udp(bind_addr)?
+    if join_multicast {
+        if target_addr.ip() is std.sys.IpAddr.V4(mcast_v4) {
+            let join_res = try std.sys.Net.join_multicast_v4(
+                sock,
+                mcast_v4,
+                std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]),
+            )
+            if join_res is .Err(err) {
+                std.sys.Net.close_quiet(move sock)
+                fail err
+            }
+        }
+    }
+    let bound_port = try {
+        std.sys.Net.local_port(sock)?
+    } catch {
+        _ => bind_addr.port(),
+    }
+    let host_header = "${target_addr.ip().text()}:${target_addr.port()}"
+    let cookie = generate_cookie()
+    LpdService {
+        sock: move sock,
+        bind_port: bound_port,
+        target_addr: target_addr,
+        host_header: host_header,
+        cookie: cookie,
+        last_announced_ms: Map.new(),
+    }
+}
+
+/// Close the LPD UDP socket cleanly.
+pub fn LpdService.close(move svc: LpdService) needs { std.sys.Net } {
+    let LpdService { sock, .. } = move svc
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// Update the outbound target address (and `Host:` header) — convenient for loopback peer tests.
+pub fn LpdService.set_target(mut svc: LpdService, target_addr: std.sys.SocketAddr) {
+    svc.target_addr = target_addr
+    svc.host_header = "${target_addr.ip().text()}:${target_addr.port()}"
+}
+
+/// Send a BEP 14 multicast/loopback announce for `info_hash` advertising `listen_port`.
+///
+/// BEP 27 enforcement: if `is_private` is `true`, NEVER transmits any packet and returns `false`.
+pub fn LpdService.announce(
+    mut svc: LpdService,
+    info_hash: [u8; 20],
+    listen_port: u16,
+    is_private: bool,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if is_private || listen_port == 0u16 {
+        return false
+    }
+    let pkt = format_lpd_announce(svc.host_header, listen_port, info_hash, .Some(svc.cookie.clone()))
+    let _ = std.sys.Net.send_to(svc.sock, svc.target_addr, pkt)?
+    let ih_hex = bitblood_proto.metainfo.hash_to_hex(info_hash)
+    svc.last_announced_ms.insert(ih_hex, now_mono_ms())
+    true
+}
+
+/// Rate-limited BEP 14 announce respecting `min_interval_ms` (default 5 min) and `is_private`.
+pub fn LpdService.announce_if_due(
+    mut svc: LpdService,
+    info_hash: [u8; 20],
+    listen_port: u16,
+    is_private: bool,
+    min_interval_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if is_private || listen_port == 0u16 {
+        return false
+    }
+    let ih_hex = bitblood_proto.metainfo.hash_to_hex(info_hash)
+    let now = now_mono_ms()
+    if svc.last_announced_ms.get_view(ih_hex) is .Some(last_ms) {
+        if now >= last_ms && (now - last_ms) < min_interval_ms {
+            return false
+        }
+    }
+    svc.announce(info_hash, listen_port, false)?
+}
+
+/// Poll incoming LPD packets for up to `max_ms` milliseconds, ignoring our own `cookie`,
+/// and return discovered `(info_hash, peer_ip, port)` tuples.
+pub fn LpdService.poll(
+    mut svc: LpdService,
+    max_ms: u64,
+) -> Vec<([u8; 20], [u8; 4], u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let disc = svc.poll_discoveries(max_ms)
+    let out: Vec<([u8; 20], [u8; 4], u16)> = Vec.with_capacity(disc.len())
+    for i in 0..disc.len() {
+        out.push(disc[i].to_tuple())
+    }
+    out
+}
+
+/// Poll incoming LPD packets for up to `max_ms` milliseconds, ignoring our own `cookie`,
+/// and return deduplicated `LpdDiscovery` records.
+pub fn LpdService.poll_discoveries(
+    mut svc: LpdService,
+    max_ms: u64,
+) -> Vec<LpdDiscovery> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let found: Vec<LpdDiscovery> = []
+    let start_ms = now_mono_ms()
+    let deadline_ms = start_ms + max_ms
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return found,
+    }
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, svc.sock.borrow(), std.sys.Token { raw: 1 }, interest)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok {
+        return found
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let processed: u64 = 0
+    while processed < LPD_MAX_POLL_PACKETS {
+        let now = now_mono_ms()
+        if max_ms > 0 && now >= deadline_ms {
+            break
+        }
+        let rem_ms = if now < deadline_ms { deadline_ms - now } else { 0 }
+        let wait_ms = std.num.min(rem_ms, 60000)
+        events.clear()
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
+        } catch {
+            _ => break,
+        }
+        if n == 0 {
+            if max_ms == 0 || now_mono_ms() >= deadline_ms {
+                break
+            }
+            continue
+        }
+
+        let buf = std.bytes.Bytes.with_capacity(LPD_MAX_PACKET_BYTES)
+        let dinfo_opt: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(svc.sock, mut buf, LPD_MAX_PACKET_BYTES)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(dinfo) = dinfo_opt else {
+            continue
+        }
+        processed += 1
+
+        let pkt_opt: Option<LpdPacket> = try {
+            .Some(parse_lpd_packet(buf.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(pkt) = pkt_opt else {
+            continue
+        }
+
+        // Ignore our own announcements via the random per-process cookie.
+        if pkt.cookie is .Some(c) {
+            if c == svc.cookie {
+                continue
+            }
+        }
+
+        if dinfo.addr.ip() is std.sys.IpAddr.V4(v4) {
+            let entry = LpdDiscovery {
+                info_hash: pkt.info_hash,
+                peer_ip: v4.octets(),
+                port: pkt.port,
+            }
+            if !found.contains(entry) {
+                found.push(entry)
+            }
+        }
+    }
+    found
+}
+
+priv fn generate_cookie() -> str needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        _ => [0xB1u8, 0x7Bu8, 0x10u8, 0x0Du8, 0x4Cu8, 0x50u8, 0x44u8, 0x01u8].to_vec(),
+    }
+    std.text.to_hex(raw)
+}
+
+priv fn sanitize_header_value(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch != 13u8 && ch != 10u8 && ch != 0u8 && ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out.finish()
+}
+
+priv fn split_http_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10u8 { // '\n'
+            let end = if i > start && s.byte(i - 1) == 13u8 { i - 1 } else { i }
+            out.push(slice_str(s, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        let end = if s.len() > start && s.byte(s.len() - 1) == 13u8 { s.len() - 1 } else { s.len() }
+        out.push(slice_str(s, start, end))
+    }
+    out
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0 })
+    let i = from
+    while i < to && i < s.len() {
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+    b.into_str_lossy()
+}
+
+priv fn parse_hex_hash20(hex_str: str) -> [u8; 20] fails { LpdError } {
+    if hex_str.len() != 40 {
+        fail LpdError.InvalidPacket
+    }
+    let decoded = try {
+        std.text.from_hex(hex_str)?
+    } catch {
+        _ => fail LpdError.InvalidPacket,
+    }
+    if decoded.len() != 20 {
+        fail LpdError.InvalidPacket
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = decoded[i]
+    }
+    out
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}

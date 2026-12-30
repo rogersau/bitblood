@@ -4,6 +4,13 @@ pub const K_BUCKET_SIZE: u64 = 8
 pub const MAX_NODE_FAILURES: u32 = 3u32
 pub const NODE_STALE_MS: u64 = 900000u64 // 15 minutes (BEP 5 questionable threshold)
 
+pub const COMPACT_NODE_V4_LEN: u64 = 26
+pub const COMPACT_NODE_V6_LEN: u64 = 38 // BEP 32: 20B node ID + 16B IPv6 + 2B port
+pub const COMPACT_PEER_V6_LEN: u64 = 18 // BEP 32: 16B IPv6 + 2B port
+pub const WANT_V4: str = "n4"
+pub const WANT_V6: str = "n6"
+pub const SNAPSHOT_VERSION: i64 = 1
+
 pub const ERR_GENERIC: i64 = 201
 pub const ERR_SERVER: i64 = 202
 pub const ERR_PROTOCOL: i64 = 203
@@ -13,6 +20,27 @@ pub const ERR_METHOD_UNKNOWN: i64 = 204
 pub struct CompactNode {
     pub id: [u8; 20],
     pub addr: bitblood_proto.wire.PeerAddr,
+}
+
+/// Compact IPv6 endpoint (16B IPv6 address + 2B port) for BEP 32 dual-stack DHT.
+@derive(Copy, Eq, Hash, Show)
+pub struct PeerAddr6 {
+    pub ip: [u8; 16],
+    pub port: u16,
+}
+
+/// Compact IPv6 DHT node entry (38 bytes: 20B node ID + 16B IPv6 + 2B port) per BEP 32.
+@derive(Copy, Eq, Hash)
+pub struct CompactNode6 {
+    pub id: [u8; 20],
+    pub addr: PeerAddr6,
+}
+
+/// Serializable snapshot of a dual-stack DHT routing table for restart persistence.
+pub struct RoutingTableSnapshot {
+    pub self_id: [u8; 20],
+    pub nodes: Vec<CompactNode>,
+    pub nodes6: Vec<CompactNode6>,
 }
 
 @derive(Copy, Eq, Show)
@@ -101,26 +129,128 @@ pub fn encode_compact_nodes(nodes: [CompactNode]) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Decode BEP 32 compact IPv6 node info (`nodes6`: 38 bytes per entry = 20B ID + 16B IPv6 + 2B port).
+pub fn decode_compact_nodes6(raw: [u8]) -> Vec<CompactNode6> {
+    let count = raw.len() / COMPACT_NODE_V6_LEN
+    let out: Vec<CompactNode6> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * COMPACT_NODE_V6_LEN
+        let id: [u8; 20] = [0u8; 20]
+        for j in 0..20 {
+            id[j] = raw[off + j]
+        }
+        let ip: [u8; 16] = [0u8; 16]
+        for j in 0..16 {
+            ip[j] = raw[off + 20 + j]
+        }
+        let port = (raw[off + 36].to_u16() << 8u16) | raw[off + 37].to_u16()
+        if port > 0u16 {
+            out.push(CompactNode6 {
+                id: id,
+                addr: PeerAddr6 { ip: ip, port: port },
+            })
+        }
+    }
+    out
+}
+
+/// Encode BEP 32 compact IPv6 node info (`nodes6`: 38 bytes per entry = 20B ID + 16B IPv6 + 2B port).
+pub fn encode_compact_nodes6(nodes: [CompactNode6]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(nodes.len() * COMPACT_NODE_V6_LEN)
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        out.push_bytes(n.id)
+        out.push_bytes(n.addr.ip)
+        out.push_u16_be(n.addr.port)
+    }
+    out.into_vec()
+}
+
+/// Decode BEP 32 compact IPv6 peer addresses (18 bytes per entry = 16B IPv6 + 2B port).
+pub fn decode_compact_peers_v6(raw: [u8]) -> Vec<PeerAddr6> {
+    let count = raw.len() / COMPACT_PEER_V6_LEN
+    let out: Vec<PeerAddr6> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * COMPACT_PEER_V6_LEN
+        let ip: [u8; 16] = [0u8; 16]
+        for j in 0..16 {
+            ip[j] = raw[off + j]
+        }
+        let port = (raw[off + 16].to_u16() << 8u16) | raw[off + 17].to_u16()
+        if port > 0u16 {
+            out.push(PeerAddr6 { ip: ip, port: port })
+        }
+    }
+    out
+}
+
+/// Encode BEP 32 compact IPv6 peer addresses (18 bytes per entry = 16B IPv6 + 2B port).
+pub fn encode_compact_peers_v6(peers: [PeerAddr6]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(peers.len() * COMPACT_PEER_V6_LEN)
+    for i in 0..peers.len() {
+        let p = peers[i]
+        out.push_bytes(p.ip)
+        out.push_u16_be(p.port)
+    }
+    out.into_vec()
+}
+
+/// Construct a deterministic/random Kademlia target ID falling strictly in `bucket_idx` (`0..159`)
+/// relative to `self_id`, using `entropy` for all lower bits beyond the distinguishing bit.
+pub fn random_id_in_bucket(self_id: [u8; 20], bucket_idx: u64, entropy: [u8; 20]) -> [u8; 20] {
+    let clamped = if bucket_idx >= 160 { 159 } else { bucket_idx }
+    let bit_pos = 159 - clamped
+    let byte_i = bit_pos / 8
+    let bit_off = bit_pos % 8
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..byte_i {
+        out[i] = self_id[i]
+    }
+    let flip_bit: u8 = 0x80u8 >> bit_off.to_u8()
+    let hi_mask: u8 = if bit_off == 0 {
+        0u8
+    } else {
+        0xFFu8 << (8 - bit_off).to_u8()
+    }
+    let lo_mask: u8 = if bit_off == 7 {
+        0u8
+    } else {
+        flip_bit - 1u8
+    }
+    out[byte_i] = (self_id[byte_i] & hi_mask)
+        | ((self_id[byte_i] ^ flip_bit) & flip_bit)
+        | (entropy[byte_i] & lo_mask)
+    for i in (byte_i + 1)..20 {
+        out[i] = entropy[i]
+    }
+    out
+}
+
 /// Kademlia 160-bucket routing table for BEP 5 Mainline DHT with liveness tracking
-/// (`last_seen_ms` and `failed_count`) and stale/bad-node eviction on full buckets.
+/// (`last_seen_ms` and `failed_count`), per-bucket last-changed timestamps for periodic refresh,
+/// and stale/bad-node eviction on full buckets.
 pub struct RoutingTable {
     pub self_id: [u8; 20],
     pub buckets: Vec<Vec<CompactNode>>,
     pub bucket_meta: Vec<Vec<NodeMeta>>,
+    pub bucket_last_changed_ms: Vec<u64>,
     pub tick: u64,
 }
 
 pub fn RoutingTable.new(self_id: [u8; 20]) -> RoutingTable {
     let buckets: Vec<Vec<CompactNode>> = Vec.with_capacity(160)
     let bucket_meta: Vec<Vec<NodeMeta>> = Vec.with_capacity(160)
+    let bucket_last_changed_ms: Vec<u64> = Vec.with_capacity(160)
     for _ in 0..160 {
         buckets.push([])
         bucket_meta.push([])
+        bucket_last_changed_ms.push(0)
     }
     RoutingTable {
         self_id: self_id,
         buckets: move buckets,
         bucket_meta: move bucket_meta,
+        bucket_last_changed_ms: move bucket_last_changed_ms,
         tick: 0,
     }
 }
@@ -160,6 +290,7 @@ pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u
             m.push(fresh_meta)
             rt.buckets[idx] = move b
             rt.bucket_meta[idx] = move m
+            rt.bucket_last_changed_ms[idx] = now_ms
             return true
         }
     }
@@ -169,6 +300,7 @@ pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u
         m.push(fresh_meta)
         rt.buckets[idx] = move b
         rt.bucket_meta[idx] = move m
+        rt.bucket_last_changed_ms[idx] = now_ms
         return true
     }
 
@@ -226,6 +358,7 @@ pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u
         m.push(fresh_meta)
         rt.buckets[idx] = move b
         rt.bucket_meta[idx] = move m
+        rt.bucket_last_changed_ms[idx] = now_ms
         true
     } else {
         false
@@ -251,6 +384,7 @@ pub fn RoutingTable.mark_seen(mut rt: RoutingTable, id: [u8; 20], now_ms: u64) -
             m.push(NodeMeta { last_seen_ms: now_ms, failed_count: 0u32 })
             rt.buckets[idx] = move b
             rt.bucket_meta[idx] = move m
+            rt.bucket_last_changed_ms[idx] = now_ms
             return true
         }
     }
@@ -354,6 +488,273 @@ pub fn RoutingTable.closest(rt: RoutingTable, target: [u8; 20], limit: u64) -> V
     all
 }
 
+/// Return all nodes currently stored across all 160 IPv4 k-buckets.
+pub fn RoutingTable.all_nodes(rt: RoutingTable) -> Vec<CompactNode> {
+    let all: Vec<CompactNode> = []
+    for i in 0..rt.buckets.len() {
+        let b = rt.buckets[i]
+        for j in 0..b.len() {
+            all.push(b[j])
+        }
+    }
+    all
+}
+
+/// Return the last-changed timestamp (ms) for `bucket_idx`, or 0 if out of bounds.
+pub fn RoutingTable.bucket_last_changed(rt: RoutingTable, bucket_idx: u64) -> u64 {
+    if bucket_idx >= rt.bucket_last_changed_ms.len() {
+        return 0
+    }
+    rt.bucket_last_changed_ms[bucket_idx]
+}
+
+/// Record that `bucket_idx` was refreshed at `now_ms`.
+pub fn RoutingTable.touch_bucket(mut rt: RoutingTable, bucket_idx: u64, now_ms: u64) {
+    if bucket_idx < rt.bucket_last_changed_ms.len() {
+        rt.bucket_last_changed_ms[bucket_idx] = now_ms
+    }
+}
+
+/// Return indices of all non-empty k-buckets that have not been changed or refreshed
+/// for at least `stale_ms` milliseconds (default BEP 5 threshold: `NODE_STALE_MS` = 15 min).
+pub fn RoutingTable.stale_buckets(rt: RoutingTable, now_ms: u64, stale_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rt.buckets.len() {
+        if rt.buckets[i].len() > 0 {
+            let last = rt.bucket_last_changed_ms[i]
+            if now_ms >= last && (now_ms - last) >= stale_ms {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// Kademlia 160-bucket IPv6 routing table for BEP 32 dual-stack DHT.
+pub struct RoutingTable6 {
+    pub self_id: [u8; 20],
+    pub buckets: Vec<Vec<CompactNode6>>,
+    pub bucket_meta: Vec<Vec<NodeMeta>>,
+    pub bucket_last_changed_ms: Vec<u64>,
+    pub tick: u64,
+}
+
+pub fn RoutingTable6.new(self_id: [u8; 20]) -> RoutingTable6 {
+    let buckets: Vec<Vec<CompactNode6>> = Vec.with_capacity(160)
+    let bucket_meta: Vec<Vec<NodeMeta>> = Vec.with_capacity(160)
+    let bucket_last_changed_ms: Vec<u64> = Vec.with_capacity(160)
+    for _ in 0..160 {
+        buckets.push([])
+        bucket_meta.push([])
+        bucket_last_changed_ms.push(0)
+    }
+    RoutingTable6 {
+        self_id: self_id,
+        buckets: move buckets,
+        bucket_meta: move bucket_meta,
+        bucket_last_changed_ms: move bucket_last_changed_ms,
+        tick: 0,
+    }
+}
+
+pub fn RoutingTable6.insert(mut rt: RoutingTable6, node: CompactNode6) -> bool {
+    rt.tick += 1
+    let now = rt.tick
+    rt.insert_at(node, now)
+}
+
+pub fn RoutingTable6.insert_at(mut rt: RoutingTable6, node: CompactNode6, now_ms: u64) -> bool {
+    if now_ms > rt.tick {
+        rt.tick = now_ms
+    }
+    let .Some(idx) = bucket_index(rt.self_id, node.id) else {
+        return false
+    }
+    let b = rt.buckets[idx].clone()
+    let m = rt.bucket_meta[idx].clone()
+    let fresh_meta = NodeMeta { last_seen_ms: now_ms, failed_count: 0u32 }
+
+    for i in 0..b.len() {
+        if b[i].id == node.id {
+            let _ = try b.remove(i)
+            let _ = try m.remove(i)
+            b.push(node)
+            m.push(fresh_meta)
+            rt.buckets[idx] = move b
+            rt.bucket_meta[idx] = move m
+            rt.bucket_last_changed_ms[idx] = now_ms
+            return true
+        }
+    }
+
+    if b.len() < K_BUCKET_SIZE {
+        b.push(node)
+        m.push(fresh_meta)
+        rt.buckets[idx] = move b
+        rt.bucket_meta[idx] = move m
+        rt.bucket_last_changed_ms[idx] = now_ms
+        return true
+    }
+
+    let evict_idx: Option<u64> = .None
+    let evict_tier: u8 = 0u8
+    let evict_fails: u32 = 0u32
+    let evict_seen: u64 = 0u64
+
+    for i in 0..m.len() {
+        let meta = m[i]
+        let is_stale = now_ms >= meta.last_seen_ms && (now_ms - meta.last_seen_ms) >= NODE_STALE_MS
+        let tier: u8 = if meta.failed_count >= MAX_NODE_FAILURES {
+            3u8
+        } else if meta.failed_count > 0u32 {
+            2u8
+        } else if is_stale {
+            1u8
+        } else {
+            0u8
+        }
+        if tier == 0u8 {
+            continue
+        }
+        let better = if evict_idx.is_none() {
+            true
+        } else if tier > evict_tier {
+            true
+        } else if tier == evict_tier {
+            if meta.failed_count > evict_fails {
+                true
+            } else if meta.failed_count == evict_fails && meta.last_seen_ms < evict_seen {
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if better {
+            evict_idx = .Some(i)
+            evict_tier = tier
+            evict_fails = meta.failed_count
+            evict_seen = meta.last_seen_ms
+        }
+    }
+
+    if evict_idx is .Some(ei) {
+        let _ = try b.remove(ei)
+        let _ = try m.remove(ei)
+        b.push(node)
+        m.push(fresh_meta)
+        rt.buckets[idx] = move b
+        rt.bucket_meta[idx] = move m
+        rt.bucket_last_changed_ms[idx] = now_ms
+        true
+    } else {
+        false
+    }
+}
+
+pub fn RoutingTable6.node_count(rt: RoutingTable6) -> u64 {
+    let total: u64 = 0
+    for i in 0..rt.buckets.len() {
+        total += rt.buckets[i].len()
+    }
+    total
+}
+
+pub fn RoutingTable6.all_nodes(rt: RoutingTable6) -> Vec<CompactNode6> {
+    let all: Vec<CompactNode6> = []
+    for i in 0..rt.buckets.len() {
+        let b = rt.buckets[i]
+        for j in 0..b.len() {
+            all.push(b[j])
+        }
+    }
+    all
+}
+
+pub fn RoutingTable6.closest(rt: RoutingTable6, target: [u8; 20], limit: u64) -> Vec<CompactNode6> {
+    let all = rt.all_nodes()
+    all.sort_by { a, b =>
+        cmp_distance(xor_distance(a.id, target), xor_distance(b.id, target))
+    }
+    if all.len() > limit {
+        all.truncate(limit)
+    }
+    all
+}
+
+pub fn RoutingTable6.touch_bucket(mut rt: RoutingTable6, bucket_idx: u64, now_ms: u64) {
+    if bucket_idx < rt.bucket_last_changed_ms.len() {
+        rt.bucket_last_changed_ms[bucket_idx] = now_ms
+    }
+}
+
+pub fn RoutingTable6.stale_buckets(rt: RoutingTable6, now_ms: u64, stale_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rt.buckets.len() {
+        if rt.buckets[i].len() > 0 {
+            let last = rt.bucket_last_changed_ms[i]
+            if now_ms >= last && (now_ms - last) >= stale_ms {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// Encode a dual-stack routing table snapshot to bencode (`{"id": 20B, "nodes": ..., "nodes6": ..., "v": 1}`).
+pub fn encode_routing_table_snapshot(snap: RoutingTableSnapshot) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("id"),
+            value: bitblood_proto.bencode.Value.from_bytes(snap.self_id.to_vec()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes(snap.nodes)),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes6"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes6(snap.nodes6)),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("v"),
+            value: bitblood_proto.bencode.Value.from_int(SNAPSHOT_VERSION),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+/// Decode a bencoded routing table snapshot produced by `encode_routing_table_snapshot`.
+pub fn decode_routing_table_snapshot(raw: [u8]) -> RoutingTableSnapshot fails { DhtError } {
+    let val = try {
+        bitblood_proto.bencode.decode(raw)?
+    } catch {
+        _ => fail DhtError.BadPacket,
+    }
+    if val.dict_get_int("v") is .Some(v) {
+        if v != SNAPSHOT_VERSION {
+            fail DhtError.BadPacket
+        }
+    }
+    let self_id = to_array20(val.dict_get_bytes("id") ?? [])?
+    let nodes = if val.dict_get_bytes("nodes") is .Some(nb) {
+        decode_compact_nodes(nb)
+    } else {
+        []
+    }
+    let nodes6 = if val.dict_get_bytes("nodes6") is .Some(nb6) {
+        decode_compact_nodes6(nb6)
+    } else {
+        []
+    }
+    RoutingTableSnapshot {
+        self_id: self_id,
+        nodes: move nodes,
+        nodes6: move nodes6,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // KRPC Packet Encoders & Decoders
 // ---------------------------------------------------------------------------
@@ -368,12 +769,15 @@ pub enum DhtPacket {
         port: Option<u16>,
         implied_port: bool,
         token: Option<Vec<u8>>,
+        want: Vec<str>,
     },
     Response {
         tx_id: Vec<u8>,
         sender_id: [u8; 20],
         nodes: Vec<CompactNode>,
+        nodes6: Vec<CompactNode6>,
         peers: Vec<bitblood_proto.wire.PeerAddr>,
+        peers6: Vec<PeerAddr6>,
         token: Option<Vec<u8>>,
     },
     Error {
@@ -381,6 +785,30 @@ pub enum DhtPacket {
         code: i64,
         message: str,
     },
+}
+
+/// Encode BEP 32 `want` list (e.g. `["n4", "n6"]`) as a bencode list value.
+pub fn encode_want_list(want: [str]) -> bitblood_proto.bencode.Value {
+    let items: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(want.len())
+    for i in 0..want.len() {
+        items.push(bitblood_proto.bencode.Value.from_str(want[i]))
+    }
+    bitblood_proto.bencode.Value.from_list(move items)
+}
+
+/// Decode BEP 32 `want` bencode list value into strings (`"n4"`, `"n6"`, ...).
+pub fn decode_want_list(val: bitblood_proto.bencode.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if val.as_list_view() is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                if !s.is_empty() {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn encode_ping(tx_id: [u8], self_id: [u8; 20]) -> Vec<u8> {
@@ -394,7 +822,17 @@ pub fn encode_ping(tx_id: [u8], self_id: [u8; 20]) -> Vec<u8> {
 }
 
 pub fn encode_find_node(tx_id: [u8], self_id: [u8; 20], target: [u8; 20]) -> Vec<u8> {
-    let a = bitblood_proto.bencode.Value.from_dict([
+    encode_find_node_with_want(tx_id, self_id, target, [])
+}
+
+/// Encode a BEP 5 / BEP 32 `find_node` query with optional `want` list (e.g. `["n4", "n6"]`).
+pub fn encode_find_node_with_want(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    target: [u8; 20],
+    want: [str],
+) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
         bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("id"),
             value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
@@ -403,12 +841,28 @@ pub fn encode_find_node(tx_id: [u8], self_id: [u8; 20], target: [u8; 20]) -> Vec
             key: std.bytes.of_str("target"),
             value: bitblood_proto.bencode.Value.from_bytes(target.to_vec()),
         },
-    ])
-    encode_krpc_query(tx_id, "find_node", move a)
+    ]
+    if want.len() > 0 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("want"),
+            value: encode_want_list(want),
+        })
+    }
+    encode_krpc_query(tx_id, "find_node", bitblood_proto.bencode.Value.from_dict(move entries))
 }
 
 pub fn encode_get_peers(tx_id: [u8], self_id: [u8; 20], info_hash: [u8; 20]) -> Vec<u8> {
-    let a = bitblood_proto.bencode.Value.from_dict([
+    encode_get_peers_with_want(tx_id, self_id, info_hash, [])
+}
+
+/// Encode a BEP 5 / BEP 32 `get_peers` query with optional `want` list (e.g. `["n4", "n6"]`).
+pub fn encode_get_peers_with_want(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    info_hash: [u8; 20],
+    want: [str],
+) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
         bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("id"),
             value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
@@ -417,8 +871,14 @@ pub fn encode_get_peers(tx_id: [u8], self_id: [u8; 20], info_hash: [u8; 20]) -> 
             key: std.bytes.of_str("info_hash"),
             value: bitblood_proto.bencode.Value.from_bytes(info_hash.to_vec()),
         },
-    ])
-    encode_krpc_query(tx_id, "get_peers", move a)
+    ]
+    if want.len() > 0 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("want"),
+            value: encode_want_list(want),
+        })
+    }
+    encode_krpc_query(tx_id, "get_peers", bitblood_proto.bencode.Value.from_dict(move entries))
 }
 
 pub fn encode_announce_peer(
@@ -485,6 +945,69 @@ pub fn encode_nodes_reply(tx_id: [u8], self_id: [u8; 20], nodes: [CompactNode], 
             value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes(nodes)),
         },
     ]
+    if token is .Some(tok) {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("token"),
+            value: bitblood_proto.bencode.Value.from_bytes(tok.clone()),
+        })
+    }
+    encode_krpc_response(tx_id, bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+/// Encode a BEP 32 IPv6-only `nodes6` KRPC reply.
+pub fn encode_nodes6_reply(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    nodes6: [CompactNode6],
+    token: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("id"),
+            value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes6"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes6(nodes6)),
+        },
+    ]
+    if token is .Some(tok) {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("token"),
+            value: bitblood_proto.bencode.Value.from_bytes(tok.clone()),
+        })
+    }
+    encode_krpc_response(tx_id, bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+/// Encode a BEP 32 dual-stack KRPC reply carrying IPv4 `nodes` and/or IPv6 `nodes6`.
+pub fn encode_nodes_reply_dual(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    include_v4: bool,
+    nodes: [CompactNode],
+    include_v6: bool,
+    nodes6: [CompactNode6],
+    token: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("id"),
+            value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
+        },
+    ]
+    if include_v4 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes(nodes)),
+        })
+    }
+    if include_v6 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes6"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes6(nodes6)),
+        })
+    }
     if token is .Some(tok) {
         entries.push(bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("token"),
@@ -585,6 +1108,11 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
             false
         }
         let token = a.dict_get_bytes("token")
+        let want: Vec<str> = if a.dict_get("want") is .Some(wv) {
+            decode_want_list(wv)
+        } else {
+            []
+        }
         return DhtPacket.Query {
             tx_id: move tx_id,
             method: method,
@@ -594,6 +1122,7 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
             port: port,
             implied_port: implied_port,
             token: token,
+            want: move want,
         }
     }
 
@@ -607,14 +1136,32 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
         } else {
             []
         }
+        let nodes6 = if r.dict_get_bytes("nodes6") is .Some(nb6) {
+            decode_compact_nodes6(nb6)
+        } else {
+            []
+        }
         let peers: Vec<bitblood_proto.wire.PeerAddr> = []
+        let peers6: Vec<PeerAddr6> = []
         if r.dict_get("values") is .Some(vals) {
             if vals.as_list_view() is .Some(items) {
                 for i in 0..items.len() {
                     if items[i].as_bytes_view() is .Some(bs) {
-                        let dec = bitblood_proto.wire.decode_compact_peers_v4(bs)
-                        for j in 0..dec.len() {
-                            peers.push(dec[j])
+                        if bs.len() == 6 {
+                            let dec = bitblood_proto.wire.decode_compact_peers_v4(bs)
+                            for j in 0..dec.len() {
+                                peers.push(dec[j])
+                            }
+                        } else if bs.len() == COMPACT_PEER_V6_LEN {
+                            let dec6 = decode_compact_peers_v6(bs)
+                            for j in 0..dec6.len() {
+                                peers6.push(dec6[j])
+                            }
+                        } else if bs.len() > 6 && (bs.len() % 6 == 0) {
+                            let dec = bitblood_proto.wire.decode_compact_peers_v4(bs)
+                            for j in 0..dec.len() {
+                                peers.push(dec[j])
+                            }
                         }
                     }
                 }
@@ -625,7 +1172,9 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
             tx_id: move tx_id,
             sender_id: sender,
             nodes: move nodes,
+            nodes6: move nodes6,
             peers: move peers,
+            peers6: move peers6,
             token: token,
         }
     }
