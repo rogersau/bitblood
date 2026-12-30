@@ -1,0 +1,418 @@
+namespace bitblood.netbind
+
+// VPN Interface Binding & Fail-Closed Kill-Switch (Linux).
+// Validates interface names strictly, resolves assigned IPv4/IPv6 addresses without invoking
+// any shell, and refuses to fall back to `0.0.0.0` when `bind_interface` is configured and missing/down.
+
+pub const MAX_INTERFACE_NAME_LEN: u64 = 15 // Linux IFNAMSIZ - 1
+pub const IP_CMD_TIMEOUT_MS: u64 = 5000
+
+@derive(Eq, Show)
+pub enum InterfaceBindError {
+    InterfaceNotFound { name: str },
+    NoAddressOnInterface { name: str },
+    BindFailed { name: str, reason: str },
+    InvalidInterfaceName { name: str, reason: str },
+}
+
+pub fn InterfaceBindError.describe(err: InterfaceBindError) -> str {
+    match err {
+        InterfaceBindError.InterfaceNotFound { name } => "network interface '${name}' not found or down",
+        InterfaceBindError.NoAddressOnInterface { name } => "network interface '${name}' has no assigned IP address",
+        InterfaceBindError.BindFailed { name, reason } => "failed to bind on interface '${name}': ${reason}",
+        InterfaceBindError.InvalidInterfaceName { name, reason } => "invalid interface name '${name}': ${reason}",
+    }
+}
+
+/// Resolved IPv4 and/or IPv6 addresses assigned to a Linux network interface.
+@derive(Eq)
+pub struct InterfaceBinding {
+    pub name: str,
+    pub ipv4: Option<[u8; 4]>,
+    pub ipv6: Option<[u8; 16]>,
+}
+
+/// Validate that `name` matches `[A-Za-z0-9_.-]{1,15}`, does not start with `-`,
+/// is not `.` or `..`, and contains zero shell metacharacters or control bytes.
+pub fn validate_interface_name(name: str) -> Result<str, InterfaceBindError> {
+    if name.is_empty() {
+        return .Err(InterfaceBindError.InvalidInterfaceName {
+            name: name.clone(),
+            reason: "interface name is empty",
+        })
+    }
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() > MAX_INTERFACE_NAME_LEN {
+        return .Err(InterfaceBindError.InvalidInterfaceName {
+            name: name.clone(),
+            reason: "interface name exceeds 15 characters",
+        })
+    }
+    if name == "." || name == ".." {
+        return .Err(InterfaceBindError.InvalidInterfaceName {
+            name: name.clone(),
+            reason: "interface name cannot be '.' or '..'",
+        })
+    }
+    if bytes[0] == '-' {
+        return .Err(InterfaceBindError.InvalidInterfaceName {
+            name: name.clone(),
+            reason: "interface name cannot start with '-'",
+        })
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+            || b == '-'
+        if !ok {
+            return .Err(InterfaceBindError.InvalidInterfaceName {
+                name: name.clone(),
+                reason: "interface name contains forbidden character",
+            })
+        }
+    }
+    .Ok(name.clone())
+}
+
+/// Return `true` if `name` is a syntactically valid Linux interface name.
+pub fn is_valid_interface_name(name: str) -> bool {
+    validate_interface_name(name) is .Ok(_)
+}
+
+/// Resolve assigned IPv4 and IPv6 addresses for Linux interface `name` using `/proc/net/if_inet6`
+/// and direct execution of `ip -o addr show dev <name>` (no shell).
+pub fn resolve_interface(name: str) -> Result<InterfaceBinding, InterfaceBindError>
+needs { std.sys.Fs, std.sys.Process } {
+    let valid_name = match validate_interface_name(name) {
+        .Ok(n) => n,
+        .Err(err) => return .Err(err),
+    }
+
+    // 1. Read IPv6 address from `/proc/net/if_inet6` when available.
+    let proc_ipv6: Option<[u8; 16]> = try {
+        let content = std.sys.Fs.read_text("/proc/net/if_inet6")?
+        parse_proc_if_inet6(content, valid_name)
+    } catch {
+        _ => .None,
+    }
+
+    // 2. Run `ip -o addr show dev <valid_name>` directly without a shell.
+    let ip_res = run_ip_addr_show(valid_name)
+    match ip_res {
+        .Err(err) => .Err(err),
+        .Ok((ipv4_opt, cmd_ipv6_opt)) => {
+            let best_ipv6 = if proc_ipv6.is_some() { proc_ipv6 } else { cmd_ipv6_opt }
+            if ipv4_opt.is_none() && best_ipv6.is_none() {
+                return .Err(InterfaceBindError.NoAddressOnInterface { name: valid_name })
+            }
+            .Ok(InterfaceBinding {
+                name: valid_name,
+                ipv4: ipv4_opt,
+                ipv6: best_ipv6,
+            })
+        }
+    }
+}
+
+/// Fail-closed kill-switch IPv4 address resolver:
+/// - When `bind_interface` is empty, returns `.Ok([0, 0, 0, 0])` (wildcard bind permitted).
+/// - When `bind_interface` is non-empty, resolves that exact interface and returns its IPv4 address,
+///   strictly failing closed if the interface is invalid, missing, down, or lacks an IPv4 address
+///   (NEVER falls back to `0.0.0.0`).
+pub fn resolve_bind_ip_or_fail(bind_interface: str) -> Result<[u8; 4], InterfaceBindError>
+needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = std.text.trim(bind_interface)
+    if trimmed.is_empty() {
+        return .Ok([0u8, 0u8, 0u8, 0u8])
+    }
+    let binding = match resolve_interface(trimmed) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    match binding.ipv4 {
+        .Some(ip4) => .Ok(ip4),
+        .None => .Err(InterfaceBindError.NoAddressOnInterface { name: trimmed }),
+    }
+}
+
+/// Fail-closed kill-switch `SocketAddr` resolver (supports IPv4 with IPv6 fallback on the SAME
+/// interface, but NEVER falls back to wildcard `0.0.0.0` / `::` when `bind_interface` is non-empty).
+pub fn resolve_bind_sockaddr_or_fail(
+    bind_interface: str,
+    port: u16,
+) -> Result<std.sys.SocketAddr, InterfaceBindError>
+needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = std.text.trim(bind_interface)
+    if trimmed.is_empty() {
+        return .Ok(std.sys.SocketAddr.unspecified(port))
+    }
+    let binding = match resolve_interface(trimmed) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    if binding.ipv4 is .Some(ip4) {
+        return .Ok(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(ip4), port))
+    }
+    if binding.ipv6 is .Some(ip6) {
+        return .Ok(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip6), port))
+    }
+    .Err(InterfaceBindError.NoAddressOnInterface { name: trimmed })
+}
+
+/// Fail-closed TCP listener binder:
+/// - When `bind_interface` is empty, listens on `0.0.0.0:port`.
+/// - When `bind_interface` is non-empty, resolves `bind_interface` and binds strictly to its
+///   assigned IP address. If the interface is invalid, missing, down, or binding fails,
+///   fails closed with `InterfaceBindError` and NEVER falls back to `0.0.0.0`.
+pub fn bind_tcp_listener_on_interface(
+    bind_interface: str,
+    port: u16,
+) -> std.os.Fd
+needs { std.sys.Fs, std.sys.Process, std.sys.Net }
+fails { InterfaceBindError } {
+    let trimmed = std.text.trim(bind_interface)
+    let bind_addr = match resolve_bind_sockaddr_or_fail(trimmed, port) {
+        .Ok(addr) => addr,
+        .Err(err) => fail err,
+    }
+    try {
+        std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true })?
+    } catch {
+        io_err => fail InterfaceBindError.BindFailed {
+            name: if trimmed.is_empty() { "0.0.0.0" } else { trimmed },
+            reason: "${io_err}",
+        },
+    }
+}
+
+// ============================================================================
+// Pure Linux Output Parsers (exported for direct unit testing)
+// ============================================================================
+
+/// Parse `/proc/net/if_inet6` content for `iface_name`.
+/// Prefers non-link-local IPv6 addresses (e.g. global/ULA/host) over `fe80::/10` link-local.
+pub fn parse_proc_if_inet6(content: str, iface_name: str) -> Option<[u8; 16]> {
+    let fallback_ll: Option<[u8; 16]> = .None
+    let bytes = std.bytes.of_str(content)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            let line = std.text.from_utf8_lossy(bytes[start..i])
+            if parse_proc_if_inet6_line(line, iface_name) is .Some((ip6, is_link_local)) {
+                if !is_link_local {
+                    return .Some(ip6)
+                }
+                if fallback_ll.is_none() {
+                    fallback_ll = .Some(ip6)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        let line = std.text.from_utf8_lossy(bytes[start..bytes.len()])
+        if parse_proc_if_inet6_line(line, iface_name) is .Some((ip6, is_link_local)) {
+            if !is_link_local {
+                return .Some(ip6)
+            }
+            if fallback_ll.is_none() {
+                fallback_ll = .Some(ip6)
+            }
+        }
+    }
+    fallback_ll
+}
+
+/// Parse `ip -o addr show dev <iface>` stdout into `(Option<ipv4>, Option<ipv6>)`.
+/// Prefers non-link-local IPv6 addresses when multiple IPv6 entries exist.
+pub fn parse_ip_addr_output(stdout: str) -> (Option<[u8; 4]>, Option<[u8; 16]>) {
+    let ipv4: Option<[u8; 4]> = .None
+    let ipv6_global: Option<[u8; 16]> = .None
+    let ipv6_ll: Option<[u8; 16]> = .None
+
+    let bytes = std.bytes.of_str(stdout)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            let line = std.text.from_utf8_lossy(bytes[start..i])
+            parse_ip_addr_line(line, mut ipv4, mut ipv6_global, mut ipv6_ll)
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        let line = std.text.from_utf8_lossy(bytes[start..bytes.len()])
+        parse_ip_addr_line(line, mut ipv4, mut ipv6_global, mut ipv6_ll)
+    }
+    let best_v6 = if ipv6_global.is_some() { ipv6_global } else { ipv6_ll }
+    (ipv4, best_v6)
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn run_ip_addr_show(
+    iface: str,
+) -> Result<(Option<[u8; 4]>, Option<[u8; 16]>), InterfaceBindError>
+needs { std.sys.Process } {
+    let candidates: Vec<str> = ["ip", "/usr/sbin/ip", "/sbin/ip"]
+    let last_io_err: str = "ip binary not found"
+
+    for c_idx in 0..candidates.len() {
+        let cmd = std.sys.command(candidates[c_idx])
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "addr")
+        std.sys.arg(mut cmd, "show")
+        std.sys.arg(mut cmd, "dev")
+        std.sys.arg(mut cmd, iface)
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        std.sys.timeout(mut cmd, IP_CMD_TIMEOUT_MS * 1000000)
+
+        let res = try std.sys.Process.run_status(cmd)
+        match res {
+            .Ok(out) => {
+                if out.timed_out {
+                    return .Err(InterfaceBindError.BindFailed {
+                        name: iface.clone(),
+                        reason: "timed out querying interface addresses",
+                    })
+                }
+                match out.status {
+                    std.sys.Exit.Code { code } => {
+                        if code != 0u8 {
+                            return .Err(InterfaceBindError.InterfaceNotFound {
+                                name: iface.clone(),
+                            })
+                        }
+                        return .Ok(parse_ip_addr_output(out.stdout))
+                    }
+                    _ => {
+                        return .Err(InterfaceBindError.InterfaceNotFound {
+                            name: iface.clone(),
+                        })
+                    }
+                }
+            }
+            .Err(io_err) => {
+                last_io_err = "${io_err}"
+                if io_err.kind != std.sys.IoKind.NotFound {
+                    return .Err(InterfaceBindError.BindFailed {
+                        name: iface.clone(),
+                        reason: last_io_err,
+                    })
+                }
+            }
+        }
+    }
+
+    .Err(InterfaceBindError.BindFailed {
+        name: iface.clone(),
+        reason: last_io_err,
+    })
+}
+
+priv fn parse_proc_if_inet6_line(line: str, iface_name: str) -> Option<([u8; 16], bool)> {
+    let fields = split_ws(line)
+    if fields.len() < 6 {
+        return .None
+    }
+    if fields[5] != iface_name {
+        return .None
+    }
+    let hex32 = fields[0]
+    let .Some(ip6) = decode_hex16(hex32) else {
+        return .None
+    }
+    // Scope `20` (hex) or `fe80::/10` indicates link-local IPv6.
+    let is_ll = fields[3] == "20" || (ip6[0] == 0xFEu8 && (ip6[1] & 0xC0u8) == 0x80u8)
+    .Some((ip6, is_ll))
+}
+
+priv fn parse_ip_addr_line(
+    line: str,
+    mut ipv4: Option<[u8; 4]>,
+    mut ipv6_global: Option<[u8; 16]>,
+    mut ipv6_ll: Option<[u8; 16]>,
+) {
+    let fields = split_ws(line)
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let tok = fields[i]
+        if tok == "inet" && ipv4.is_none() {
+            let ip_part = strip_cidr_prefix(fields[i + 1])
+            if bitblood_proto.tracker.parse_ipv4(ip_part) is .Some(oct4) {
+                ipv4 = .Some(oct4)
+            }
+        } else if tok == "inet6" {
+            let ip_part = strip_cidr_prefix(fields[i + 1])
+            if bitblood_proto.tracker.parse_ipv6(ip_part) is .Some(oct16) {
+                let is_ll = oct16[0] == 0xFEu8 && (oct16[1] & 0xC0u8) == 0x80u8
+                if !is_ll && ipv6_global.is_none() {
+                    ipv6_global = .Some(oct16)
+                } else if is_ll && ipv6_ll.is_none() {
+                    ipv6_ll = .Some(oct16)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn strip_cidr_prefix(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            return std.text.from_utf8_lossy(bytes[0..i])
+        }
+    }
+    s.clone()
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && is_ws(bytes[i]) {
+            i += 1
+        }
+        let start = i
+        while i < bytes.len() && !is_ws(bytes[i]) {
+            i += 1
+        }
+        if i > start {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+        }
+    }
+    out
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn decode_hex16(hex: str) -> Option<[u8; 16]> {
+    let bytes = std.bytes.of_str(hex)
+    if bytes.len() != 32 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        let .Some(hi) = hex_nibble(bytes[i * 2]) else { return .None }
+        let .Some(lo) = hex_nibble(bytes[i * 2 + 1]) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}

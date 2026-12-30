@@ -9,11 +9,26 @@ pub enum MetainfoError {
     HashMismatch,
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
+pub enum TorrentFormat {
+    V1,
+    V2,
+    Hybrid,
+}
+
+@derive(Eq)
+pub struct PieceLayer {
+    pub pieces_root: [u8; 32],
+    pub hashes: Vec<[u8; 32]>,
+}
+
+@derive(Eq)
 pub struct FileEntry {
     pub path: Vec<str>,
     pub length: u64,
     pub offset: u64,
+    pub is_padding: bool = false,
+    pub pieces_root: Option<[u8; 32]> = .None,
 }
 
 @derive(Eq)
@@ -30,26 +45,120 @@ pub struct Metainfo {
     pub announce: Option<str>,
     pub announce_list: Vec<Vec<str>>,
     pub is_private: bool,
-    pub comment: Option<str>,
-    pub created_by: Option<str>,
-    pub creation_date: Option<i64>,
+    pub comment: Option<str> = .None,
+    pub created_by: Option<str> = .None,
+    pub creation_date: Option<i64> = .None,
+    pub format: TorrentFormat = TorrentFormat.V1,
+    pub info_hash_v2: Option<[u8; 32]> = .None,
+    pub info_hash_v2_hex: str = "",
+    pub piece_layers: Vec<PieceLayer> = [],
+    pub url_list: Vec<str> = [],
 }
 
 pub fn Metainfo.piece_count(m: Metainfo) -> u64 {
-    m.pieces.len()
+    if m.pieces.len() > 0 {
+        return m.pieces.len()
+    }
+    if m.piece_length == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.length > 0 && !f.is_padding {
+            count += (f.length + m.piece_length - 1) / m.piece_length
+        }
+    }
+    count
 }
 
 pub fn Metainfo.piece_size(m: Metainfo, piece_index: u64) -> u64 {
-    let count = m.pieces.len()
-    if piece_index >= count || m.total_length == 0 {
+    if m.pieces.len() > 0 {
+        let count = m.pieces.len()
+        if piece_index >= count || m.total_length == 0 {
+            return 0
+        }
+        if piece_index + 1 < count {
+            return m.piece_length
+        } else {
+            let rem = m.total_length % m.piece_length
+            return if rem == 0 { m.piece_length } else { rem }
+        }
+    }
+    if m.piece_length == 0 {
         return 0
     }
-    if piece_index + 1 < count {
-        m.piece_length
-    } else {
-        let rem = m.total_length % m.piece_length
-        if rem == 0 { m.piece_length } else { rem }
+    let piece_start = piece_index * m.piece_length
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.length == 0 || f.is_padding {
+            continue
+        }
+        let f_end = f.offset + f.length
+        if piece_start >= f.offset && piece_start < f_end {
+            return std.num.min(m.piece_length, f_end - piece_start)
+        }
     }
+    0
+}
+
+/// Sum of lengths of all non-padding files in `m`.
+pub fn Metainfo.content_length(m: Metainfo) -> u64 {
+    let sum: u64 = 0
+    for i in 0..m.files.len() {
+        if !m.files[i].is_padding {
+            sum += m.files[i].length
+        }
+    }
+    sum
+}
+
+/// Find the BEP 52 piece layer hashes corresponding to `root`, if present.
+pub fn Metainfo.piece_layer_for_root(m: Metainfo, root: [u8; 32]) -> Option<Vec<[u8; 32]>> {
+    for i in 0..m.piece_layers.len() {
+        if m.piece_layers[i].pieces_root == root {
+            return .Some(m.piece_layers[i].hashes.clone())
+        }
+    }
+    .None
+}
+
+/// Look up the expected BEP 52 SHA-256 piece hash and owning file's total length
+/// for global `piece_index` (works for both V2-only and Hybrid torrents).
+pub fn Metainfo.v2_piece_hash(m: Metainfo, piece_index: u64) -> Option<([u8; 32], u64)> {
+    if m.piece_length == 0 {
+        return .None
+    }
+    let piece_start = piece_index * m.piece_length
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.length == 0 || f.is_padding {
+            continue
+        }
+        let f_end = f.offset + f.length
+        if piece_start >= f.offset && piece_start < f_end {
+            let .Some(root) = f.pieces_root else {
+                return .None
+            }
+            if f.offset > piece_start || ((piece_start - f.offset) % m.piece_length) != 0 {
+                return .None
+            }
+            let local_piece = (piece_start - f.offset) / m.piece_length
+            if f.length <= m.piece_length {
+                if local_piece == 0 {
+                    return .Some((root, f.length))
+                }
+                return .None
+            }
+            if m.piece_layer_for_root(root) is .Some(hashes) {
+                if local_piece < hashes.len() {
+                    return .Some((hashes[local_piece], f.length))
+                }
+            }
+            return .None
+        }
+    }
+    .None
 }
 
 pub fn Metainfo.all_trackers(m: Metainfo) -> Vec<str> {
@@ -69,6 +178,11 @@ pub fn Metainfo.all_trackers(m: Metainfo) -> Vec<str> {
         }
     }
     out
+}
+
+/// Alias for `parse_torrent`.
+pub fn parse_metainfo(raw: [u8]) -> Metainfo fails { MetainfoError } {
+    parse_torrent(raw)?
 }
 
 pub fn parse_torrent(raw: [u8]) -> Metainfo fails { MetainfoError } {
@@ -104,6 +218,94 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { MetainfoError } {
             }
         }
     }
+
+    // BEP 19 url-list: single string or list of strings.
+    let url_list: Vec<str> = []
+    if root.dict_get("url-list") is .Some(ul_val) {
+        if ul_val.as_str() is .Some(single_url) {
+            if !single_url.is_empty() {
+                url_list.push(single_url)
+            }
+        } else if ul_val.as_list_view() is .Some(items) {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(u) {
+                    if !u.is_empty() && !url_list.contains(u) {
+                        url_list.push(u)
+                    }
+                }
+            }
+        } else {
+            fail MetainfoError.InvalidField { name: "url-list" }
+        }
+    }
+
+    // BEP 52 piece layers: dict mapping 32-byte pieces_root -> concatenated 32-byte piece hashes.
+    let piece_layers: Vec<PieceLayer> = []
+    if root.dict_get("piece layers") is .Some(pl_val) {
+        match pl_val {
+            bitblood_proto.bencode.Value.Dict { entries } => {
+                for i in 0..entries.len() {
+                    let key_bytes = entries[i].key
+                    if key_bytes.len() != 32 {
+                        fail MetainfoError.InvalidField { name: "piece layers" }
+                    }
+                    let root_hash = slice_to_hash32(key_bytes)?
+                    let .Some(layer_bytes) = entries[i].value.as_bytes_view() else {
+                        fail MetainfoError.InvalidField { name: "piece layers" }
+                    }
+                    if layer_bytes.len() == 0 || (layer_bytes.len() % 32) != 0 {
+                        fail MetainfoError.InvalidField { name: "piece layers" }
+                    }
+                    let num_hashes = layer_bytes.len() / 32
+                    let hashes: Vec<[u8; 32]> = Vec.with_capacity(num_hashes)
+                    for j in 0..num_hashes {
+                        let base = j * 32
+                        let h: [u8; 32] = [0u8; 32]
+                        for k in 0..32 {
+                            h[k] = layer_bytes[base + k]
+                        }
+                        hashes.push(h)
+                    }
+                    piece_layers.push(PieceLayer {
+                        pieces_root: root_hash,
+                        hashes: move hashes,
+                    })
+                }
+            },
+            _ => fail MetainfoError.InvalidField { name: "piece layers" },
+        }
+    }
+
+    // Validate piece layers against file roots when present on V2/Hybrid torrents.
+    if meta.format != TorrentFormat.V1 && piece_layers.len() > 0 {
+        let blocks_per_piece = meta.piece_length / bitblood_proto.merkle.BLOCK_SIZE
+        let layer_height = bitblood_proto.merkle.log2_exact(blocks_per_piece)
+        for i in 0..piece_layers.len() {
+            let pl = piece_layers[i]
+            let computed_root = bitblood_proto.merkle.merkle_root_at_layer(pl.hashes, layer_height)
+            if !std.crypto.ct_eq(computed_root, pl.pieces_root) {
+                fail MetainfoError.InvalidField { name: "piece layers" }
+            }
+        }
+        // Check that every multi-piece file with a matching layer has the expected number of piece hashes.
+        for i in 0..meta.files.len() {
+            let f = meta.files[i]
+            if f.is_padding || f.length <= meta.piece_length {
+                continue
+            }
+            if f.pieces_root is .Some(froot) {
+                let want_count = (f.length + meta.piece_length - 1) / meta.piece_length
+                for j in 0..piece_layers.len() {
+                    if piece_layers[j].pieces_root == froot {
+                        if piece_layers[j].hashes.len() != want_count {
+                            fail MetainfoError.InvalidField { name: "piece layers" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let comment = root.dict_get_str_lossy("comment")
     let created_by = root.dict_get_str_lossy("created by")
     let creation_date = root.dict_get_int("creation date")
@@ -124,21 +326,71 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { MetainfoError } {
         comment: comment,
         created_by: created_by,
         creation_date: creation_date,
+        format: meta.format,
+        info_hash_v2: meta.info_hash_v2,
+        info_hash_v2_hex: meta.info_hash_v2_hex,
+        piece_layers: move piece_layers,
+        url_list: move url_list,
     }
 }
 
-pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metainfo fails { MetainfoError } {
-    let hash = std.crypto.sha1(raw_info)
-    if expected_hash is .Some(want) {
-        if hash != want {
+/// Parse raw `info` dictionary bytes with optional expected 32-byte BEP 52 SHA-256 hash check.
+pub fn parse_info_dict_v2(
+    raw_info: [u8],
+    expected_hash_v2: Option<[u8; 32]>,
+) -> Metainfo fails { MetainfoError } {
+    if expected_hash_v2 is .Some(want) {
+        let actual = std.crypto.sha256(raw_info)
+        if !std.crypto.ct_eq(actual, want) {
             fail MetainfoError.HashMismatch
         }
     }
+    parse_info_dict(raw_info, .None)?
+}
+
+pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metainfo fails { MetainfoError } {
     let info = try {
         bitblood_proto.bencode.decode(raw_info)?
     } catch {
         err => fail MetainfoError.BadBencode { err: err },
     }
+    let meta_version = info.dict_get_int("meta version")
+    let has_v2 = match meta_version {
+        .Some(2) => true,
+        .Some(1) => false,
+        .Some(_) => fail MetainfoError.InvalidField { name: "meta version" },
+        .None => false,
+    }
+    let has_v1_pieces = info.dict_get("pieces") is .Some(_)
+
+    let format = if has_v2 && has_v1_pieces {
+        TorrentFormat.Hybrid
+    } else if has_v2 {
+        TorrentFormat.V2
+    } else {
+        TorrentFormat.V1
+    }
+
+    let hash_v2_opt: Option<[u8; 32]> = if has_v2 {
+        .Some(std.crypto.sha256(raw_info))
+    } else {
+        .None
+    }
+    let hash: [u8; 20] = match format {
+        TorrentFormat.V2 => {
+            let .Some(h2) = hash_v2_opt else {
+                fail MetainfoError.HashMismatch
+            }
+            truncate_v2_hash(h2)
+        },
+        _ => std.crypto.sha1(raw_info),
+    }
+    if expected_hash is .Some(want) {
+        if !std.crypto.ct_eq(hash, want) {
+            fail MetainfoError.HashMismatch
+        }
+    }
+
     let name_opt = info.dict_get_str_lossy("name.utf-8")
     let name = if name_opt is .Some(n) {
         n
@@ -154,93 +406,160 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
         fail MetainfoError.InvalidField { name: "piece length" }
     }
     let piece_length = pl_i64.to_u64()
-
-    let pieces_bytes = info.dict_get_bytes("pieces") ?? []
-    if pieces_bytes.len() == 0 || (pieces_bytes.len() % 20) != 0 {
-        fail MetainfoError.InvalidField { name: "pieces" }
-    }
-    let piece_count = pieces_bytes.len() / 20
-    let pieces: Vec<[u8; 20]> = Vec.with_capacity(piece_count)
-    for i in 0..piece_count {
-        let base = i * 20
-        let h: [u8; 20] = [0u8; 20]
-        for j in 0..20 {
-            h[j] = pieces_bytes[base + j]
+    if has_v2 {
+        if piece_length < bitblood_proto.merkle.BLOCK_SIZE || !bitblood_proto.merkle.is_power_of_two(piece_length) {
+            fail MetainfoError.InvalidField { name: "piece length" }
         }
-        pieces.push(h)
     }
 
+    // Parse v2 file tree when meta version == 2.
+    let v2_files: Vec<FileEntry> = []
+    let v2_is_multi = false
+    if has_v2 {
+        let .Some(ft_val) = info.dict_get("file tree") else {
+            fail MetainfoError.MissingField { name: "file tree" }
+        }
+        let prefix: Vec<str> = []
+        let aligned_off: u64 = 0
+        parse_file_tree_node(ft_val, prefix, piece_length, mut v2_files, mut aligned_off, 0)?
+        if v2_files.len() == 0 {
+            fail MetainfoError.InvalidField { name: "file tree" }
+        }
+        if v2_files.len() == 1 && v2_files[0].path.len() == 1 && v2_files[0].path[0] == name {
+            v2_is_multi = false
+        } else {
+            v2_is_multi = true
+        }
+    }
+
+    let pieces: Vec<[u8; 20]> = []
     let files: Vec<FileEntry> = []
     let total_length: u64 = 0
     let is_multi_file = false
 
-    if info.dict_get("files") is .Some(files_val) {
-        is_multi_file = true
-        let .Some(file_list) = files_val.as_list_view() else {
-            fail MetainfoError.InvalidField { name: "files" }
+    if format == TorrentFormat.V2 {
+        // Pure BEP 52 v2 torrent (no v1 pieces/files).
+        for i in 0..v2_files.len() {
+            total_length += v2_files[i].length
         }
-        if file_list.len() == 0 {
-            fail MetainfoError.InvalidField { name: "files" }
-        }
-        for i in 0..file_list.len() {
-            let f = file_list[i]
-            let flen_i64 = f.dict_get_int("length") ?? -1
-            if flen_i64 < 0 {
-                fail MetainfoError.InvalidField { name: "files.length" }
-            }
-            let flen = flen_i64.to_u64()
-            let path_val_opt = f.dict_get("path.utf-8")
-            let path_val = if path_val_opt is .Some(pv) {
-                pv
-            } else if f.dict_get("path") is .Some(pv) {
-                pv
-            } else {
-                fail MetainfoError.MissingField { name: "files.path" }
-            }
-            let .Some(segs) = path_val.as_list_view() else {
-                fail MetainfoError.InvalidField { name: "files.path" }
-            }
-            if segs.len() == 0 {
-                fail MetainfoError.InvalidField { name: "files.path" }
-            }
-            let rel_path: Vec<str> = Vec.with_capacity(segs.len())
-            for s_idx in 0..segs.len() {
-                let seg = segs[s_idx].as_str_lossy() ?? ""
-                validate_segment(seg)?
-                rel_path.push(seg)
-            }
-            files.push(FileEntry {
-                path: move rel_path,
-                length: flen,
-                offset: total_length,
-            })
-            total_length += flen
-        }
+        files = move v2_files
+        is_multi_file = v2_is_multi
     } else {
-        let len_i64 = info.dict_get_int("length") ?? -1
-        if len_i64 < 0 {
-            fail MetainfoError.MissingField { name: "length" }
-        }
-        total_length = len_i64.to_u64()
-        let p: Vec<str> = []
-        p.push(name.clone())
-        files.push(FileEntry {
-            path: move p,
-            length: total_length,
-            offset: 0,
-        })
-    }
-
-    // Verify piece count matches total_length (allowing 0-byte edge case).
-    if total_length > 0 {
-        let expected_pieces = (total_length + piece_length - 1) / piece_length
-        if expected_pieces != pieces.len() {
+        // V1 or Hybrid torrent: parse v1 pieces & files/length.
+        let pieces_bytes = info.dict_get_bytes("pieces") ?? []
+        if pieces_bytes.len() == 0 || (pieces_bytes.len() % 20) != 0 {
             fail MetainfoError.InvalidField { name: "pieces" }
+        }
+        let piece_count = pieces_bytes.len() / 20
+        pieces = Vec.with_capacity(piece_count)
+        for i in 0..piece_count {
+            let base = i * 20
+            let h: [u8; 20] = [0u8; 20]
+            for j in 0..20 {
+                h[j] = pieces_bytes[base + j]
+            }
+            pieces.push(h)
+        }
+
+        if info.dict_get("files") is .Some(files_val) {
+            is_multi_file = true
+            let .Some(file_list) = files_val.as_list_view() else {
+                fail MetainfoError.InvalidField { name: "files" }
+            }
+            if file_list.len() == 0 {
+                fail MetainfoError.InvalidField { name: "files" }
+            }
+            for i in 0..file_list.len() {
+                let f = file_list[i]
+                let flen_i64 = f.dict_get_int("length") ?? -1
+                if flen_i64 < 0 {
+                    fail MetainfoError.InvalidField { name: "files.length" }
+                }
+                let flen = flen_i64.to_u64()
+                let path_val_opt = f.dict_get("path.utf-8")
+                let path_val = if path_val_opt is .Some(pv) {
+                    pv
+                } else if f.dict_get("path") is .Some(pv) {
+                    pv
+                } else {
+                    fail MetainfoError.MissingField { name: "files.path" }
+                }
+                let .Some(segs) = path_val.as_list_view() else {
+                    fail MetainfoError.InvalidField { name: "files.path" }
+                }
+                if segs.len() == 0 {
+                    fail MetainfoError.InvalidField { name: "files.path" }
+                }
+                let rel_path: Vec<str> = Vec.with_capacity(segs.len())
+                for s_idx in 0..segs.len() {
+                    let seg = segs[s_idx].as_str_lossy() ?? ""
+                    validate_segment(seg)?
+                    rel_path.push(seg)
+                }
+                let attr_str = f.dict_get_str_lossy("attr") ?? ""
+                let is_pad = attr_str.contains("p")
+                files.push(FileEntry {
+                    path: move rel_path,
+                    length: flen,
+                    offset: total_length,
+                    is_padding: is_pad,
+                    pieces_root: .None,
+                })
+                total_length += flen
+            }
+        } else {
+            let len_i64 = info.dict_get_int("length") ?? -1
+            if len_i64 < 0 {
+                fail MetainfoError.MissingField { name: "length" }
+            }
+            total_length = len_i64.to_u64()
+            let p: Vec<str> = []
+            p.push(name.clone())
+            files.push(FileEntry {
+                path: move p,
+                length: total_length,
+                offset: 0,
+                is_padding: false,
+                pieces_root: .None,
+            })
+        }
+
+        // Verify piece count matches total_length (allowing 0-byte edge case).
+        if total_length > 0 {
+            let expected_pieces = (total_length + piece_length - 1) / piece_length
+            if expected_pieces != pieces.len() {
+                fail MetainfoError.InvalidField { name: "pieces" }
+            }
+        }
+
+        // For Hybrid torrents, attach BEP 52 pieces_root from `file tree` onto matching v1 entries.
+        if format == TorrentFormat.Hybrid {
+            for vi in 0..v2_files.len() {
+                let vf = v2_files[vi]
+                let matched = false
+                for fi in 0..files.len() {
+                    if !files[fi].is_padding && files[fi].path == vf.path {
+                        if files[fi].length != vf.length {
+                            fail MetainfoError.InvalidField { name: "file tree" }
+                        }
+                        if files[fi].length > 0 && (files[fi].offset % piece_length) != 0 {
+                            fail MetainfoError.InvalidField { name: "file tree" }
+                        }
+                        files[fi].pieces_root = vf.pieces_root
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    fail MetainfoError.InvalidField { name: "file tree" }
+                }
+            }
         }
     }
 
     let is_private = (info.dict_get_int("private") ?? 0) == 1
     let hex = hash_to_hex(hash)
+    let hex_v2 = if hash_v2_opt is .Some(h2) { hash_v2_to_hex(h2) } else { "" }
 
     Metainfo {
         info_hash: hash,
@@ -258,10 +577,109 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
         comment: .None,
         created_by: .None,
         creation_date: .None,
+        format: format,
+        info_hash_v2: hash_v2_opt,
+        info_hash_v2_hex: hex_v2,
+        piece_layers: [],
+        url_list: [],
     }
 }
 
+priv fn parse_file_tree_node(
+    node: bitblood_proto.bencode.Value,
+    prefix: Vec<str>,
+    piece_length: u64,
+    mut out: Vec<FileEntry>,
+    mut aligned_off: u64,
+    depth: u64,
+) fails { MetainfoError } {
+    if depth > bitblood_proto.bencode.MAX_DEPTH {
+        fail MetainfoError.InvalidField { name: "file tree" }
+    }
+    match node {
+        bitblood_proto.bencode.Value.Dict { entries } => {
+            for i in 0..entries.len() {
+                let k_bytes = entries[i].key
+                let val = entries[i].value
+                if k_bytes.len() == 0 {
+                    // Empty key "" indicates file metadata dictionary.
+                    if prefix.len() == 0 {
+                        fail MetainfoError.InvalidField { name: "file tree" }
+                    }
+                    let len_i64 = val.dict_get_int("length") ?? -1
+                    if len_i64 < 0 {
+                        fail MetainfoError.InvalidField { name: "file tree.length" }
+                    }
+                    let flen = len_i64.to_u64()
+                    let attr_str = val.dict_get_str_lossy("attr") ?? ""
+                    let is_pad = attr_str.contains("p")
+                    let root_opt: Option<[u8; 32]> = if flen > 0 {
+                        let .Some(rb) = val.dict_get_bytes("pieces root") else {
+                            fail MetainfoError.MissingField { name: "pieces root" }
+                        }
+                        if rb.len() != 32 {
+                            fail MetainfoError.InvalidField { name: "pieces root" }
+                        }
+                        .Some(slice_to_hash32(rb)?)
+                    } else {
+                        if val.dict_get("pieces root") is .Some(_) {
+                            fail MetainfoError.InvalidField { name: "pieces root" }
+                        }
+                        .None
+                    }
+                    let file_off = aligned_off
+                    if flen > 0 {
+                        let pieces_needed = (flen + piece_length - 1) / piece_length
+                        aligned_off += pieces_needed * piece_length
+                    }
+                    out.push(FileEntry {
+                        path: prefix.clone(),
+                        length: flen,
+                        offset: file_off,
+                        is_padding: is_pad,
+                        pieces_root: root_opt,
+                    })
+                } else {
+                    let seg = try {
+                        std.text.from_utf8_slice(k_bytes)?
+                    } catch {
+                        std.Malformed { .. } => std.text.from_utf8_lossy(k_bytes),
+                    }
+                    validate_segment(seg)?
+                    let next_prefix = prefix.clone()
+                    next_prefix.push(seg)
+                    parse_file_tree_node(val, next_prefix, piece_length, mut out, mut aligned_off, depth + 1)?
+                }
+            }
+        },
+        _ => fail MetainfoError.InvalidField { name: "file tree" },
+    }
+}
+
+priv fn slice_to_hash32(data: [u8]) -> [u8; 32] fails { MetainfoError } {
+    if data.len() != 32 {
+        fail MetainfoError.InvalidField { name: "hash_v2" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[i]
+    }
+    out
+}
+
+pub fn truncate_v2_hash(hash: [u8; 32]) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = hash[i]
+    }
+    out
+}
+
 pub fn hash_to_hex(hash: [u8; 20]) -> str {
+    std.enc.hex_str(hash)
+}
+
+pub fn hash_v2_to_hex(hash: [u8; 32]) -> str {
     std.enc.hex_str(hash)
 }
 
@@ -271,6 +689,19 @@ pub fn hex_to_hash(hex: str) -> [u8; 20] fails { MetainfoError } {
     }
     let out: [u8; 20] = [0u8; 20]
     for i in 0..20 {
+        let hi = hex_nibble(hex.byte(i * 2))?
+        let lo = hex_nibble(hex.byte(i * 2 + 1))?
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+pub fn hex_to_hash_v2(hex: str) -> [u8; 32] fails { MetainfoError } {
+    if hex.len() != 64 {
+        fail MetainfoError.InvalidField { name: "info_hash_v2" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
         let hi = hex_nibble(hex.byte(i * 2))?
         let lo = hex_nibble(hex.byte(i * 2 + 1))?
         out[i] = (hi << 4u8) | lo

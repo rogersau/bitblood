@@ -1,0 +1,515 @@
+namespace bitblood.socks5
+
+// RFC 1928 SOCKS5 Proxy Client with RFC 1929 Username/Password Authentication.
+// Note: Blood 0.0.27 represents live TCP streams as linear `std.os.Fd` handles
+// managed by `std.sys.Net` (consistent with `bitblood.peer` and `bitblood.mse_stream`).
+
+pub const SOCKS5_VERSION: u8 = 0x05u8
+pub const AUTH_NONE: u8 = 0x00u8
+pub const AUTH_USERPASS: u8 = 0x02u8
+pub const AUTH_NO_ACCEPTABLE: u8 = 0xFFu8
+pub const USERPASS_VERSION: u8 = 0x01u8
+
+pub const CMD_CONNECT: u8 = 0x01u8
+
+pub const ATYP_IPV4: u8 = 0x01u8
+pub const ATYP_DOMAIN: u8 = 0x03u8
+pub const ATYP_IPV6: u8 = 0x04u8
+
+pub const REP_SUCCEEDED: u8 = 0x00u8
+pub const REP_GENERAL_FAILURE: u8 = 0x01u8
+pub const REP_NOT_ALLOWED: u8 = 0x02u8
+pub const REP_NETWORK_UNREACHABLE: u8 = 0x03u8
+pub const REP_HOST_UNREACHABLE: u8 = 0x04u8
+pub const REP_CONNECTION_REFUSED: u8 = 0x05u8
+pub const REP_TTL_EXPIRED: u8 = 0x06u8
+pub const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07u8
+pub const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08u8
+
+pub const DEFAULT_SOCKS5_PORT: u16 = 1080u16
+pub const DEFAULT_SOCKS5_TIMEOUT_MS: u64 = 10000
+
+/// SOCKS5 proxy client configuration.
+@derive(Eq, Show)
+pub struct Socks5Config {
+    pub enabled: bool = false,
+    pub host: str = "",
+    pub port: u16 = DEFAULT_SOCKS5_PORT,
+    pub username: str = "",
+    pub password: str = "",
+}
+
+pub fn Socks5Config.default() -> Socks5Config {
+    Socks5Config {}
+}
+
+pub fn Socks5Config.has_credentials(cfg: Socks5Config) -> bool {
+    !cfg.username.is_empty()
+}
+
+/// Destination endpoint requested via SOCKS5 `CONNECT`.
+@derive(Eq, Show)
+pub enum Socks5Target {
+    Ipv4 { ip: [u8; 4], port: u16 },
+    Domain { host: str, port: u16 },
+    Ipv6 { ip: [u8; 16], port: u16 },
+}
+
+/// RFC 1928 / RFC 1929 SOCKS5 client error types with full reply-code mapping (`0x01..0x08`).
+@derive(Eq, Show)
+pub enum Socks5Error {
+    Disabled,
+    InvalidConfig { reason: str },
+    InvalidTarget { reason: str },
+    InvalidCredentials { reason: str },
+    DnsResolutionFailed { host: str },
+    Timeout,
+    Eof,
+    ProtocolError { reason: str },
+    NoAcceptableAuthMethod,
+    AuthFailed { status: u8 },
+    GeneralFailure,
+    ConnectionNotAllowed,
+    NetworkUnreachable,
+    HostUnreachable,
+    ConnectionRefused,
+    TtlExpired,
+    CommandNotSupported,
+    AddressTypeNotSupported,
+    UnknownReplyCode { code: u8 },
+    Io { err: std.sys.IoError },
+}
+
+pub fn Socks5Error.describe(err: Socks5Error) -> str {
+    match err {
+        Socks5Error.Disabled => "SOCKS5 proxy is disabled",
+        Socks5Error.InvalidConfig { reason } => "invalid SOCKS5 config: ${reason}",
+        Socks5Error.InvalidTarget { reason } => "invalid SOCKS5 target: ${reason}",
+        Socks5Error.InvalidCredentials { reason } => "invalid SOCKS5 credentials: ${reason}",
+        Socks5Error.DnsResolutionFailed { host } => "failed to resolve SOCKS5 proxy host '${host}'",
+        Socks5Error.Timeout => "SOCKS5 handshake timed out",
+        Socks5Error.Eof => "SOCKS5 proxy closed connection unexpectedly",
+        Socks5Error.ProtocolError { reason } => "SOCKS5 protocol error: ${reason}",
+        Socks5Error.NoAcceptableAuthMethod => "SOCKS5 proxy rejected all offered auth methods",
+        Socks5Error.AuthFailed { status } => "SOCKS5 username/password authentication failed (status=${status})",
+        Socks5Error.GeneralFailure => "SOCKS5 reply 0x01: general SOCKS server failure",
+        Socks5Error.ConnectionNotAllowed => "SOCKS5 reply 0x02: connection not allowed by ruleset",
+        Socks5Error.NetworkUnreachable => "SOCKS5 reply 0x03: network unreachable",
+        Socks5Error.HostUnreachable => "SOCKS5 reply 0x04: host unreachable",
+        Socks5Error.ConnectionRefused => "SOCKS5 reply 0x05: connection refused",
+        Socks5Error.TtlExpired => "SOCKS5 reply 0x06: TTL expired",
+        Socks5Error.CommandNotSupported => "SOCKS5 reply 0x07: command not supported",
+        Socks5Error.AddressTypeNotSupported => "SOCKS5 reply 0x08: address type not supported",
+        Socks5Error.UnknownReplyCode { code } => "SOCKS5 unknown reply code ${code}",
+        Socks5Error.Io { err: ioe } => "SOCKS5 I/O error: ${ioe}",
+    }
+}
+
+/// Map an RFC 1928 `REP` reply byte (`0x00..0xFF`) to `.None` on success or `.Some(Socks5Error)` on error.
+pub fn map_reply_code(rep: u8) -> Option<Socks5Error> {
+    if rep == REP_SUCCEEDED {
+        return .None
+    }
+    if rep == REP_GENERAL_FAILURE {
+        return .Some(Socks5Error.GeneralFailure)
+    }
+    if rep == REP_NOT_ALLOWED {
+        return .Some(Socks5Error.ConnectionNotAllowed)
+    }
+    if rep == REP_NETWORK_UNREACHABLE {
+        return .Some(Socks5Error.NetworkUnreachable)
+    }
+    if rep == REP_HOST_UNREACHABLE {
+        return .Some(Socks5Error.HostUnreachable)
+    }
+    if rep == REP_CONNECTION_REFUSED {
+        return .Some(Socks5Error.ConnectionRefused)
+    }
+    if rep == REP_TTL_EXPIRED {
+        return .Some(Socks5Error.TtlExpired)
+    }
+    if rep == REP_COMMAND_NOT_SUPPORTED {
+        return .Some(Socks5Error.CommandNotSupported)
+    }
+    if rep == REP_ADDRESS_TYPE_NOT_SUPPORTED {
+        return .Some(Socks5Error.AddressTypeNotSupported)
+    }
+    .Some(Socks5Error.UnknownReplyCode { code: rep })
+}
+
+// ============================================================================
+// Pure RFC 1928 / RFC 1929 Wire Builders
+// ============================================================================
+
+/// Build an RFC 1928 greeting packet (`VER | NMETHODS | METHODS...`).
+pub fn build_greeting(has_credentials: bool) -> Vec<u8> {
+    if has_credentials {
+        [SOCKS5_VERSION, 0x02u8, AUTH_NONE, AUTH_USERPASS].to_vec()
+    } else {
+        [SOCKS5_VERSION, 0x01u8, AUTH_NONE].to_vec()
+    }
+}
+
+/// Build an RFC 1929 username/password authentication sub-negotiation packet.
+pub fn build_userpass_auth(username: str, password: str) -> Vec<u8> fails { Socks5Error } {
+    let u_bytes = std.bytes.of_str(username)
+    let p_bytes = std.bytes.of_str(password)
+    if u_bytes.len() == 0 || u_bytes.len() > 255 {
+        fail Socks5Error.InvalidCredentials {
+            reason: "SOCKS5 username length must be 1..=255 bytes",
+        }
+    }
+    if p_bytes.len() > 255 {
+        fail Socks5Error.InvalidCredentials {
+            reason: "SOCKS5 password length must be <= 255 bytes",
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(3 + u_bytes.len() + p_bytes.len())
+    out.push_byte(USERPASS_VERSION)
+    out.push_byte(u_bytes.len().to_u8())
+    out.push_bytes(u_bytes)
+    out.push_byte(p_bytes.len().to_u8())
+    out.push_bytes(p_bytes)
+    out.into_vec()
+}
+
+/// Build an RFC 1928 `CONNECT` request for IPv4 (`0x01`), Domain (`0x03`), or IPv6 (`0x04`).
+pub fn build_connect_request(target: Socks5Target) -> Vec<u8> fails { Socks5Error } {
+    match target {
+        Socks5Target.Ipv4 { ip, port } => {
+            if port == 0u16 {
+                fail Socks5Error.InvalidTarget { reason: "target port must be non-zero" }
+            }
+            let out = std.bytes.Bytes.with_capacity(10)
+            out.push_byte(SOCKS5_VERSION)
+            out.push_byte(CMD_CONNECT)
+            out.push_byte(0x00u8)
+            out.push_byte(ATYP_IPV4)
+            out.push_bytes(ip)
+            out.push_u16_be(port)
+            out.into_vec()
+        }
+        Socks5Target.Domain { host, port } => {
+            let trimmed = std.text.trim(host)
+            let h_bytes = std.bytes.of_str(trimmed)
+            if h_bytes.len() == 0 || h_bytes.len() > 255 {
+                fail Socks5Error.InvalidTarget {
+                    reason: "target domain length must be 1..=255 bytes",
+                }
+            }
+            for i in 0..h_bytes.len() {
+                if h_bytes[i] <= 32u8 || h_bytes[i] == 127u8 {
+                    fail Socks5Error.InvalidTarget {
+                        reason: "target domain contains whitespace or control bytes",
+                    }
+                }
+            }
+            if port == 0u16 {
+                fail Socks5Error.InvalidTarget { reason: "target port must be non-zero" }
+            }
+            let out = std.bytes.Bytes.with_capacity(7 + h_bytes.len())
+            out.push_byte(SOCKS5_VERSION)
+            out.push_byte(CMD_CONNECT)
+            out.push_byte(0x00u8)
+            out.push_byte(ATYP_DOMAIN)
+            out.push_byte(h_bytes.len().to_u8())
+            out.push_bytes(h_bytes)
+            out.push_u16_be(port)
+            out.into_vec()
+        }
+        Socks5Target.Ipv6 { ip, port } => {
+            if port == 0u16 {
+                fail Socks5Error.InvalidTarget { reason: "target port must be non-zero" }
+            }
+            let out = std.bytes.Bytes.with_capacity(22)
+            out.push_byte(SOCKS5_VERSION)
+            out.push_byte(CMD_CONNECT)
+            out.push_byte(0x00u8)
+            out.push_byte(ATYP_IPV6)
+            out.push_bytes(ip)
+            out.push_u16_be(port)
+            out.into_vec()
+        }
+    }
+}
+
+// ============================================================================
+// Live SOCKS5 TCP Handshake & Dialers
+// ============================================================================
+
+/// Perform the RFC 1928 greeting, optional RFC 1929 username/password auth, and `CONNECT`
+/// negotiation over an already-connected proxy socket `fd`, leaving `fd` positioned at the
+/// exact first byte of the tunneled destination stream.
+pub fn socks5_handshake_on_fd(
+    fd: std.os.Fd,
+    cfg: Socks5Config,
+    target: Socks5Target,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Socks5Error } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_SOCKS5_TIMEOUT_MS }
+    let deadline_ms = now_mono_ms() + eff_timeout
+
+    let has_creds = cfg.has_credentials()
+    let greeting = build_greeting(has_creds)
+    send_all_socks5(fd, greeting)?
+
+    // 1. Read 2-byte method selection reply: VER | METHOD
+    let method_reply = read_exact_deadline(fd, 2, deadline_ms)?
+    if method_reply[0] != SOCKS5_VERSION {
+        fail Socks5Error.ProtocolError {
+            reason: "unexpected SOCKS version ${method_reply[0]} in method reply",
+        }
+    }
+    let method = method_reply[1]
+    if method == AUTH_NO_ACCEPTABLE {
+        fail Socks5Error.NoAcceptableAuthMethod
+    } else if method == AUTH_NONE {
+        // No authentication required.
+    } else if method == AUTH_USERPASS {
+        if !has_creds {
+            fail Socks5Error.NoAcceptableAuthMethod
+        }
+        let auth_pkt = build_userpass_auth(cfg.username, cfg.password)?
+        send_all_socks5(fd, auth_pkt)?
+        let auth_reply = read_exact_deadline(fd, 2, deadline_ms)?
+        if auth_reply[0] != USERPASS_VERSION {
+            fail Socks5Error.ProtocolError {
+                reason: "unexpected RFC 1929 auth version ${auth_reply[0]}",
+            }
+        }
+        if auth_reply[1] != 0x00u8 {
+            fail Socks5Error.AuthFailed { status: auth_reply[1] }
+        }
+    } else {
+        fail Socks5Error.ProtocolError {
+            reason: "unsupported SOCKS5 auth method ${method}",
+        }
+    }
+
+    // 2. Send CONNECT request.
+    let req_pkt = build_connect_request(target)?
+    send_all_socks5(fd, req_pkt)?
+
+    // 3. Read 4-byte CONNECT reply header: VER | REP | RSV | ATYP
+    let rep_hdr = read_exact_deadline(fd, 4, deadline_ms)?
+    if rep_hdr[0] != SOCKS5_VERSION {
+        fail Socks5Error.ProtocolError {
+            reason: "unexpected SOCKS version ${rep_hdr[0]} in CONNECT reply",
+        }
+    }
+    let rep = rep_hdr[1]
+    let atyp = rep_hdr[3]
+
+    if map_reply_code(rep) is .Some(rep_err) {
+        fail rep_err
+    }
+
+    // 4. Consume exact BND.ADDR + BND.PORT bytes so zero tunneled stream bytes are over-read.
+    if atyp == ATYP_IPV4 {
+        let _ = read_exact_deadline(fd, 6, deadline_ms)?
+    } else if atyp == ATYP_IPV6 {
+        let _ = read_exact_deadline(fd, 18, deadline_ms)?
+    } else if atyp == ATYP_DOMAIN {
+        let len_buf = read_exact_deadline(fd, 1, deadline_ms)?
+        let domain_len = len_buf[0].to_u64()
+        let _ = read_exact_deadline(fd, domain_len + 2, deadline_ms)?
+    } else {
+        fail Socks5Error.ProtocolError {
+            reason: "invalid ATYP ${atyp} in SOCKS5 CONNECT reply",
+        }
+    }
+}
+
+/// Connect to an arbitrary `Socks5Target` through the configured SOCKS5 proxy.
+/// Returns a connected TCP socket `std.os.Fd` tunneled to `target`.
+pub fn connect_via_socks5(
+    cfg: Socks5Config,
+    target: Socks5Target,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+fails { Socks5Error } {
+    if !cfg.enabled {
+        fail Socks5Error.Disabled
+    }
+    let proxy_host = std.text.trim(cfg.host)
+    if proxy_host.is_empty() {
+        fail Socks5Error.InvalidConfig { reason: "SOCKS5 proxy host is empty" }
+    }
+    if cfg.port == 0u16 {
+        fail Socks5Error.InvalidConfig { reason: "SOCKS5 proxy port must be non-zero" }
+    }
+
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_SOCKS5_TIMEOUT_MS }
+    let proxy_addr = resolve_proxy_addr(proxy_host, cfg.port)?
+    let ts = std.os.Timespec {
+        sec: (eff_timeout / 1000).to_i64(),
+        nsec: ((eff_timeout % 1000) * 1000000).to_i64(),
+    }
+
+    let fd = try {
+        std.sys.Net.connect(proxy_addr, .Some(ts))?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.TimedOut {
+                fail Socks5Error.Timeout
+            }
+            fail Socks5Error.Io { err: err }
+        }
+    }
+
+    let hs_res = try socks5_handshake_on_fd(fd, cfg, target, eff_timeout)
+    match hs_res {
+        .Ok(()) => move fd,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+/// Connect to an IPv4 target `(target_ip, target_port)` through the configured SOCKS5 proxy.
+pub fn connect_via_socks5_v4(
+    cfg: Socks5Config,
+    target_ip: [u8; 4],
+    target_port: u16,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+fails { Socks5Error } {
+    connect_via_socks5(
+        cfg,
+        Socks5Target.Ipv4 { ip: target_ip, port: target_port },
+        timeout_ms,
+    )?
+}
+
+/// Connect to an IPv6 target `(target_ip, target_port)` through the configured SOCKS5 proxy.
+pub fn connect_via_socks5_v6(
+    cfg: Socks5Config,
+    target_ip: [u8; 16],
+    target_port: u16,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+fails { Socks5Error } {
+    connect_via_socks5(
+        cfg,
+        Socks5Target.Ipv6 { ip: target_ip, port: target_port },
+        timeout_ms,
+    )?
+}
+
+/// Connect to a hostname or IP literal `(target_host, target_port)` through the SOCKS5 proxy.
+/// Uses `ATYP_IPV4` / `ATYP_IPV6` for IP literals and `ATYP_DOMAIN` for hostnames so DNS
+/// resolution happens remotely on the proxy without leaking local DNS queries.
+pub fn connect_via_socks5_host(
+    cfg: Socks5Config,
+    target_host: str,
+    target_port: u16,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+fails { Socks5Error } {
+    let trimmed = strip_brackets(std.text.trim(target_host))
+    let target = if bitblood_proto.tracker.parse_ipv4(trimmed) is .Some(ip4) {
+        Socks5Target.Ipv4 { ip: ip4, port: target_port }
+    } else if bitblood_proto.tracker.parse_ipv6(trimmed) is .Some(ip6) {
+        Socks5Target.Ipv6 { ip: ip6, port: target_port }
+    } else {
+        Socks5Target.Domain { host: trimmed, port: target_port }
+    }
+    connect_via_socks5(cfg, target, timeout_ms)?
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn resolve_proxy_addr(host: str, port: u16) -> std.sys.SocketAddr
+needs { std.sys.Dns }
+fails { Socks5Error } {
+    let bare = strip_brackets(host)
+    if bitblood_proto.tracker.parse_ipv4(bare) is .Some(ip4) {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(ip4), port)
+    }
+    if bitblood_proto.tracker.parse_ipv6(bare) is .Some(ip6) {
+        return std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip6), port)
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(bare)?
+    } catch {
+        _ => fail Socks5Error.DnsResolutionFailed { host: host.clone() },
+    }
+    for i in 0..addrs.len() {
+        if bitblood_proto.tracker.parse_ipv4(addrs[i]) is .Some(ip4) {
+            return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(ip4), port)
+        }
+    }
+    for i in 0..addrs.len() {
+        if bitblood_proto.tracker.parse_ipv6(addrs[i]) is .Some(ip6) {
+            return std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip6), port)
+        }
+    }
+    fail Socks5Error.DnsResolutionFailed { host: host.clone() }
+}
+
+priv fn send_all_socks5(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { Socks5Error } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        err => fail Socks5Error.Io { err: err },
+    }
+}
+
+priv fn read_exact_deadline(
+    fd: std.os.Fd,
+    want: u64,
+    deadline_ms: u64,
+) -> Vec<u8>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Socks5Error } {
+    if want == 0 {
+        return []
+    }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail Socks5Error.Timeout
+        }
+        let rem_ms = std.num.min(deadline_ms - now, 500)
+        let ready = try {
+            bitblood.tracker.wait_readable(fd, rem_ms)?
+        } catch {
+            err => fail Socks5Error.Io { err: err },
+        }
+        if !ready {
+            if now_mono_ms() >= deadline_ms {
+                fail Socks5Error.Timeout
+            }
+            continue
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, want - buf.len())?
+        } catch {
+            err => fail Socks5Error.Io { err: err },
+        }
+        if n == 0 {
+            fail Socks5Error.Eof
+        }
+    }
+    buf.into_vec()
+}
+
+priv fn strip_brackets(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() >= 2 && bytes[0] == '[' && bytes[bytes.len() - 1] == ']' {
+        return std.text.from_utf8_lossy(bytes[1..(bytes.len() - 1)])
+    }
+    s.clone()
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}

@@ -1,0 +1,773 @@
+namespace bitblood.qbit_jsonrpc_tests
+
+// Helper to build a multi-file `.torrent` in memory for filePrio/files tests.
+priv fn build_two_file_torrent(
+    root_name: str,
+    f0_name: str,
+    f0_data: [u8],
+    f1_name: str,
+    f1_data: [u8],
+    piece_len: u64,
+    tracker: str,
+) -> Vec<u8> {
+    let all_bytes = std.bytes.Bytes.new()
+    all_bytes.push_bytes(f0_data)
+    all_bytes.push_bytes(f1_data)
+    let combined = all_bytes.view_of()
+
+    let pieces = std.bytes.Bytes.new()
+    let off: u64 = 0
+    while off < combined.len() {
+        let end = if off + piece_len < combined.len() { off + piece_len } else { combined.len() }
+        let digest = std.crypto.sha1(combined[off..end])
+        pieces.push_bytes(digest)
+        off = end
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("d8:announce${tracker.len()}:${tracker}4:infod5:filesl")
+    b.push_str("d6:lengthi${f0_data.len()}e4:pathl${f0_name.len()}:${f0_name}ee")
+    b.push_str("d6:lengthi${f1_data.len()}e4:pathl${f1_name.len()}:${f1_name}ee")
+    b.push_str("e4:name${root_name.len()}:${root_name}12:piece lengthi${piece_len}e6:pieces${pieces.len()}:")
+    b.push_bytes(pieces.view_of())
+    b.push_str("ee")
+    b.into_vec()
+}
+
+priv fn build_multipart_torrent_body(
+    boundary: str,
+    filename: str,
+    torrent_bytes: [u8],
+    extra_fields: [(str, str)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..extra_fields.len() {
+        let (k, v) = extra_fields[i]
+        out.push_str("--${boundary}\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"${k}\"\r\n\r\n")
+        out.push_str("${v}\r\n")
+    }
+    out.push_str("--${boundary}\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"torrents\"; filename=\"${filename}\"\r\n")
+    out.push_str("Content-Type: application/x-bittorrent\r\n\r\n")
+    out.push_bytes(torrent_bytes)
+    out.push_str("\r\n--${boundary}--\r\n")
+    out.into_vec()
+}
+
+priv fn extract_sid_from_set_cookie(set_cookie: str) -> str {
+    let parts = std.text.split(set_cookie, ";")
+    if parts.len() == 0 { return "" }
+    let first = std.text.trim(parts[0])
+    if first.starts_with("SID=") {
+        let bs = std.bytes.of_str(first)
+        try {
+            std.text.from_utf8_slice(bs[4..bs.len()])?
+        } catch {
+            _ => "",
+        }
+    } else {
+        ""
+    }
+}
+
+test "qBittorrent Web API v2 auth, SID cookie, logout, and auth-disabled mode" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_qbit_auth_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let hashed_pw = bitblood.config.hash_transmission_password("hunter2", "Salt1234")
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: true,
+            rpc_username: "admin",
+            rpc_password: hashed_pw,
+        }
+        std.sys.Fs.make_dir_all(cfg.download_dir)?
+        std.sys.Fs.make_dir_all(cfg.incomplete_dir)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let shared_eng = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared_eng)
+
+        let shared_sess = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move shared_sess)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared_eng.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let s = shared_sess.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, s) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // 1. Unauthenticated request must return 403
+            let unauth = http.Client.get("http://127.0.0.1:${port}/api/v2/app/version")?
+            assert unauth.status == 403u16
+
+            // 2. Wrong password returns 200 Fails. without Set-Cookie
+            let bad_login = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/auth/login",
+                http.ClientBody.Text { data: "username=admin&password=wrong" },
+                http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] },
+            )?
+            assert bad_login.status == 200u16
+            assert bad_login.text()? == "Fails."
+            assert bad_login.header("Set-Cookie").is_none()
+
+            // 3. Valid login returns 200 Ok. + Set-Cookie: SID=...; Path=/; HttpOnly; SameSite=Lax
+            let ok_login = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/auth/login",
+                http.ClientBody.Text { data: "username=admin&password=hunter2" },
+                http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] },
+            )?
+            assert ok_login.status == 200u16
+            assert ok_login.text()? == "Ok."
+            let set_cookie = ok_login.header("Set-Cookie") ?? ""
+            assert set_cookie.starts_with("SID=")
+            assert set_cookie.contains("Path=/")
+            assert set_cookie.contains("HttpOnly")
+            assert set_cookie.contains("SameSite=Lax")
+            let sid = extract_sid_from_set_cookie(set_cookie)
+            assert sid.len() >= 32
+
+            // 4. Authenticated GET /api/v2/app/webapiVersion succeeds
+            let cookie_opts = http.RequestOptions { headers: [("Cookie", "SID=${sid}")] }
+            let ver = http.Client.get("http://127.0.0.1:${port}/api/v2/app/webapiVersion", cookie_opts)?
+            assert ver.status == 200u16
+            assert ver.text()? == "2.9.3"
+
+            // 5. Logout invalidates SID; subsequent call fails with 403
+            let lo = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/auth/logout",
+                http.ClientBody.Empty,
+                cookie_opts,
+            )?
+            assert lo.status == 200u16
+
+            let after_lo = http.Client.get("http://127.0.0.1:${port}/api/v2/app/webapiVersion", cookie_opts)?
+            assert after_lo.status == 403u16
+
+            // 6. When rpc_authentication_required == false, requests succeed without cookie
+            std.sync.Shared.with_mutex(shared_eng) { mut e =>
+                e.config.rpc_authentication_required = false
+            }
+            let open_resp = http.Client.get("http://127.0.0.1:${port}/api/v2/app/version")?
+            assert open_resp.status == 200u16
+            assert open_resp.text()? == "v4.6.5"
+        }
+    }
+}
+
+test "qBittorrent Web API v2 full workflow: app, sync, add, filter/sort, files/filePrio, setLocation, categories/tags, transfer" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_qbit_full_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dl_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        let sub_tv = tmp.join("completed/tv")?
+        let sub_moved = tmp.join("completed/moved")?
+        let outside_dir = tmp.join("outside_forbidden")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+        std.sys.Fs.make_dir_all(sub_tv)?
+        std.sys.Fs.make_dir_all(sub_moved)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: false,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: false,
+            speed_limit_up_enabled: false,
+            speed_limit_down_enabled: false,
+            alt_speed_enabled: false,
+            alt_speed_down: 50,
+            alt_speed_up: 25,
+        }
+
+        let db_path = tmp.join("bitblood.db")?
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let shared_eng = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared_eng)
+
+        let shared_sess = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move shared_sess)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared_eng.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let s = shared_sess.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, s) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            let form_opts = http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] }
+
+            // 1. /api/v2/app/*
+            let r_ver = http.Client.get("http://127.0.0.1:${port}/api/v2/app/version")?
+            assert r_ver.text()? == "v4.6.5"
+            let r_wver = http.Client.get("http://127.0.0.1:${port}/api/v2/app/webapiVersion")?
+            assert r_wver.text()? == "2.9.3"
+            let r_bi = http.Client.get("http://127.0.0.1:${port}/api/v2/app/buildInfo")?
+            let bi_v = std.json.decode<std.json.Value>(r_bi.text()?)?
+            assert bi_v.get("bitness")?.as_i64() == .Some(64)
+            let r_sp = http.Client.get("http://127.0.0.1:${port}/api/v2/app/defaultSavePath")?
+            assert r_sp.text()? == dl_dir
+
+            let r_prefs = http.Client.get("http://127.0.0.1:${port}/api/v2/app/preferences")?
+            let prefs_v = std.json.decode<std.json.Value>(r_prefs.text()?)?
+            assert prefs_v.get("save_path")?.as_str() == .Some(dl_dir.clone())
+
+            let setp = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/app/setPreferences",
+                http.ClientBody.Text { data: "json=%7B%22max_active_downloads%22%3A7%2C%22dl_limit%22%3A250000%7D" },
+                form_opts,
+            )?
+            assert setp.status == 200u16
+            let r_prefs2 = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/app/preferences")?.text()?,
+            )?
+            assert r_prefs2.get("max_active_downloads")?.as_u64() == .Some(7)
+            assert r_prefs2.get("dl_limit")?.as_u64() == .Some(250000)
+
+            // 2. Categories & Tags CRUD
+            let cc = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/createCategory",
+                http.ClientBody.Text { data: "category=tv&savePath=${sub_tv}" },
+                form_opts,
+            )?
+            assert cc.status == 200u16
+            let ec = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/editCategory",
+                http.ClientBody.Text { data: "category=tv&savePath=${sub_tv}" },
+                form_opts,
+            )?
+            assert ec.status == 200u16
+            let cats_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/categories")?.text()?,
+            )?
+            assert cats_v.get("tv")?.get("name")?.as_str() == .Some("tv")
+
+            let ct = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/createTags",
+                http.ClientBody.Text { data: "tags=cross-seed,hd" },
+                form_opts,
+            )?
+            assert ct.status == 200u16
+            let tags_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/tags")?.text()?,
+            )?
+            assert tags_v.len() == 2
+
+            // 3. Add torrent #1 via magnet (form-urlencoded) with category, tags, paused, sequentialDownload
+            let mag_hash = "0123456789abcdef0123456789abcdef01234567"
+            let mag_body = "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A${mag_hash}%26dn%3DAlpha.Magnet&category=tv&tags=hd&paused=true&sequentialDownload=true&firstLastPiecePrio=true"
+            let add_mag = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/add",
+                http.ClientBody.Text { data: mag_body },
+                form_opts,
+            )?
+            assert add_mag.status == 200u16
+            assert add_mag.text()? == "Ok."
+
+            // 4. Add torrent #2 via multipart/form-data binary `.torrent` (2 files) + write data on disk so setLocation moves real files!
+            let f0_bytes: Vec<u8> = Vec.filled(8192, 0x41u8)
+            let f1_bytes: Vec<u8> = Vec.filled(8192, 0x42u8)
+            let multi_raw = build_two_file_torrent(
+                "Beta.Pack",
+                "ep1.mkv",
+                f0_bytes,
+                "ep2.mkv",
+                f1_bytes,
+                8192,
+                "http://tracker.qbit.test/announce",
+            )
+            let parsed_meta = bitblood_proto.metainfo.parse_torrent(multi_raw)?
+            let multi_hash = parsed_meta.info_hash_hex.clone()
+
+            // Pre-populate files in `sub_tv/Beta.Pack/` so the added torrent starts finalized and setLocation executes real move!
+            let pack_dir = std.path.join(sub_tv, "Beta.Pack")
+            std.sys.Fs.make_dir_all(pack_dir)?
+            std.sys.Fs.write(std.path.join(pack_dir, "ep1.mkv"), f0_bytes)?
+            std.sys.Fs.write(std.path.join(pack_dir, "ep2.mkv"), f1_bytes)?
+
+            let boundary = "----BitBloodTestBoundary98765"
+            let mp_body = build_multipart_torrent_body(
+                boundary,
+                "beta.torrent",
+                multi_raw,
+                [
+                    ("savepath", sub_tv.clone()),
+                    ("category", "tv"),
+                    ("tags", "cross-seed"),
+                    ("paused", "false"),
+                ],
+            )
+            let mp_opts = http.RequestOptions {
+                headers: [("Content-Type", "multipart/form-data; boundary=${boundary}")],
+            }
+            let add_mp = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/add",
+                http.ClientBody.Bytes { data: move mp_body },
+                mp_opts,
+            )?
+            assert add_mp.status == 200u16
+            assert add_mp.text()? == "Ok."
+
+            // 5. Reject unconfined savepath on /torrents/add!
+            let bad_mp = build_multipart_torrent_body(
+                boundary,
+                "evil.torrent",
+                bitblood_proto.metainfo.build_single_file_torrent("evil.bin", Vec.filled(1024, 0x99u8), 1024, .None),
+                [("savepath", outside_dir.clone())],
+            )
+            let add_bad = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/add",
+                http.ClientBody.Bytes { data: move bad_mp },
+                http.RequestOptions { headers: [("Content-Type", "multipart/form-data; boundary=${boundary}")] },
+            )?
+            assert add_bad.status == 400u16
+
+            // 6. /api/v2/sync/maindata
+            let md_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=0")?.text()?,
+            )?
+            assert md_v.get("rid")?.as_i64() == .Some(1)
+            assert md_v.get("full_update")?.as_bool() == .Some(true)
+            assert md_v.get("server_state")?.get("connection_status")?.as_str() == .Some("connected")
+            assert md_v.get("torrents")?.get(mag_hash)?.get("name")?.as_str() == .Some("Alpha.Magnet")
+            assert md_v.get("torrents")?.get(multi_hash)?.get("name")?.as_str() == .Some("Beta.Pack")
+            assert md_v.get("torrents")?.get(mag_hash)?.get("seq_dl")?.as_bool() == .Some(true)
+            assert md_v.get("torrents")?.get(mag_hash)?.get("f_l_piece_prio")?.as_bool() == .Some(true)
+            assert md_v.get("categories")?.get("tv")?.get("name")?.as_str() == .Some("tv")
+
+            // 7. /api/v2/torrents/info filtering & sorting
+            let info_rev = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?category=tv&sort=name&reverse=true")?.text()?,
+            )?
+            assert info_rev.len() == 2
+            assert info_rev.at(0)?.get("name")?.as_str() == .Some("Beta.Pack")
+            assert info_rev.at(1)?.get("name")?.as_str() == .Some("Alpha.Magnet")
+
+            let info_tag = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?tag=cross-seed")?.text()?,
+            )?
+            assert info_tag.len() == 1
+            assert info_tag.at(0)?.get("hash")?.as_str() == .Some(multi_hash.clone())
+
+            let info_paused = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?filter=paused")?.text()?,
+            )?
+            assert info_paused.len() == 1
+            assert info_paused.at(0)?.get("hash")?.as_str() == .Some(mag_hash.clone())
+
+            let info_lim = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?sort=name&limit=1&offset=1")?.text()?,
+            )?
+            assert info_lim.len() == 1
+            assert info_lim.at(0)?.get("name")?.as_str() == .Some("Beta.Pack")
+
+            // 8. /properties, /files, /trackers, /peers, /filePrio
+            let props_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/properties?hash=${multi_hash}")?.text()?,
+            )?
+            assert props_v.get("total_size")?.as_u64() == .Some(16384)
+
+            let files_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/files?hash=${multi_hash}")?.text()?,
+            )?
+            assert files_v.len() == 2
+            assert files_v.at(0)?.get("priority")?.as_i64() == .Some(1)
+
+            // Set file 0 to priority 0 (skip) and file 1 to priority 6 (high)
+            let fp0 = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/filePrio",
+                http.ClientBody.Text { data: "hash=${multi_hash}&id=0&priority=0" },
+                form_opts,
+            )?
+            assert fp0.status == 200u16
+            let fp1 = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/filePrio",
+                http.ClientBody.Text { data: "hash=${multi_hash}&id=1&priority=6" },
+                form_opts,
+            )?
+            assert fp1.status == 200u16
+            let files_after = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/files?hash=${multi_hash}")?.text()?,
+            )?
+            assert files_after.at(0)?.get("priority")?.as_i64() == .Some(0)
+            assert files_after.at(1)?.get("priority")?.as_i64() == .Some(6)
+
+            let tr_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/trackers?hash=${multi_hash}")?.text()?,
+            )?
+            assert tr_v.len() == 1
+            assert tr_v.at(0)?.get("url")?.as_str() == .Some("http://tracker.qbit.test/announce")
+
+            let peers_v = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/peers?hash=${multi_hash}")?.text()?,
+            )?
+            assert peers_v.get("full_update")?.as_bool() == .Some(true)
+
+            // 9. Pause, resume, toggle sequential, tags, queue prio, reannounce, recheck
+            let r_res = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/resume",
+                http.ClientBody.Text { data: "hashes=${mag_hash}" },
+                form_opts,
+            )?
+            assert r_res.status == 200u16
+            let info_after_res = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?hashes=${mag_hash}")?.text()?,
+            )?
+            assert info_after_res.at(0)?.get("state")?.as_str() != .Some("pausedDL")
+
+            let r_pau = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/pause",
+                http.ClientBody.Text { data: "hashes=${mag_hash}" },
+                form_opts,
+            )?
+            assert r_pau.status == 200u16
+            let info_after_pau = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info?hashes=${mag_hash}")?.text()?,
+            )?
+            assert info_after_pau.at(0)?.get("state")?.as_str() == .Some("pausedDL")
+
+            let r_tseq = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/toggleSequentialDownload",
+                http.ClientBody.Text { data: "hashes=${mag_hash}" },
+                form_opts,
+            )?
+            assert r_tseq.status == 200u16
+            let r_tfl = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/toggleFirstLastPiecePrio",
+                http.ClientBody.Text { data: "hashes=${mag_hash}" },
+                form_opts,
+            )?
+            assert r_tfl.status == 200u16
+
+            let r_atag = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/addTags",
+                http.ClientBody.Text { data: "hashes=${mag_hash}&tags=extra" },
+                form_opts,
+            )?
+            assert r_atag.status == 200u16
+            let r_rtag = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/removeTags",
+                http.ClientBody.Text { data: "hashes=${mag_hash}&tags=hd" },
+                form_opts,
+            )?
+            assert r_rtag.status == 200u16
+            let r_reann = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/reannounce",
+                http.ClientBody.Text { data: "hashes=all" },
+                form_opts,
+            )?
+            assert r_reann.status == 200u16
+            let r_top = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/topPrio",
+                http.ClientBody.Text { data: "hashes=${multi_hash}" },
+                form_opts,
+            )?
+            assert r_top.status == 200u16
+
+            // 10. setLocation: reject unconfined path, then move real files to confined `sub_moved`!
+            let bad_loc = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/setLocation",
+                http.ClientBody.Text { data: "hashes=${multi_hash}&location=${outside_dir}" },
+                form_opts,
+            )?
+            assert bad_loc.status == 403u16
+
+            let good_loc = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/setLocation",
+                http.ClientBody.Text { data: "hashes=${multi_hash}&location=${sub_moved}" },
+                form_opts,
+            )?
+            assert good_loc.status == 200u16
+            assert std.sys.Fs.exists(std.path.join(sub_moved, "Beta.Pack/ep1.mkv"))?
+            assert !std.sys.Fs.exists(std.path.join(sub_tv, "Beta.Pack/ep1.mkv"))?
+
+            // 11. Transfer speed limits & turtle toggle
+            let m0 = http.Client.get("http://127.0.0.1:${port}/api/v2/transfer/speedLimitsMode")?
+            assert m0.text()? == "0"
+            let tog = http.Client.post("http://127.0.0.1:${port}/api/v2/transfer/toggleSpeedLimitsMode", http.ClientBody.Empty)?
+            assert tog.status == 200u16
+            let m1 = http.Client.get("http://127.0.0.1:${port}/api/v2/transfer/speedLimitsMode")?
+            assert m1.text()? == "1"
+            let tinfo = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/transfer/info")?.text()?,
+            )?
+            assert tinfo.get("dl_rate_limit")?.as_u64() == .Some(50000)
+
+            let tog2 = http.Client.post("http://127.0.0.1:${port}/api/v2/transfer/toggleSpeedLimitsMode", http.ClientBody.Empty)?
+            assert tog2.status == 200u16
+            let sdl = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/transfer/setDownloadLimit",
+                http.ClientBody.Text { data: "limit=120000" },
+                form_opts,
+            )?
+            assert sdl.status == 200u16
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/transfer/downloadLimit")?.text()? == "120000"
+            let sul = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/transfer/setUploadLimit",
+                http.ClientBody.Text { data: "limit=80000" },
+                form_opts,
+            )?
+            assert sul.status == 200u16
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/transfer/uploadLimit")?.text()? == "80000"
+
+            // 12. Delete torrent with deleteFiles=true removes data from disk
+            let del_r = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/delete",
+                http.ClientBody.Text { data: "hashes=${multi_hash}&deleteFiles=true" },
+                form_opts,
+            )?
+            assert del_r.status == 200u16
+            assert !std.sys.Fs.exists(std.path.join(sub_moved, "Beta.Pack/ep1.mkv"))?
+
+            // 13. Remove category & delete tag
+            let rm_cat = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/removeCategories",
+                http.ClientBody.Text { data: "categories=tv" },
+                form_opts,
+            )?
+            assert rm_cat.status == 200u16
+            let del_tag = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/deleteTags",
+                http.ClientBody.Text { data: "tags=extra" },
+                form_opts,
+            )?
+            assert del_tag.status == 200u16
+        }
+    }
+}
+
+test "Transmission 4.1 JSON-RPC 2.0 / RPC v18 adapter, batches, errors, and legacy v17 passthrough" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_jrpc2_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dl_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        let sub_dir = tmp.join("completed/jrpc")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: false,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+        let db_path = tmp.join("bitblood.db")?
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // 1. Auto-detection helper checks
+        assert bitblood.jsonrpc2.is_jsonrpc2_body("{\"jsonrpc\":\"2.0\",\"method\":\"session_get\",\"id\":1}")
+        assert bitblood.jsonrpc2.is_jsonrpc2_body("[{\"jsonrpc\":\"2.0\",\"method\":\"session_get\",\"id\":1}]")
+        assert !bitblood.jsonrpc2.is_jsonrpc2_body("{\"method\":\"session-get\",\"tag\":1}")
+
+        // 2. JSON-RPC 2.0 session_get
+        let sg_raw = bitblood.jsonrpc2.dispatch_rpc_body(
+            shared,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session_get\",\"id\":101}",
+        )
+        let sg = std.json.decode<std.json.Value>(sg_raw)?
+        assert sg.get("jsonrpc")?.as_str() == .Some("2.0")
+        assert sg.get("id")?.as_i64() == .Some(101)
+        let sg_res = sg.get("result")?
+        assert sg_res.get("rpc_version")?.as_i64() == .Some(18)
+        assert sg_res.get("download_dir")?.as_str() == .Some(dl_dir.clone())
+
+        // 3. JSON-RPC 2.0 torrent_add with snake_case `download_dir` + pre-written file for delete_local_data test
+        let payload: Vec<u8> = Vec.filled(16384, 0x33u8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent(
+            "JRPC.Test.bin",
+            payload,
+            16384,
+            .Some("http://tracker.jrpc.test/announce"),
+        )
+        let disk_file = std.path.join(sub_dir, "JRPC.Test.bin")
+        std.sys.Fs.write(disk_file, payload)?
+        assert std.sys.Fs.exists(disk_file)?
+
+        let b64 = std.enc.base64_str(raw_t, std.enc.Base64.Standard)
+        let add_req = "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_add\",\"params\":{\"metainfo\":${std.json.encode(b64)},\"download_dir\":${std.json.encode(sub_dir)},\"paused\":false},\"id\":\"add-1\"}"
+        let add_v = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, add_req),
+        )?
+        assert add_v.get("jsonrpc")?.as_str() == .Some("2.0")
+        assert add_v.get("id")?.as_str() == .Some("add-1")
+        let added = add_v.get("result")?.get("torrent_added")?
+        let tid = added.get("id")?.as_i64() ?? -1
+        assert tid > 0
+        assert added.get("name")?.as_str() == .Some("JRPC.Test.bin")
+
+        // 4. JSON-RPC 2.0 torrent_get with snake_case fields
+        let get_req = "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_get\",\"params\":{\"ids\":[${tid}],\"fields\":[\"id\",\"name\",\"hash_string\",\"download_dir\",\"total_size\"]},\"id\":2}"
+        let get_v = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, get_req),
+        )?
+        assert get_v.get("jsonrpc")?.as_str() == .Some("2.0")
+        let t0 = get_v.get("result")?.get("torrents")?.at(0)?
+        assert t0.get("id")?.as_i64() == .Some(tid)
+        assert t0.get("name")?.as_str() == .Some("JRPC.Test.bin")
+        assert t0.get("download_dir")?.as_str() == .Some(sub_dir.clone())
+        assert t0.get("total_size")?.as_u64() == .Some(16384)
+        assert t0.get("hash_string")?.as_str().is_some()
+
+        // 5. JSON-RPC 2.0 batch request (includes valid call, unknown method -32601, and notification omitted)
+        let batch_req = "[{\"jsonrpc\":\"2.0\",\"method\":\"session_get\",\"id\":10},{\"jsonrpc\":\"2.0\",\"method\":\"does_not_exist\",\"id\":11},{\"jsonrpc\":\"2.0\",\"method\":\"torrent_reannounce\",\"params\":{\"ids\":[${tid}]}}]"
+        let batch_v = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, batch_req),
+        )?
+        assert batch_v.is_array()
+        assert batch_v.len() == 2
+        assert batch_v.at(0)?.get("id")?.as_i64() == .Some(10)
+        assert batch_v.at(0)?.get("result")?.get("rpc_version")?.as_i64() == .Some(18)
+        assert batch_v.at(1)?.get("id")?.as_i64() == .Some(11)
+        assert batch_v.at(1)?.get("error")?.get("code")?.as_i64() == .Some(-32601)
+
+        // 6. Empty batch and oversized (>32) batch rejected with -32600
+        let empty_b = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, "[]"),
+        )?
+        assert empty_b.get("error")?.get("code")?.as_i64() == .Some(-32600)
+
+        let huge_batch = std.bytes.Bytes.new()
+        huge_batch.push_byte('[')
+        for bi in 0..33 {
+            if bi > 0 { huge_batch.push_byte(',') }
+            huge_batch.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session_get\",\"id\":${bi}}")
+        }
+        huge_batch.push_byte(']')
+        let huge_v = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, huge_batch.to_str() ?? "[]"),
+        )?
+        assert huge_v.get("error")?.get("code")?.as_i64() == .Some(-32600)
+
+        // 7. Parse error -> -32700; invalid params (array) -> -32602; unknown method -> -32601
+        let parse_err = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, "{not valid json"),
+        )?
+        assert parse_err.get("error")?.get("code")?.as_i64() == .Some(-32700)
+
+        let bad_params = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_get\",\"params\":[1,2,3],\"id\":5}"),
+        )?
+        assert bad_params.get("error")?.get("code")?.as_i64() == .Some(-32602)
+
+        let unk_m = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"jsonrpc\":\"2.0\",\"method\":\"totally_bogus\",\"id\":6}"),
+        )?
+        assert unk_m.get("error")?.get("code")?.as_i64() == .Some(-32601)
+
+        // 8. JSON-RPC 2.0 torrent_remove with snake_case `delete_local_data: true` deletes local file!
+        let rm_req = "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_remove\",\"params\":{\"ids\":[${tid}],\"delete_local_data\":true},\"id\":7}"
+        let rm_v = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(shared, rm_req),
+        )?
+        assert rm_v.get("jsonrpc")?.as_str() == .Some("2.0")
+        assert rm_v.get("id")?.as_i64() == .Some(7)
+        assert rm_v.get("result")?.is_object()
+        assert !std.sys.Fs.exists(disk_file)?
+
+        // 9. Legacy Transmission v17 passthrough still returns v17 envelope untouched!
+        let v17_raw = bitblood.jsonrpc2.dispatch_rpc_body(
+            shared,
+            "{\"method\":\"session-get\",\"tag\":42}",
+        )
+        let v17 = std.json.decode<std.json.Value>(v17_raw)?
+        assert v17.get("result")?.as_str() == .Some("success")
+        assert v17.get("tag")?.as_i64() == .Some(42)
+        assert v17.get("arguments")?.get("rpc-version")?.as_i64() == .Some(17)
+        assert v17.get_view("jsonrpc").is_none()
+    }
+}

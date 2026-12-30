@@ -1,0 +1,678 @@
+namespace bitblood.jsonrpc2
+
+/// Maximum number of calls permitted in a single JSON-RPC 2.0 batch request.
+pub const MAX_BATCH_SIZE: u64 = 32
+
+pub const ERR_PARSE_ERROR: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+pub const ERR_SERVER_ERROR: i64 = -32000
+
+/// Translated Transmission v17 request derived from a JSON-RPC 2.0 request object.
+pub struct TranslatedV17Request {
+    pub method: str,
+    pub arguments: std.json.Value,
+    pub id: std.json.Value,
+    pub is_notification: bool,
+}
+
+/// Structured JSON-RPC 2.0 protocol error.
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<str>,
+    pub id: std.json.Value,
+}
+
+/// Returns `true` when `v` is a JSON-RPC 2.0 single request (`"jsonrpc": "2.0"`)
+/// or a JSON-RPC 2.0 batch array (`[...]`).
+pub fn is_jsonrpc2_request(v: std.json.Value) -> bool {
+    if v.is_array() {
+        return true
+    }
+    if v.is_object() {
+        if v.get_view("jsonrpc") is .Some(jv) {
+            return jv.as_str() == .Some("2.0")
+        }
+    }
+    false
+}
+
+/// Parse `body` and detect whether it uses Transmission 4.1 JSON-RPC 2.0 framing.
+pub fn is_jsonrpc2_body(body: str) -> bool {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(body)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return false
+    }
+    is_jsonrpc2_request(root)
+}
+
+/// Map Transmission 4.1 JSON-RPC 2.0 `snake_case` method names to v17 `kebab-case` names.
+/// Already-kebab-case methods and unknown methods are returned unchanged.
+pub fn translate_method_to_v17(method: str) -> str {
+    if method == "session_get" { return "session-get" }
+    if method == "session_set" { return "session-set" }
+    if method == "session_stats" { return "session-stats" }
+    if method == "session_close" { return "session-close" }
+    if method == "free_space" { return "free-space" }
+    if method == "port_test" { return "port-test" }
+    if method == "blocklist_update" { return "blocklist-update" }
+    if method == "torrent_get" { return "torrent-get" }
+    if method == "torrent_add" { return "torrent-add" }
+    if method == "torrent_start" { return "torrent-start" }
+    if method == "torrent_start_now" { return "torrent-start-now" }
+    if method == "torrent_stop" { return "torrent-stop" }
+    if method == "torrent_verify" { return "torrent-verify" }
+    if method == "torrent_reannounce" { return "torrent-reannounce" }
+    if method == "torrent_remove" { return "torrent-remove" }
+    if method == "torrent_set" { return "torrent-set" }
+    if method == "torrent_set_location" { return "torrent-set-location" }
+    if method == "torrent_rename_path" { return "torrent-rename-path" }
+    if method == "queue_move_top" { return "queue-move-top" }
+    if method == "queue_move_up" { return "queue-move-up" }
+    if method == "queue_move_down" { return "queue-move-down" }
+    if method == "queue_move_bottom" { return "queue-move-bottom" }
+    if method == "group_set" { return "group-set" }
+    if method == "group_get" { return "group-get" }
+    method.clone()
+}
+
+/// Map Transmission v17 `kebab-case` method names to Transmission 4.1 `snake_case` names.
+pub fn translate_method_to_v18(method: str) -> str {
+    if method == "session-get" { return "session_get" }
+    if method == "session-set" { return "session_set" }
+    if method == "session-stats" { return "session_stats" }
+    if method == "session-close" { return "session_close" }
+    if method == "free-space" { return "free_space" }
+    if method == "port-test" { return "port_test" }
+    if method == "blocklist-update" { return "blocklist_update" }
+    if method == "torrent-get" { return "torrent_get" }
+    if method == "torrent-add" { return "torrent_add" }
+    if method == "torrent-start" { return "torrent_start" }
+    if method == "torrent-start-now" { return "torrent_start_now" }
+    if method == "torrent-stop" { return "torrent_stop" }
+    if method == "torrent-verify" { return "torrent_verify" }
+    if method == "torrent-reannounce" { return "torrent_reannounce" }
+    if method == "torrent-remove" { return "torrent_remove" }
+    if method == "torrent-set" { return "torrent_set" }
+    if method == "torrent-set-location" { return "torrent_set_location" }
+    if method == "torrent-rename-path" { return "torrent_rename_path" }
+    if method == "queue-move-top" { return "queue_move_top" }
+    if method == "queue-move-up" { return "queue_move_up" }
+    if method == "queue-move-down" { return "queue_move_down" }
+    if method == "queue-move-bottom" { return "queue_move_bottom" }
+    if method == "group-set" { return "group_set" }
+    if method == "group-get" { return "group_get" }
+    method.clone()
+}
+
+/// Format a JSON-RPC 2.0 error envelope.
+pub fn format_jsonrpc2_error(
+    code: i64,
+    message: str,
+    data_opt: Option<str>,
+    id_val: std.json.Value,
+) -> str {
+    let id_json = id_val.encode()
+    if data_opt is .Some(detail) {
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":${code},\"message\":${std.json.encode(message)},\"data\":{\"error_string\":${std.json.encode(detail)}}},\"id\":${id_json}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}},\"id\":${id_json}}"
+    }
+}
+
+/// Validate and translate a single JSON-RPC 2.0 request object into a v17 method + arguments pair.
+pub fn translate_jsonrpc2_to_v17(
+    req_val: std.json.Value,
+) -> Result<TranslatedV17Request, JsonRpcError> {
+    if !req_val.is_object() {
+        return .Err(JsonRpcError {
+            code: ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: .Some("request must be a JSON object"),
+            id: std.json.Value.Null,
+        })
+    }
+
+    let has_id = req_val.get_view("id").is_some()
+    let id_val = if req_val.get_view("id") is .Some(iv) {
+        iv.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+    if has_id && !(id_val.is_null() || id_val.is_str() || id_val.is_number()) {
+        return .Err(JsonRpcError {
+            code: ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: .Some("id must be a string, number, or null"),
+            id: std.json.Value.Null,
+        })
+    }
+
+    let version_ok = if req_val.get_view("jsonrpc") is .Some(jv) {
+        jv.as_str() == .Some("2.0")
+    } else {
+        false
+    }
+    if !version_ok {
+        return .Err(JsonRpcError {
+            code: ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: .Some("jsonrpc member must be \"2.0\""),
+            id: move id_val,
+        })
+    }
+
+    let method_opt: Option<str> = if req_val.get_view("method") is .Some(mv) {
+        mv.as_str()
+    } else {
+        .None
+    }
+    let .Some(method_raw) = method_opt else {
+        return .Err(JsonRpcError {
+            code: ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: .Some("method must be a string"),
+            id: move id_val,
+        })
+    }
+    if method_raw.is_empty() {
+        return .Err(JsonRpcError {
+            code: ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: .Some("method must be non-empty"),
+            id: move id_val,
+        })
+    }
+
+    let v17_method = translate_method_to_v17(method_raw)
+
+    let v17_args = if req_val.get_view("params") is .Some(pv) {
+        if pv.is_null() {
+            empty_json_object()
+        } else if pv.is_object() {
+            translate_params_to_v17(v17_method, pv.to_owned())
+        } else {
+            return .Err(JsonRpcError {
+                code: ERR_INVALID_PARAMS,
+                message: "Invalid params",
+                data: .Some("params must be a JSON object"),
+                id: move id_val,
+            })
+        }
+    } else {
+        empty_json_object()
+    }
+
+    .Ok(TranslatedV17Request {
+        method: v17_method,
+        arguments: move v17_args,
+        id: move id_val,
+        is_notification: !has_id,
+    })
+}
+
+/// Translate a legacy Transmission v17 response string (`{"result":...,"arguments":...}`)
+/// into a Transmission 4.1 JSON-RPC 2.0 response envelope (`{"jsonrpc":"2.0",...,"id":...}`).
+pub fn translate_v17_to_jsonrpc2(v17_resp_json: str, id_val: std.json.Value) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(v17_resp_json)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return format_jsonrpc2_error(ERR_INTERNAL_ERROR, "Internal error", .Some("malformed backend response"), id_val)
+    }
+
+    let res_str = if root.get_view("result") is .Some(rv) {
+        rv.as_str() ?? "unknown error"
+    } else {
+        "unknown error"
+    }
+
+    if res_str != "success" {
+        if res_str.starts_with("method name not recognized") {
+            return format_jsonrpc2_error(ERR_METHOD_NOT_FOUND, "Method not found", .Some(res_str), id_val)
+        }
+        if is_param_error_message(res_str) {
+            return format_jsonrpc2_error(ERR_INVALID_PARAMS, "Invalid params", .Some(res_str), id_val)
+        }
+        return format_jsonrpc2_error(ERR_SERVER_ERROR, res_str.clone(), .Some(res_str), id_val)
+    }
+
+    let args_owned = if root.get_view("arguments") is .Some(av) {
+        av.to_owned()
+    } else {
+        empty_json_object()
+    }
+    let translated_result = translate_response_value_to_v18(args_owned)
+    let id_json = id_val.encode()
+    "{\"jsonrpc\":\"2.0\",\"result\":${translated_result.encode()},\"id\":${id_json}}"
+}
+
+/// Auto-detect and dispatch a Transmission RPC JSON body:
+/// - JSON-RPC 2.0 single request (`"jsonrpc": "2.0"`) -> Transmission 4.1 / RPC v18 response
+/// - JSON-RPC 2.0 batch array (`[...]`, 1..=32 calls) -> JSON-RPC 2.0 batch response array
+/// - Legacy Transmission v17 request (`{"method": "...", "arguments": {...}}`) -> v17 passthrough
+pub fn dispatch_rpc_body(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    body_str: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(body_str)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return format_jsonrpc2_error(ERR_PARSE_ERROR, "Parse error", .Some("invalid JSON"), std.json.Value.Null)
+    }
+
+    // Batch JSON-RPC 2.0 request
+    if root.is_array() {
+        return dispatch_jsonrpc2_batch(engine, root)
+    }
+
+    // Non-object top-level JSON value is invalid under both JSON-RPC 2.0 and legacy v17.
+    if !root.is_object() {
+        return format_jsonrpc2_error(
+            ERR_INVALID_REQUEST,
+            "Invalid Request",
+            .Some("request body must be a JSON object or batch array"),
+            std.json.Value.Null,
+        )
+    }
+
+    // Explicit `jsonrpc` key present -> handle strictly as JSON-RPC 2.0.
+    if root.get_view("jsonrpc").is_some() {
+        return dispatch_single_jsonrpc2(engine, root) ?? ""
+    }
+
+    // Legacy Transmission v17 passthrough.
+    let method = if root.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let tag_opt: Option<i64> = if root.get_view("tag") is .Some(t) { t.as_i64() } else { .None }
+    let args_val = if root.get_view("arguments") is .Some(a) {
+        a.to_owned()
+    } else {
+        empty_json_object()
+    }
+    dispatch_v17_call(engine, method, args_val, tag_opt)
+}
+
+priv fn dispatch_jsonrpc2_batch(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    batch: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    let n = batch.len()
+    if n == 0 {
+        return format_jsonrpc2_error(
+            ERR_INVALID_REQUEST,
+            "Invalid Request",
+            .Some("batch array must not be empty"),
+            std.json.Value.Null,
+        )
+    }
+    if n > MAX_BATCH_SIZE {
+        return format_jsonrpc2_error(
+            ERR_INVALID_REQUEST,
+            "Invalid Request",
+            .Some("batch size exceeds maximum of 32"),
+            std.json.Value.Null,
+        )
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..n {
+        let item_val = if batch.at_view(i) is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+        if dispatch_single_jsonrpc2(engine, item_val) is .Some(resp_str) {
+            if emitted > 0 {
+                out.push_byte(',')
+            }
+            out.push_str(resp_str)
+            emitted += 1
+        }
+    }
+    if emitted == 0 {
+        return ""
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn dispatch_single_jsonrpc2(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    req_val: std.json.Value,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    match translate_jsonrpc2_to_v17(req_val) {
+        .Err(err) => .Some(format_jsonrpc2_error(err.code, err.message, err.data, err.id)),
+        .Ok(tr) => {
+            let v17_resp = dispatch_v17_call(engine, tr.method, tr.arguments, .None)
+            if tr.is_notification {
+                return .None
+            }
+            .Some(translate_v17_to_jsonrpc2(v17_resp, tr.id))
+        }
+    }
+}
+
+priv fn dispatch_v17_call(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    method: str,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    if method == "torrent-reannounce" {
+        return handle_torrent_reannounce_v17(engine, args, tag_opt)
+    }
+    bitblood.rpc.dispatch_rpc(engine, method, args, tag_opt)
+}
+
+priv fn handle_torrent_reannounce_v17(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+) -> str {
+    let ids_opt = extract_ids_local(engine, args)
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        for i in 0..eng.torrents.len() {
+            let tid = eng.torrents[i].id
+            let matched = if ids_opt is .Some(list) { list.contains(tid) } else { true }
+            if !matched {
+                continue
+            }
+            eng.torrents[i].last_announce_s = 0
+            for ti in 0..eng.torrents[i].tracker_entries.len() {
+                eng.torrents[i].tracker_entries[ti].next_announce_at = 0
+            }
+        }
+    }
+    if tag_opt is .Some(tag) {
+        "{\"arguments\":{},\"result\":\"success\",\"tag\":${tag}}"
+    } else {
+        "{\"arguments\":{},\"result\":\"success\"}"
+    }
+}
+
+priv fn extract_ids_local(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    args: std.json.Value,
+) -> Option<Vec<i64>> {
+    let .Some(v) = args.get_view("ids") else {
+        return .None
+    }
+    if v.as_i64() is .Some(single) {
+        return .Some([single])
+    }
+    if v.as_str() is .Some(s) {
+        if s == "recently-active" {
+            return .None
+        }
+        let lower = std.text.ascii_lower_str(s)
+        let matched: Option<Vec<i64>> = std.sync.Shared.with_mutex(engine) { eng =>
+            if eng.find_by_hash(lower) is .Some(idx) {
+                Option.Some([eng.torrents[idx].id])
+            } else {
+                Option.Some([])
+            }
+        }
+        return matched
+    }
+    if v.is_array() {
+        let out: Vec<i64> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(elem) {
+                if elem.as_i64() is .Some(id) {
+                    out.push(id)
+                } else if elem.as_str() is .Some(h) {
+                    let lower = std.text.ascii_lower_str(h)
+                    std.sync.Shared.with_mutex(engine) { eng =>
+                        if eng.find_by_hash(lower) is .Some(idx) {
+                            out.push(eng.torrents[idx].id)
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+// --- Parameter & Response Key Translation ---
+
+priv fn translate_params_to_v17(v17_method: str, params: std.json.Value) -> std.json.Value {
+    match params {
+        std.json.Value.Object { keys, values } => {
+            let ob = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+            for i in 0..keys.len() {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                let mapped_k = map_param_key_to_v17(v17_method, k)
+                if v17_method == "torrent-get" && mapped_k == "fields" && v.is_array() {
+                    let mapped_fields = translate_torrent_get_fields_to_v17(v)
+                    ob.push(mapped_k, mapped_fields)
+                } else {
+                    ob.push(mapped_k, v)
+                }
+            }
+            ob.finish()
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn map_param_key_to_v17(v17_method: str, key: str) -> str {
+    // Method-specific camelCase v17 keys (Transmission v17 mixes camelCase and kebab-case!)
+    if v17_method == "torrent-set" {
+        if key == "download_limit" { return "downloadLimit" }
+        if key == "download_limited" { return "downloadLimited" }
+        if key == "upload_limit" { return "uploadLimit" }
+        if key == "upload_limited" { return "uploadLimited" }
+        if key == "honors_session_limits" { return "honorsSessionLimits" }
+        if key == "queue_position" { return "queuePosition" }
+        if key == "seed_ratio_limit" { return "seedRatioLimit" }
+        if key == "seed_ratio_mode" { return "seedRatioMode" }
+        if key == "seed_idle_limit" { return "seedIdleLimit" }
+        if key == "seed_idle_mode" { return "seedIdleMode" }
+        if key == "tracker_add" { return "trackerAdd" }
+        if key == "tracker_remove" { return "trackerRemove" }
+        if key == "tracker_replace" { return "trackerReplace" }
+        if key == "tracker_list" { return "trackerList" }
+        if key == "bandwidth_priority" { return "bandwidthPriority" }
+        if key == "sequential_download" { return "sequential-download" }
+        if key == "first_last_priority" { return "first-last-priority" }
+        if key == "files_wanted" { return "files-wanted" }
+        if key == "files_unwanted" { return "files-unwanted" }
+        if key == "priority_high" { return "priority-high" }
+        if key == "priority_normal" { return "priority-normal" }
+        if key == "priority_low" { return "priority-low" }
+        if key == "peer_limit" { return "peer-limit" }
+        return key.clone()
+    }
+
+    if v17_method == "session-set" {
+        if key == "seed_ratio_limit" { return "seedRatioLimit" }
+        if key == "seed_ratio_limited" { return "seedRatioLimited" }
+        if key == "ratio_limit" { return "seedRatioLimit" }
+        if key == "ratio_limit_enabled" { return "seedRatioLimited" }
+        return snake_to_kebab(key)
+    }
+
+    if v17_method == "torrent-remove" {
+        if key == "delete_local_data" { return "delete-local-data" }
+        return key.clone()
+    }
+
+    if v17_method == "torrent-add" {
+        if key == "download_dir" { return "download-dir" }
+        if key == "peer_limit" { return "peer-limit" }
+        if key == "files_wanted" { return "files-wanted" }
+        if key == "files_unwanted" { return "files-unwanted" }
+        if key == "priority_high" { return "priority-high" }
+        if key == "priority_normal" { return "priority-normal" }
+        if key == "priority_low" { return "priority-low" }
+        if key == "sequential_download" { return "sequential-download" }
+        if key == "bandwidth_priority" { return "bandwidthPriority" }
+        return key.clone()
+    }
+
+    // Generic snake_case -> kebab-case fallback for other Transmission v17 args
+    if key.contains("_") {
+        return snake_to_kebab(key)
+    }
+    key.clone()
+}
+
+priv fn translate_torrent_get_fields_to_v17(fields_val: std.json.Value) -> std.json.Value {
+    match fields_val {
+        std.json.Value.List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                let elem = items.get(i).clone()
+                if elem.as_str() is .Some(f) {
+                    let mapped = map_torrent_field_to_v17(f)
+                    std.buf.push(mut out, std.json.Value.Str { value: mapped })
+                } else {
+                    std.buf.push(mut out, move elem)
+                }
+            }
+            std.json.Value.List { items: move out }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn map_torrent_field_to_v17(field: str) -> str {
+    if field == "hash_string" { return "hashString" }
+    if field == "download_dir" { return "downloadDir" }
+    if field == "total_size" { return "totalSize" }
+    if field == "size_when_done" { return "sizeWhenDone" }
+    if field == "left_until_done" { return "leftUntilDone" }
+    if field == "have_valid" { return "haveValid" }
+    if field == "have_unchecked" { return "haveUnchecked" }
+    if field == "percent_done" { return "percentDone" }
+    if field == "metadata_percent_complete" { return "metadataPercentComplete" }
+    if field == "rate_download" { return "rateDownload" }
+    if field == "rate_upload" { return "rateUpload" }
+    if field == "uploaded_ever" { return "uploadedEver" }
+    if field == "downloaded_ever" { return "downloadedEver" }
+    if field == "upload_ratio" { return "uploadRatio" }
+    if field == "added_date" { return "addedDate" }
+    if field == "done_date" { return "doneDate" }
+    if field == "activity_date" { return "activityDate" }
+    if field == "error_string" { return "errorString" }
+    if field == "is_finished" { return "isFinished" }
+    if field == "is_stalled" { return "isStalled" }
+    if field == "is_private" { return "isPrivate" }
+    if field == "peers_connected" { return "peersConnected" }
+    if field == "peers_sending_to_us" { return "peersSendingToUs" }
+    if field == "peers_getting_from_us" { return "peersGettingFromUs" }
+    if field == "queue_position" { return "queuePosition" }
+    if field == "piece_count" { return "pieceCount" }
+    if field == "piece_size" { return "pieceSize" }
+    if field == "seed_ratio_mode" { return "seedRatioMode" }
+    if field == "seed_ratio_limit" { return "seedRatioLimit" }
+    if field == "seed_idle_mode" { return "seedIdleMode" }
+    if field == "seed_idle_limit" { return "seedIdleLimit" }
+    if field == "honors_session_limits" { return "honorsSessionLimits" }
+    if field == "sequential_download" { return "sequentialDownload" }
+    if field == "download_limit" { return "downloadLimit" }
+    if field == "download_limited" { return "downloadLimited" }
+    if field == "upload_limit" { return "uploadLimit" }
+    if field == "upload_limited" { return "uploadLimited" }
+    if field == "magnet_link" { return "magnetLink" }
+    if field == "file_stats" { return "fileStats" }
+    if field == "tracker_stats" { return "trackerStats" }
+    field.clone()
+}
+
+/// Recursively convert v17 response object keys (kebab-case and camelCase) to
+/// Transmission 4.1 `snake_case`, upgrading `rpc_version` to `18` / `rpc_version_semver` to `"6.0.0"`.
+priv fn translate_response_value_to_v18(v: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let ob = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let raw_k = keys.get(i).clone()
+                let raw_v = values.get(i).clone()
+                let snake_k = key_to_snake_case(raw_k)
+                if seen.contains(snake_k) {
+                    continue
+                }
+                seen.push(snake_k.clone())
+                if snake_k == "rpc_version" && raw_v.as_i64() == .Some(17) {
+                    ob.push(snake_k, std.json.Value.from_i64(18))
+                } else if snake_k == "rpc_version_semver" {
+                    ob.push(snake_k, std.json.Value.Str { value: "6.0.0" })
+                } else {
+                    let child = translate_response_value_to_v18(raw_v)
+                    ob.push(snake_k, child)
+                }
+            }
+            ob.finish()
+        }
+        std.json.Value.List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                let elem = items.get(i).clone()
+                std.buf.push(mut out, translate_response_value_to_v18(elem))
+            }
+            std.json.Value.List { items: move out }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn key_to_snake_case(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 8)
+    let n = key.len()
+    for i in 0..n {
+        let b = key.byte(i)
+        if b == '-' {
+            out.push_byte('_')
+        } else if b >= 'A' && b <= 'Z' {
+            if i > 0 {
+                let prev = key.byte(i - 1)
+                let prev_lower = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+                let next_lower = if i + 1 < n {
+                    let nx = key.byte(i + 1)
+                    nx >= 'a' && nx <= 'z'
+                } else {
+                    false
+                }
+                let prev_upper = prev >= 'A' && prev <= 'Z'
+                if (prev_lower || (prev_upper && next_lower)) && prev != '_' && prev != '-' {
+                    out.push_byte('_')
+                }
+            }
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? key.clone()
+}
+
+priv fn snake_to_kebab(s: str) -> str {
+    std.text.replace(s, "_", "-")
+}
+
+priv fn is_param_error_message(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.starts_with("missing ")
+        || low.starts_with("invalid ")
+        || low.contains("outside allowed directories")
+        || low.contains("exceeds size limit")
+}
+
+priv fn empty_json_object() -> std.json.Value {
+    let ob = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    ob.finish()
+}

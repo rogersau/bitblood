@@ -201,6 +201,31 @@ priv fn FdCache.ensure_open(
     idx
 }
 
+/// Effective byte span across all `FileEntry` entries in `meta`.
+/// For BEP 52 V2-only multi-file torrents, virtual piece-aligned `FileEntry.offset` values
+/// can cause `file.offset + file.length` to exceed the unpadded `meta.total_length`.
+pub fn effective_data_span(meta: bitblood_proto.metainfo.Metainfo) -> u64 {
+    let span = meta.total_length
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if f_end > span {
+            span = f_end
+        }
+    }
+    span
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let rem = count
+    while rem > 0 {
+        let take = std.num.min(rem, 4096)
+        out.push_bytes(zeros[0..take])
+        rem -= take
+    }
+}
+
 /// Write a block using a bounded `FdCache` to avoid opening/closing FDs on every 16 KiB block.
 pub fn write_block_cached(
     mut cache: FdCache,
@@ -213,11 +238,12 @@ pub fn write_block_cached(
 ) needs { std.sys.Fs } fails { StorageError } {
     let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let data_len = data.len()
-    if global_start + data_len > meta.total_length {
+    let total_span = effective_data_span(meta)
+    if global_start + data_len > total_span {
         fail StorageError.OutOfBounds {
             offset: global_start,
             length: data_len,
-            total: meta.total_length,
+            total: total_span,
         }
     }
     let remaining = data_len
@@ -233,9 +259,26 @@ pub fn write_block_cached(
         if cur_global >= f_end || cur_global + remaining <= f.offset {
             continue
         }
+        if cur_global < f.offset {
+            // Skip any virtual piece-alignment gap preceding this BEP 52 V2 file.
+            let gap = std.num.min(remaining, f.offset - cur_global)
+            cur_global += gap
+            buf_pos += gap
+            remaining -= gap
+            if remaining == 0 {
+                break
+            }
+        }
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_write = std.num.min(remaining, avail)
+        if f.is_padding {
+            // BEP 47 padding files are virtual zero bytes and are never written to disk.
+            cur_global += to_write
+            buf_pos += to_write
+            remaining -= to_write
+            continue
+        }
         let idx = cache.ensure_open(meta, base_dir, i, use_part_suffix, true)?
 
         let written_total: u64 = 0
@@ -275,11 +318,12 @@ pub fn read_block_cached(
 ) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
     let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let want_len = length.to_u64()
-    if global_start + want_len > meta.total_length {
+    let total_span = effective_data_span(meta)
+    if global_start + want_len > total_span {
         fail StorageError.OutOfBounds {
             offset: global_start,
             length: want_len,
-            total: meta.total_length,
+            total: total_span,
         }
     }
     let out = std.bytes.Bytes.with_capacity(want_len)
@@ -295,9 +339,25 @@ pub fn read_block_cached(
         if cur_global >= f_end || cur_global + remaining <= f.offset {
             continue
         }
+        if cur_global < f.offset {
+            let gap = std.num.min(remaining, f.offset - cur_global)
+            push_zero_bytes(mut out, gap)
+            cur_global += gap
+            remaining -= gap
+            if remaining == 0 {
+                break
+            }
+        }
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_read = std.num.min(remaining, avail)
+        if f.is_padding {
+            // BEP 47 padding files synthesize virtual zero bytes without touching disk.
+            push_zero_bytes(mut out, to_read)
+            cur_global += to_read
+            remaining -= to_read
+            continue
+        }
         let idx = cache.ensure_open(meta, base_dir, i, use_part_suffix, false)?
 
         let read_total: u64 = 0
@@ -325,8 +385,33 @@ pub fn read_block_cached(
         cur_global += to_read
         remaining -= to_read
     }
+    if remaining > 0 {
+        push_zero_bytes(mut out, remaining)
+    }
 
     out.into_vec()
+}
+
+priv fn verify_piece_bytes(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    data: [u8],
+) -> bool {
+    match meta.format {
+        bitblood_proto.metainfo.TorrentFormat.V2 => {
+            let .Some((expected_v2, file_len)) = meta.v2_piece_hash(piece_index) else {
+                return false
+            }
+            bitblood_proto.merkle.verify_piece_data(data, expected_v2, meta.piece_length, file_len)
+        }
+        _ => {
+            if piece_index >= meta.pieces.len() {
+                return false
+            }
+            let actual = std.crypto.sha1(data)
+            actual == meta.pieces[piece_index]
+        }
+    }
 }
 
 pub fn verify_piece_cached(
@@ -337,7 +422,7 @@ pub fn verify_piece_cached(
     piece: u32,
 ) -> bool needs { std.sys.Fs } {
     let idx = piece.to_u64()
-    if idx >= meta.pieces.len() {
+    if idx >= meta.piece_count() {
         return false
     }
     let sz = meta.piece_size(idx)
@@ -349,8 +434,7 @@ pub fn verify_piece_cached(
     } catch {
         _ => return false,
     }
-    let actual = std.crypto.sha1(data)
-    actual == meta.pieces[idx]
+    verify_piece_bytes(meta, idx, data)
 }
 
 pub fn verify_all_cached(
@@ -380,11 +464,12 @@ pub fn write_block(
 ) needs { std.sys.Fs } fails { StorageError } {
     let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let data_len = data.len()
-    if global_start + data_len > meta.total_length {
+    let total_span = effective_data_span(meta)
+    if global_start + data_len > total_span {
         fail StorageError.OutOfBounds {
             offset: global_start,
             length: data_len,
-            total: meta.total_length,
+            total: total_span,
         }
     }
     let remaining = data_len
@@ -400,9 +485,24 @@ pub fn write_block(
         if cur_global >= f_end || cur_global + remaining <= f.offset {
             continue
         }
+        if cur_global < f.offset {
+            let gap = std.num.min(remaining, f.offset - cur_global)
+            cur_global += gap
+            buf_pos += gap
+            remaining -= gap
+            if remaining == 0 {
+                break
+            }
+        }
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_write = std.num.min(remaining, avail)
+        if f.is_padding {
+            cur_global += to_write
+            buf_pos += to_write
+            remaining -= to_write
+            continue
+        }
         let full_path = validate_and_resolve_path(meta, base_dir, i, use_part_suffix, true)?
 
         let fd = open_regular_nofollow(full_path, true)?
@@ -438,11 +538,12 @@ pub fn read_block(
 ) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
     let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let want_len = length.to_u64()
-    if global_start + want_len > meta.total_length {
+    let total_span = effective_data_span(meta)
+    if global_start + want_len > total_span {
         fail StorageError.OutOfBounds {
             offset: global_start,
             length: want_len,
-            total: meta.total_length,
+            total: total_span,
         }
     }
     let out = std.bytes.Bytes.with_capacity(want_len)
@@ -458,9 +559,24 @@ pub fn read_block(
         if cur_global >= f_end || cur_global + remaining <= f.offset {
             continue
         }
+        if cur_global < f.offset {
+            let gap = std.num.min(remaining, f.offset - cur_global)
+            push_zero_bytes(mut out, gap)
+            cur_global += gap
+            remaining -= gap
+            if remaining == 0 {
+                break
+            }
+        }
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_read = std.num.min(remaining, avail)
+        if f.is_padding {
+            push_zero_bytes(mut out, to_read)
+            cur_global += to_read
+            remaining -= to_read
+            continue
+        }
         let full_path = validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?
 
         let fd = open_regular_nofollow(full_path, false)?
@@ -482,6 +598,9 @@ pub fn read_block(
         cur_global += to_read
         remaining -= to_read
     }
+    if remaining > 0 {
+        push_zero_bytes(mut out, remaining)
+    }
 
     out.into_vec()
 }
@@ -493,7 +612,7 @@ pub fn verify_piece(
     piece: u32,
 ) -> bool needs { std.sys.Fs } {
     let idx = piece.to_u64()
-    if idx >= meta.pieces.len() {
+    if idx >= meta.piece_count() {
         return false
     }
     let sz = meta.piece_size(idx)
@@ -505,8 +624,7 @@ pub fn verify_piece(
     } catch {
         _ => return false,
     }
-    let actual = std.crypto.sha1(data)
-    actual == meta.pieces[idx]
+    verify_piece_bytes(meta, idx, data)
 }
 
 pub fn verify_all(
@@ -609,14 +727,20 @@ pub fn finalize_completed(
     completed_dir: str,
     had_part_suffix: bool,
 ) needs { std.sys.Fs } fails { StorageError } {
-    // Fail-fast: validate all source and destination paths before mutating any files.
+    // Fail-fast: validate all non-padding source and destination paths before mutating any files.
     for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            continue
+        }
         let _ = validate_and_resolve_path(meta, incomplete_dir, i, had_part_suffix, false)?
         let _ = validate_and_resolve_path(meta, completed_dir, i, false, false)?
     }
 
     let moved_parents: Vec<str> = []
     for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            continue
+        }
         let src = validate_and_resolve_path(meta, incomplete_dir, i, had_part_suffix, false)?
         let dst = validate_and_resolve_path(meta, completed_dir, i, false, true)?
         if src == dst {
@@ -661,8 +785,11 @@ pub fn move_torrent_data(
     dst_dir: str,
     use_part_suffix: bool,
 ) needs { std.sys.Fs } fails { StorageError } {
-    // Validate all paths up front before moving anything.
+    // Validate all non-padding paths up front before moving anything.
     for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            continue
+        }
         let _ = validate_and_resolve_path(meta, src_dir, i, use_part_suffix, false)?
         let _ = validate_and_resolve_path(meta, dst_dir, i, use_part_suffix, false)?
     }
@@ -673,6 +800,9 @@ pub fn move_torrent_data(
 
     let moved_parents: Vec<str> = []
     for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            continue
+        }
         let src = validate_and_resolve_path(meta, src_dir, i, use_part_suffix, false)?
         let src_st_res = try std.sys.Fs.lstat(src)
         match src_st_res {
@@ -714,9 +844,12 @@ pub fn delete_torrent_data(
     base_dir: str,
     use_part_suffix: bool,
 ) needs { std.sys.Fs } fails { StorageError } {
-    // Validate every file path before unlinking anything.
+    // Validate every non-padding file path before unlinking anything.
     let paths: Vec<str> = Vec.with_capacity(meta.files.len())
     for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            continue
+        }
         paths.push(validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?)
     }
 

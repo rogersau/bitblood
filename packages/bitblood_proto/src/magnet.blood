@@ -1,5 +1,7 @@
 namespace bitblood_proto.magnet
 
+pub const MAX_SELECT_ONLY: u64 = 65536
+
 @derive(Copy, Eq, Show)
 pub enum MagnetError {
     NotMagnetUri,
@@ -8,13 +10,128 @@ pub enum MagnetError {
     InvalidEncoding,
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct MagnetLink {
     pub info_hash: [u8; 20],
     pub info_hash_hex: str,
     pub display_name: Option<str>,
     pub trackers: Vec<str>,
     pub peers: Vec<str>,
+    pub info_hash_v2: Option<[u8; 32]> = .None,
+    pub info_hash_v2_hex: str = "",
+    pub web_seeds: Vec<str> = [],
+    pub select_only: Vec<u64> = [],
+    pub has_v1: bool = true,
+}
+
+pub fn MagnetLink.is_v2(m: MagnetLink) -> bool {
+    m.info_hash_v2 is .Some(_)
+}
+
+pub fn MagnetLink.is_hybrid(m: MagnetLink) -> bool {
+    m.has_v1 && (m.info_hash_v2 is .Some(_))
+}
+
+/// Build a `MagnetLink` from a parsed `Metainfo` (preserving v1/v2/hybrid hashes, trackers, and web seeds).
+pub fn from_metainfo(meta: bitblood_proto.metainfo.Metainfo) -> MagnetLink {
+    let has_v1 = meta.format != bitblood_proto.metainfo.TorrentFormat.V2
+    MagnetLink {
+        info_hash: meta.info_hash,
+        info_hash_hex: meta.info_hash_hex.clone(),
+        display_name: .Some(meta.name.clone()),
+        trackers: meta.all_trackers(),
+        peers: [],
+        info_hash_v2: meta.info_hash_v2,
+        info_hash_v2_hex: meta.info_hash_v2_hex.clone(),
+        web_seeds: meta.url_list.clone(),
+        select_only: [],
+        has_v1: has_v1,
+    }
+}
+
+/// Format a `MagnetLink` back into a canonical `magnet:?...` URI (supporting v1, v2 `urn:btmh:1220...`,
+/// hybrid dual-`xt`, `dn`, `tr`, `ws`, `x.pe`, and BEP 53 `so`).
+pub fn MagnetLink.to_magnet_uri(m: MagnetLink) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("magnet:?")
+    let first = true
+
+    if m.has_v1 || m.info_hash_v2 is .None {
+        let hex1 = if m.info_hash_hex.len() == 40 {
+            std.text.ascii_lower_str(m.info_hash_hex)
+        } else {
+            bitblood_proto.metainfo.hash_to_hex(m.info_hash)
+        }
+        out.push_str("xt=urn:btih:")
+        out.push_str(hex1)
+        first = false
+    }
+
+    if m.info_hash_v2 is .Some(h2) {
+        if !first {
+            out.push_byte('&')
+        }
+        let hex2 = if m.info_hash_v2_hex.len() == 64 {
+            std.text.ascii_lower_str(m.info_hash_v2_hex)
+        } else {
+            bitblood_proto.metainfo.hash_v2_to_hex(h2)
+        }
+        out.push_str("xt=urn:btmh:1220")
+        out.push_str(hex2)
+        first = false
+    }
+
+    if m.display_name is .Some(dn) {
+        if !dn.is_empty() {
+            if !first { out.push_byte('&') }
+            out.push_str("dn=")
+            out.push_str(percent_encode_bytes(std.bytes.of_str(dn)))
+            first = false
+        }
+    }
+
+    for i in 0..m.trackers.len() {
+        let tr = m.trackers[i]
+        if !tr.is_empty() {
+            if !first { out.push_byte('&') }
+            out.push_str("tr=")
+            out.push_str(percent_encode_bytes(std.bytes.of_str(tr)))
+            first = false
+        }
+    }
+
+    for i in 0..m.web_seeds.len() {
+        let ws = m.web_seeds[i]
+        if !ws.is_empty() {
+            if !first { out.push_byte('&') }
+            out.push_str("ws=")
+            out.push_str(percent_encode_bytes(std.bytes.of_str(ws)))
+            first = false
+        }
+    }
+
+    for i in 0..m.peers.len() {
+        let p = m.peers[i]
+        if !p.is_empty() {
+            if !first { out.push_byte('&') }
+            out.push_str("x.pe=")
+            out.push_str(percent_encode_bytes(std.bytes.of_str(p)))
+            first = false
+        }
+    }
+
+    if m.select_only.len() > 0 {
+        if !first { out.push_byte('&') }
+        out.push_str("so=")
+        out.push_str(format_select_only(m.select_only))
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Top-level convenience wrapper for `MagnetLink.to_magnet_uri`.
+pub fn to_magnet_uri(m: MagnetLink) -> str {
+    m.to_magnet_uri()
 }
 
 pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
@@ -24,10 +141,13 @@ pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
     let query = uri[8..uri.len()].clone()
     let parts = query.split("&")
 
-    let hash_opt: Option<[u8; 20]> = .None
+    let hash_v1_opt: Option<[u8; 20]> = .None
+    let hash_v2_opt: Option<[u8; 32]> = .None
     let display_name: Option<str> = .None
     let trackers: Vec<str> = []
     let peers: Vec<str> = []
+    let web_seeds: Vec<str> = []
+    let select_only: Vec<u64> = []
 
     for i in 0..parts.len() {
         let part = parts[i]
@@ -42,7 +162,7 @@ pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
         let k = part[0..eq].clone()
         let raw_v = part[(eq + 1)..part.len()].clone()
         let v = percent_decode(raw_v)?
-        if k == "xt" {
+        if is_param_key(k, "xt") {
             let lower = std.text.ascii_lower_str(v)
             if lower.starts_with("urn:btih:") {
                 let raw_hash = v[9..v.len()].clone()
@@ -52,29 +172,55 @@ pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
                     } catch {
                         _ => fail MagnetError.InvalidInfoHash,
                     }
-                    hash_opt = .Some(h)
+                    hash_v1_opt = .Some(h)
                 } else if raw_hash.len() == 32 {
                     let h = decode_base32_20(raw_hash)?
-                    hash_opt = .Some(h)
+                    hash_v1_opt = .Some(h)
                 } else {
                     fail MagnetError.InvalidInfoHash
                 }
+            } else if lower.starts_with("urn:btmh:") {
+                // BEP 52 multihash: 0x12 (SHA-256) + 0x20 (32 bytes) + 64 hex chars.
+                let rest = lower[9..lower.len()].clone()
+                if !rest.starts_with("1220") || rest.len() != 68 {
+                    fail MagnetError.InvalidInfoHash
+                }
+                let hex64 = rest[4..68].clone()
+                let h2 = try {
+                    bitblood_proto.metainfo.hex_to_hash_v2(hex64)?
+                } catch {
+                    _ => fail MagnetError.InvalidInfoHash,
+                }
+                hash_v2_opt = .Some(h2)
             }
         } else if k == "dn" {
             display_name = .Some(v)
-        } else if k == "tr" {
+        } else if is_param_key(k, "tr") {
             if !v.is_empty() && !trackers.contains(v) {
                 trackers.push(v)
             }
-        } else if k == "x.pe" {
+        } else if is_param_key(k, "ws") {
+            if !v.is_empty() && !web_seeds.contains(v) {
+                web_seeds.push(v)
+            }
+        } else if k == "so" {
+            parse_select_only_into(v, mut select_only)?
+        } else if is_param_key(k, "x.pe") {
             if !v.is_empty() && !peers.contains(v) {
                 peers.push(v)
             }
         }
     }
 
-    let .Some(info_hash) = hash_opt else {
-        fail MagnetError.MissingInfoHash
+    let (info_hash, has_v1) = match (hash_v1_opt, hash_v2_opt) {
+        (.Some(h1), _) => (h1, true),
+        (.None, .Some(h2)) => (bitblood_proto.metainfo.truncate_v2_hash(h2), false),
+        (.None, .None) => fail MagnetError.MissingInfoHash,
+    }
+    let info_hash_v2_hex = if hash_v2_opt is .Some(h2) {
+        bitblood_proto.metainfo.hash_v2_to_hex(h2)
+    } else {
+        ""
     }
     MagnetLink {
         info_hash: info_hash,
@@ -82,7 +228,126 @@ pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
         display_name: display_name,
         trackers: move trackers,
         peers: move peers,
+        info_hash_v2: hash_v2_opt,
+        info_hash_v2_hex: info_hash_v2_hex,
+        web_seeds: move web_seeds,
+        select_only: move select_only,
+        has_v1: has_v1,
     }
+}
+
+priv fn is_param_key(k: str, base: str) -> bool {
+    if k == base {
+        return true
+    }
+    if k.len() <= base.len() + 1 || !k.starts_with(base) || k.byte(base.len()) != '.' {
+        return false
+    }
+    for i in (base.len() + 1)..k.len() {
+        let b = k.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_select_only_into(spec: str, mut out: Vec<u64>) fails { MagnetError } {
+    if spec.is_empty() {
+        return
+    }
+    let tokens = spec.split(",")
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.is_empty() {
+            fail MagnetError.InvalidEncoding
+        }
+        let dash_opt: Option<u64> = try {
+            .Some(tok.find("-")?)
+        } catch {
+            NotFound => .None,
+        }
+        if dash_opt is .Some(dash) {
+            let a_str = tok[0..dash].clone()
+            let b_str = tok[(dash + 1)..tok.len()].clone()
+            let a = parse_strict_u64(a_str)?
+            let b = parse_strict_u64(b_str)?
+            if b < a {
+                fail MagnetError.InvalidEncoding
+            }
+            if (b - a) >= MAX_SELECT_ONLY {
+                fail MagnetError.InvalidEncoding
+            }
+            let cur = a
+            while cur <= b {
+                if !out.contains(cur) {
+                    if out.len() >= MAX_SELECT_ONLY {
+                        fail MagnetError.InvalidEncoding
+                    }
+                    out.push(cur)
+                }
+                if cur == b {
+                    break
+                }
+                cur += 1
+            }
+        } else {
+            let idx = parse_strict_u64(tok)?
+            if !out.contains(idx) {
+                if out.len() >= MAX_SELECT_ONLY {
+                    fail MagnetError.InvalidEncoding
+                }
+                out.push(idx)
+            }
+        }
+    }
+}
+
+priv fn parse_strict_u64(s: str) -> u64 fails { MagnetError } {
+    if s.is_empty() {
+        fail MagnetError.InvalidEncoding
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail MagnetError.InvalidEncoding
+        }
+    }
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail MagnetError.InvalidEncoding,
+    }
+}
+
+priv fn format_select_only(indices: [u64]) -> str {
+    if indices.len() == 0 {
+        return ""
+    }
+    let sorted = indices.to_vec()
+    sorted.sort()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let first = true
+    while i < sorted.len() {
+        let start = sorted[i]
+        let end = start
+        while i + 1 < sorted.len() && (sorted[i + 1] == end || sorted[i + 1] == end + 1) {
+            end = sorted[i + 1]
+            i += 1
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        out.push_u64(start)
+        if end > start {
+            out.push_byte('-')
+            out.push_u64(end)
+        }
+        first = false
+        i += 1
+    }
+    out.to_str() ?? ""
 }
 
 pub fn percent_decode(s: str) -> str fails { MagnetError } {

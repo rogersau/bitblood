@@ -1,0 +1,992 @@
+namespace bitblood.stream_search_auth_tests
+
+// ============================================================================
+// Helpers for Constructing Synthetic `http.Request` & Multi-File Torrents
+// ============================================================================
+
+priv fn make_test_http_request(method: http.Method, target: str, headers: str) -> http.Request fails { std.NotFound } {
+    let mname = match method {
+        http.Method.Get => "GET",
+        http.Method.Head => "HEAD",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Delete => "DELETE",
+        http.Method.Patch => "PATCH",
+        _ => "GET",
+    }
+    let rx = std.bytes.Bytes.with_capacity(mname.len() + target.len() + headers.len() + 64)
+    rx.push_str(mname)
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
+    if !headers.is_empty() {
+        rx.push_str(headers)
+        if !headers.ends_with("\r\n") {
+            rx.push_str("\r\n")
+        }
+    }
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    let parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        http.Parsed.Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn build_pattern_bytes(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let v: u8 = ((i * 31 + seed.to_u64() * 17) % 251).to_u8()
+        out.push(v)
+    }
+    out
+}
+
+priv fn build_multi_file_torrent_bytes(
+    root_name: str,
+    files: [(Vec<str>, Vec<u8>)],
+    piece_length: u64,
+) -> Vec<u8> {
+    let concat = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        concat.push_bytes(files[i].1)
+    }
+    let all_bytes = concat.into_vec()
+    let pieces_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < all_bytes.len() {
+        let end = std.num.min(offset + piece_length, all_bytes.len())
+        pieces_buf.push_bytes(std.crypto.sha1(all_bytes[offset..end]))
+        offset = end
+    }
+    let file_vals: Vec<bitblood_proto.bencode.Value> = []
+    for i in 0..files.len() {
+        let path_vals: Vec<bitblood_proto.bencode.Value> = []
+        for j in 0..files[i].0.len() {
+            path_vals.push(bitblood_proto.bencode.Value.from_str(files[i].0[j]))
+        }
+        let f_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(files[i].1.len().to_i64()),
+            },
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("path"),
+                value: bitblood_proto.bencode.Value.from_list(move path_vals),
+            },
+        ]
+        file_vals.push(bitblood_proto.bencode.Value.from_dict(move f_entries))
+    }
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list(move file_vals),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(root_name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces_buf.into_vec()),
+        },
+    ]
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}
+
+// ============================================================================
+// Loopback HTTP Fixture Apps for Live Streaming & Mock Torznab Indexer Tests
+// ============================================================================
+
+priv const ROUTE_STREAM_GET: u32 = 1u32
+priv const ROUTE_STREAM_HEAD: u32 = 2u32
+
+priv layer StreamTestApp(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    torrent_id: i64,
+    file_index: u64,
+): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/stream", ROUTE_STREAM_GET)?
+        b.add(http.Method.Head, "/stream", ROUTE_STREAM_HEAD)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_STREAM_GET || rid == ROUTE_STREAM_HEAD {
+            return bitblood.stream.handle_stream_request(engine, torrent_id, file_index, req)
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+priv const ROUTE_TORZNAB_A: u32 = 11u32
+priv const ROUTE_TORZNAB_B: u32 = 12u32
+priv const ROUTE_TORZNAB_ERR: u32 = 13u32
+priv const ROUTE_TORZNAB_HUGE: u32 = 14u32
+
+priv layer MockTorznabApp(
+    last_query_a: std.sync.Shared<std.sync.Mutex<str>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/idx-a", ROUTE_TORZNAB_A)?
+        b.add(http.Method.Get, "/api/idx-b", ROUTE_TORZNAB_B)?
+        b.add(http.Method.Get, "/api/broken", ROUTE_TORZNAB_ERR)?
+        b.add(http.Method.Get, "/api/huge", ROUTE_TORZNAB_HUGE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_TORZNAB_A {
+            let q = std.text.from_utf8_lossy(req.query())
+            std.sync.Shared.with_mutex(last_query_a) { s =>
+                s = q
+            }
+            let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Mock Indexer A</title>
+    <item>
+      <title><![CDATA[Ubuntu 24.04.2 LTS Desktop [64-bit]]]></title>
+      <link>https://idx-a.example/dl/1</link>
+      <pubDate>Tue, 30 Dec 2026 09:00:00 +0000</pubDate>
+      <enclosure url="https://idx-a.example/torrents/ubuntu.torrent" length="6200000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="40" />
+      <torznab:attr name="peers" value="55" />
+      <torznab:attr name="size" value="6200000000" />
+      <torznab:attr name="infohash" value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
+      <torznab:attr name="category" value="4000" />
+    </item>
+    <item>
+      <title>Arch Linux &amp; ISO 2026.12</title>
+      <link>https://idx-a.example/dl/2</link>
+      <pubDate>Tue, 30 Dec 2026 08:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="15" />
+      <torznab:attr name="peers" value="20" />
+      <torznab:attr name="size" value="1100000000" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&amp;dn=Arch" />
+      <torznab:attr name="category" value="4000" />
+    </item>
+  </channel>
+</rss>
+"""
+            return http.Response.text(200u16, xml)
+                .with_header("Content-Type", "application/rss+xml; charset=utf-8")
+        }
+        if rid == ROUTE_TORZNAB_B {
+            let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Mock Indexer B</title>
+    <item>
+      <title>Ubuntu 24.04.2 LTS Desktop (Mirror)</title>
+      <link>https://idx-b.example/dl/99</link>
+      <pubDate>Tue, 30 Dec 2026 09:05:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="125" />
+      <torznab:attr name="peers" value="150" />
+      <torznab:attr name="size" value="6200000000" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Ubuntu" />
+      <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+      <torznab:attr name="category" value="4000" />
+    </item>
+    <item>
+      <title>Fedora 43 Workstation</title>
+      <link>https://idx-b.example/dl/fedora.torrent</link>
+      <torznab:attr name="seeders" value="80" />
+      <torznab:attr name="peers" value="95" />
+      <torznab:attr name="size" value="2400000000" />
+      <torznab:attr name="infohash" value="cccccccccccccccccccccccccccccccccccccccc" />
+      <torznab:attr name="category" value="4000" />
+    </item>
+  </channel>
+</rss>
+"""
+            return http.Response.text(200u16, xml)
+                .with_header("Content-Type", "application/rss+xml; charset=utf-8")
+        }
+        if rid == ROUTE_TORZNAB_ERR {
+            return http.Response.text(502u16, "indexer bad gateway")
+        }
+        if rid == ROUTE_TORZNAB_HUGE {
+            let big = std.text.repeat("X", 8192)
+            return http.Response.text(200u16, "<rss><channel><item><title>${big}</title></item></channel></rss>")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+// ============================================================================
+// 1. Streaming Tests: RFC 7233 Range Parser, Media MIME Types, Multi-File Streaming
+// ============================================================================
+
+test "RFC 7233 Range parser edge cases and media MIME helper" {
+    // Explicit closed ranges
+    let r1 = bitblood.stream.parse_http_range("bytes=0-0", 100)?
+    assert r1 == bitblood.stream.ByteRange { start: 0, end: 0 }
+    assert r1.len() == 1
+
+    let r2 = bitblood.stream.parse_http_range("bytes=10-25", 100)?
+    assert r2 == bitblood.stream.ByteRange { start: 10, end: 25 }
+    assert r2.len() == 16
+
+    // End beyond EOF clamps to total_len - 1 per RFC 7233
+    let r3 = bitblood.stream.parse_http_range("bytes=90-9999", 100)?
+    assert r3 == bitblood.stream.ByteRange { start: 90, end: 99 }
+    assert r3.len() == 10
+
+    // Open-ended ranges
+    let r4 = bitblood.stream.parse_http_range("bytes=50-", 100)?
+    assert r4 == bitblood.stream.ByteRange { start: 50, end: 99 }
+    assert r4.len() == 50
+
+    let r5 = bitblood.stream.parse_http_range("BYTES=0-", 100)?
+    assert r5 == bitblood.stream.ByteRange { start: 0, end: 99 }
+
+    // Suffix ranges
+    let r6 = bitblood.stream.parse_http_range("bytes=-10", 100)?
+    assert r6 == bitblood.stream.ByteRange { start: 90, end: 99 }
+    assert r6.len() == 10
+
+    let r7 = bitblood.stream.parse_http_range("bytes=-500", 100)?
+    assert r7 == bitblood.stream.ByteRange { start: 0, end: 99 }
+    assert r7.len() == 100
+
+    // Invalid / out-of-bounds -> RangeError (416)
+    assert (try bitblood.stream.parse_http_range("bytes=0-0", 0)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=100-", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=100-120", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=50-20", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=-0", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=-", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=abc-def", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("items=0-10", 100)) is .Err(_)
+    assert (try bitblood.stream.parse_http_range("bytes=0-10, 20-30", 100)) is .Err(_)
+
+    // Media MIME type coverage
+    assert bitblood.stream.media_content_type("movie.mp4") == "video/mp4"
+    assert bitblood.stream.media_content_type("clip.M4V") == "video/x-m4v"
+    assert bitblood.stream.media_content_type("/media/Show.S01E01.MKV") == "video/x-matroska"
+    assert bitblood.stream.media_content_type("video.webm") == "video/webm"
+    assert bitblood.stream.media_content_type("old.avi") == "video/x-msvideo"
+    assert bitblood.stream.media_content_type("iphone.mov") == "video/quicktime"
+    assert bitblood.stream.media_content_type("broadcast.ts") == "video/mp2t"
+    assert bitblood.stream.media_content_type("song.mp3") == "audio/mpeg"
+    assert bitblood.stream.media_content_type("album.flac") == "audio/flac"
+    assert bitblood.stream.media_content_type("track.ogg") == "audio/ogg"
+    assert bitblood.stream.media_content_type("voice.opus") == "audio/opus"
+    assert bitblood.stream.media_content_type("sample.wav") == "audio/wav"
+    assert bitblood.stream.media_content_type("stream.aac") == "audio/aac"
+    assert bitblood.stream.media_content_type("subs.srt") == "application/x-subrip; charset=utf-8"
+    assert bitblood.stream.media_content_type("captions.vtt") == "text/vtt; charset=utf-8"
+    assert bitblood.stream.media_content_type("archive.bin") == "application/octet-stream"
+    assert bitblood.stream.media_content_type("no_extension") == "application/octet-stream"
+}
+
+test "multi-file torrent HTTP Range 206 streaming, HEAD, chunk cap, and 503 Retry-After sequential trigger" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_stream_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let done_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        // 3 files across 16 KiB pieces:
+        // file 0: README.txt (5000 bytes, global [0..5000), piece 0)
+        // file 1: Episode.01.mkv (40000 bytes, global [5000..45000), spans pieces 0, 1, 2)
+        // file 2: Episode.01.vtt (4000 bytes, global [45000..49000), spans pieces 2, 3)
+        let f0_bytes = build_pattern_bytes(5000, 1u8)
+        let f1_bytes = build_pattern_bytes(40000, 2u8)
+        let f2_bytes = build_pattern_bytes(4000, 3u8)
+
+        let raw_t = build_multi_file_torrent_bytes(
+            "Season01",
+            [
+                (["README.txt"], f0_bytes.clone()),
+                (["video", "Episode.01.mkv"], f1_bytes.clone()),
+                (["subs", "Episode.01.vtt"], f2_bytes.clone()),
+            ],
+            16384,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+        assert meta.piece_count() == 3 // 49000 bytes / 16384 = 2.99 -> 3 pieces!
+
+        // Write ONLY pieces 0 and 1 to incomplete_dir (leave piece 2 missing to test 503!).
+        let concat = std.bytes.Bytes.new()
+        concat.push_bytes(f0_bytes)
+        concat.push_bytes(f1_bytes)
+        concat.push_bytes(f2_bytes)
+        let all_bytes = concat.into_vec()
+
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 0u32, all_bytes[0..16384])?
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, all_bytes[16384..32768])?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir,
+            incomplete_dir: inc_dir,
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+        }
+        let db_path = tmp.join("bitblood.db")?
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let added = eng.add_torrent_bytes(raw_t, .None, true, [])?
+        let tid = added.id
+
+        // Also add a magnet-only torrent (no metadata) to verify 404.
+        let mag_added = eng.add_magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=NoMeta",
+            .None,
+            true,
+            [],
+        )?
+
+        // Verify initial state: pieces 0 & 1 are verified in picker.have, piece 2 is NOT,
+        // and sequential_download / first_last_priority are initially false.
+        let idx = eng.find_by_id(tid) ?? 0
+        assert !eng.torrents[idx].sequential_download
+        assert !eng.torrents[idx].first_last_priority
+        assert eng.torrents[idx].picker.is_some()
+        if eng.torrents[idx].picker is .Some(p) {
+            assert p.have.has(0)
+            assert p.have.has(1)
+            assert !p.have.has(2)
+        }
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // 1. 404 on unknown torrent, out-of-bounds file_index, and metadata-less magnet.
+        let r_404_tid = bitblood.stream.handle_stream_request(
+            shared,
+            99999,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/99999/0", "")?,
+        )
+        assert r_404_tid.status == 404u16
+
+        let r_404_fidx = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            99,
+            make_test_http_request(http.Method.Get, "/stream/1/99", "")?,
+        )
+        assert r_404_fidx.status == 404u16
+
+        let r_404_meta = bitblood.stream.handle_stream_request(
+            shared,
+            mag_added.id,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/2/0", "")?,
+        )
+        assert r_404_meta.status == 404u16
+
+        // 2. HEAD on file 1 (`Episode.01.mkv`): returns headers + Content-Length + Accept-Ranges without reading bytes!
+        let r_head = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            1,
+            make_test_http_request(http.Method.Head, "/stream/1/1", "")?,
+        )
+        assert r_head.status == 200u16
+        assert r_head.header("Content-Type") == .Some("video/x-matroska")
+        assert r_head.header("Accept-Ranges") == .Some("bytes")
+        assert r_head.header("Content-Length") == .Some("40000")
+        assert r_head.header("Content-Disposition") == .Some("inline; filename=\"Episode.01.mkv\"")
+        assert r_head.body.len() == 40000
+        assert r_head.body.as_bytes().len() == 0
+
+        // 3. GET with Range spanning across piece 0 -> piece 1 boundary inside file 1!
+        // File 1 starts at global offset 5000, so file offset 10000..15000 maps to global 15000..20000
+        // (crosses the 16384 piece boundary!). Both pieces 0 and 1 are verified.
+        let r_206 = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            1,
+            make_test_http_request(http.Method.Get, "/stream/1/1", "Range: bytes=10000-14999\r\n")?,
+        )
+        assert r_206.status == 206u16
+        assert r_206.header("Content-Type") == .Some("video/x-matroska")
+        assert r_206.header("Accept-Ranges") == .Some("bytes")
+        assert r_206.header("Content-Range") == .Some("bytes 10000-14999/40000")
+        assert r_206.header("Content-Disposition") == .Some("inline; filename=\"Episode.01.mkv\"")
+        assert r_206.body.as_bytes() == f1_bytes[10000..15000]
+
+        // 3b. GET with suffix Range (`bytes=-64`) on file 0 -> 206 Partial Content with exact tail bytes.
+        let r_suffix = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "Range: bytes=-64\r\n")?,
+        )
+        assert r_suffix.status == 206u16
+        assert r_suffix.header("Content-Range") == .Some("bytes 4936-4999/5000")
+        assert r_suffix.body.as_bytes() == f0_bytes[4936..5000]
+
+        // 4. GET without Range on small file 0 (entirely in piece 0, <= chunk cap) -> 200 OK full bytes.
+        let r_200 = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "")?,
+        )
+        assert r_200.status == 200u16
+        assert r_200.header("Accept-Ranges") == .Some("bytes")
+        assert r_200.header("Content-Type") == .Some("application/octet-stream")
+        assert r_200.body.as_bytes() == f0_bytes[0..5000]
+
+        // 5. Chunk capping: GET without Range when file > cap -> 206 Partial Content capped at cap!
+        let r_cap = bitblood.stream.handle_stream_request_with_cap(
+            shared,
+            tid,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "")?,
+            1024,
+        )
+        assert r_cap.status == 206u16
+        assert r_cap.header("Content-Range") == .Some("bytes 0-1023/5000")
+        assert r_cap.body.as_bytes() == f0_bytes[0..1024]
+
+        // 6. Invalid/out-of-bounds Range -> 416 Range Not Satisfiable.
+        let r_416 = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            1,
+            make_test_http_request(http.Method.Get, "/stream/1/1", "Range: bytes=40000-50000\r\n")?,
+        )
+        assert r_416.status == 416u16
+        assert r_416.header("Content-Range") == .Some("bytes */40000")
+
+        // 7. Missing piece (file 1 bytes 30000..35000 -> global 35000..40000 -> piece 2 missing!):
+        //    Must return 503 with Retry-After: 1, JSON {"error":"piece_not_ready","missing_piece":2,...},
+        //    AND automatically enable `sequential` + `first_last_priority` on the torrent & picker!
+        let r_503 = bitblood.stream.handle_stream_request(
+            shared,
+            tid,
+            1,
+            make_test_http_request(http.Method.Get, "/stream/1/1", "Range: bytes=30000-34999\r\n")?,
+        )
+        assert r_503.status == 503u16
+        assert r_503.header("Retry-After") == .Some("1")
+        let err_json = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(r_503.body.as_bytes()))?
+        assert err_json.get("error")?.as_str() == .Some("piece_not_ready")
+        assert err_json.get("missing_piece")?.as_u64() == .Some(2)
+
+        let (seq_on, fl_on, picker_seq, picker_fl) = std.sync.Shared.with_mutex(shared) { e =>
+            let i = e.find_by_id(tid) ?? 0
+            let t = e.torrents[i]
+            let (ps, pfl) = if t.picker is .Some(p) {
+                (p.sequential, p.first_last_priority)
+            } else {
+                (false, false)
+            }
+            (t.sequential_download, t.first_last_priority, ps, pfl)
+        }
+        assert seq_on
+        assert fl_on
+        assert picker_seq
+        assert picker_fl
+
+        // 8. Live loopback HTTP verification (ensures HEAD Body.SizedEmpty + 206 Range serialize cleanly on wire).
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(40), drain_ms: 200 }
+                provide { StreamTestApp(e, tid, 1) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let done = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let head_resp = http.Client.head("http://127.0.0.1:${port}/stream", http.RequestOptions {})?
+            assert head_resp.status == 200u16
+            assert head_resp.header("accept-ranges") == .Some("bytes")
+            assert head_resp.header("content-length") == .Some("40000")
+            assert head_resp.bytes().len() == 0
+
+            let range_resp = http.Client.get(
+                "http://127.0.0.1:${port}/stream",
+                http.RequestOptions { headers: [("Range", "bytes=0-1023")] },
+            )?
+            assert range_resp.status == 206u16
+            assert range_resp.header("content-range") == .Some("bytes 0-1023/40000")
+            assert range_resp.bytes() == f1_bytes[0..1024]
+        }
+    }
+}
+
+// ============================================================================
+// 2. Torznab Search Tests: URL Builder, XML Parser, Live Mock Server, Dedup/Sort, Persistence
+// ============================================================================
+
+test "Torznab URL builder, XML parser, deduplication, sorting, and indexers.json persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_search_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // URL builder
+        let idx = bitblood.search.IndexerConfig {
+            id: "prowlarr-1",
+            name: "Prowlarr",
+            url: "https://prowlarr.local/1/api",
+            api_key: "secret+key&1",
+            categories: ["2000", "5000"],
+            enabled: true,
+        }
+        let u1 = bitblood.search.build_torznab_url(idx, "Ubuntu 24.04 & ISO", "")?
+        assert u1.starts_with("https://prowlarr.local/1/api?t=search&q=Ubuntu%2024.04%20%26%20ISO")
+        assert u1.contains("&cat=2000%2C5000")
+        assert u1.contains("&apikey=secret%2Bkey%261")
+
+        let u2 = bitblood.search.build_torznab_url(idx, "Debian", "4000")?
+        assert u2.contains("&cat=4000")
+        assert !u2.contains("5000")
+
+        // Existing query string in base URL uses `&`
+        let idx_q = bitblood.search.IndexerConfig {
+            id: "j1",
+            name: "Jackett",
+            url: "http://127.0.0.1:9117/api?format=xml",
+            api_key: "k",
+            categories: [],
+            enabled: true,
+        }
+        let u3 = bitblood.search.build_torznab_url(idx_q, "test", "")?
+        assert u3 == "http://127.0.0.1:9117/api?format=xml&t=search&q=test&apikey=k"
+
+        // Invalid URL rejected
+        let bad_idx = bitblood.search.IndexerConfig { id: "bad", name: "Bad", url: "ftp://bad.host/api" }
+        assert (try bitblood.search.build_torznab_url(bad_idx, "q", "")) is .Err(_)
+
+        // XML parser with CDATA, entities, comments, enclosure, torznab:attr & magnet infohash fallback
+        let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <!-- <item><title>Ignored Comment Item</title></item> -->
+    <item>
+      <title><![CDATA[Linux &amp; BSD Pack [2026]]]></title>
+      <link>https://idx.example/details/1</link>
+      <enclosure url="https://idx.example/dl/1.torrent?a=1&amp;b=2" length="512000000" type="application/x-bittorrent" />
+      <pubDate>Mon, 30 Dec 2026 12:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="peers" value="50" />
+      <torznab:attr name="size" value="512000000" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&amp;dn=Pack" />
+      <torznab:attr name="category" value="4000" />
+    </item>
+    <item>
+      <title>Show &amp; Tell &#39;S01E01&#x27; &quot;1080p&quot;</title>
+      <link>https://idx.example/dl/2.torrent</link>
+      <torznab:attr name="seeders" value="7" />
+      <torznab:attr name="peers" value="12" />
+      <torznab:attr name="infohash" value="FEDCBA9876543210FEDCBA9876543210FEDCBA98" />
+    </item>
+  </channel>
+</rss>
+"""
+        let parsed = bitblood.search.parse_torznab_xml(xml, "prowlarr-1", "Prowlarr")
+        assert parsed.len() == 2
+        assert parsed[0].title == "Linux &amp; BSD Pack [2026]"
+        assert parsed[0].link == "https://idx.example/dl/1.torrent?a=1&b=2"
+        assert parsed[0].magnet_uri == "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Pack"
+        assert parsed[0].info_hash == "0123456789abcdef0123456789abcdef01234567"
+        assert parsed[0].size_bytes == 512000000
+        assert parsed[0].seeders == 42
+        assert parsed[0].peers == 50
+        assert parsed[0].category == "4000"
+        assert parsed[0].indexer_id == "prowlarr-1"
+        assert parsed[0].indexer_name == "Prowlarr"
+
+        assert parsed[1].title == "Show & Tell 'S01E01' \"1080p\""
+        assert parsed[1].info_hash == "fedcba9876543210fedcba9876543210fedcba98"
+        assert parsed[1].seeders == 7
+        assert parsed[1].peers == 12
+
+        // Atomic persistence (`indexers.json`) + upsert + remove
+        let cfg = bitblood.search.IndexersConfig.default()
+        cfg.upsert_indexer(idx)
+        cfg.upsert_indexer(bitblood.search.IndexerConfig {
+            id: "jackett-2",
+            name: "Jackett",
+            url: "http://127.0.0.1:9117/api",
+            api_key: "abc",
+            categories: ["2000"],
+            enabled: false,
+        })
+        assert cfg.indexers.len() == 2
+
+        // Upsert existing ID replaces in-place
+        let updated = idx.clone()
+        updated.name = "Prowlarr Main"
+        cfg.upsert_indexer(updated)
+        assert cfg.indexers.len() == 2
+        assert cfg.indexers[0].name == "Prowlarr Main"
+
+        bitblood.search.save_indexers_config(tmp.path(), cfg)?
+        let loaded = bitblood.search.load_indexers_config(tmp.path())
+        assert loaded == cfg
+
+        assert cfg.remove_indexer("jackett-2")
+        assert !cfg.remove_indexer("nonexistent")
+        assert cfg.indexers.len() == 1
+
+        // Dedup by link fallback when info_hash & magnet_uri are absent, plus sort by seeders desc
+        let dup_links = bitblood.search.dedup_and_sort_results([
+            bitblood.search.SearchResult {
+                title: "Same Release Low",
+                link: "https://tracker.example/dl/100.torrent",
+                seeders: 5,
+                peers: 8,
+            },
+            bitblood.search.SearchResult {
+                title: "Same Release High",
+                link: "https://tracker.example/dl/100.torrent",
+                seeders: 50,
+                peers: 60,
+            },
+            bitblood.search.SearchResult {
+                title: "Other Release",
+                link: "https://tracker.example/dl/200.torrent",
+                seeders: 20,
+                peers: 25,
+            },
+        ])
+        assert dup_links.len() == 2
+        assert dup_links[0].title == "Same Release High"
+        assert dup_links[0].seeders == 50
+        assert dup_links[1].title == "Other Release"
+        assert dup_links[1].seeders == 20
+    }
+}
+
+test "live loopback mock Torznab search aggregation, dedup by info-hash, sort by seeders, and JSON encoding" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let last_query_a = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move last_query_a)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let lq = last_query_a.share()
+                defer std.sync.Shared.release_mutex(move lq)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(40), drain_ms: 200 }
+                provide { MockTorznabApp(lq) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let done = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // Oversized response rejected by max_bytes cap
+            let huge_idx = bitblood.search.IndexerConfig {
+                id: "huge",
+                name: "Huge",
+                url: "http://127.0.0.1:${port}/api/huge",
+                enabled: true,
+            }
+            assert (try bitblood.search.search_indexer(huge_idx, "linux", "", 5000, 1024)) is .Err(_)
+
+            // Aggregate across 2 enabled indexers + 1 broken (502) + 1 disabled
+            let cfg = bitblood.search.IndexersConfig {
+                indexers: [
+                    bitblood.search.IndexerConfig {
+                        id: "idx-a",
+                        name: "Indexer A",
+                        url: "http://127.0.0.1:${port}/api/idx-a",
+                        api_key: "key-a",
+                        categories: ["4000"],
+                        enabled: true,
+                    },
+                    bitblood.search.IndexerConfig {
+                        id: "idx-b",
+                        name: "Indexer B",
+                        url: "http://127.0.0.1:${port}/api/idx-b",
+                        api_key: "key-b",
+                        categories: ["4000"],
+                        enabled: true,
+                    },
+                    bitblood.search.IndexerConfig {
+                        id: "idx-broken",
+                        name: "Broken",
+                        url: "http://127.0.0.1:${port}/api/broken",
+                        enabled: true,
+                    },
+                    bitblood.search.IndexerConfig {
+                        id: "idx-disabled",
+                        name: "Disabled",
+                        url: "http://127.0.0.1:${port}/api/huge",
+                        enabled: false,
+                    },
+                ],
+            }
+
+            let results = bitblood.search.search_all_indexers(cfg, "linux iso", "", 5000)
+
+            // Verify query parameters actually sent to mock server
+            let seen_q = std.sync.Shared.with_mutex(last_query_a) { s => s.clone() }
+            assert seen_q.contains("t=search")
+            assert seen_q.contains("q=linux%20iso")
+            assert seen_q.contains("apikey=key-a")
+
+            // 4 total items across A+B, with Ubuntu deduplicated by info_hash -> 3 unique items!
+            // Sorted by seeders desc: Ubuntu (125) > Fedora (80) > Arch (15).
+            assert results.len() == 3
+            assert results[0].info_hash == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            assert results[0].seeders == 125
+            assert results[0].peers == 150
+            assert results[0].magnet_uri.starts_with("magnet:?xt=urn:btih:aaaa")
+            assert results[1].info_hash == "cccccccccccccccccccccccccccccccccccccccc"
+            assert results[1].seeders == 80
+            assert results[2].info_hash == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            assert results[2].seeders == 15
+            assert results[2].title == "Arch Linux & ISO 2026.12"
+
+            // JSON encoding round-trip check
+            let encoded = bitblood.search.encode_search_results_json(results)
+            let decoded = std.json.decode<std.json.Value>(encoded)?
+            assert decoded.get("count")?.as_u64() == .Some(3)
+            let arr = decoded.get("results")?
+            assert arr.len() == 3
+            assert arr.at(0)?.get("seeders")?.as_u64() == .Some(125)
+            assert arr.at(0)?.get("indexer_id")?.as_str() == .Some("idx-b")
+            assert arr.at(1)?.get("title")?.as_str() == .Some("Fedora 43 Workstation")
+        }
+    }
+}
+
+// ============================================================================
+// 3. Multi-User Auth Tests: RBAC, Basic Auth, API Keys, Trusted-Proxy SSO, users.json
+// ============================================================================
+
+test "Multi-user RBAC matrix, password hashing, API keys, trusted-proxy SSO, and users.json persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_auth_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. RBAC matrix check
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.Admin, bitblood.auth.AuthAction.Read)
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.Admin, bitblood.auth.AuthAction.WriteTorrents)
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.Admin, bitblood.auth.AuthAction.DeleteData)
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.Admin, bitblood.auth.AuthAction.AdminConfig)
+
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.User, bitblood.auth.AuthAction.Read)
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.User, bitblood.auth.AuthAction.WriteTorrents)
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.User, bitblood.auth.AuthAction.DeleteData)
+        assert !bitblood.auth.role_allows(bitblood.auth.UserRole.User, bitblood.auth.AuthAction.AdminConfig)
+
+        assert bitblood.auth.role_allows(bitblood.auth.UserRole.ReadOnly, bitblood.auth.AuthAction.Read)
+        assert !bitblood.auth.role_allows(bitblood.auth.UserRole.ReadOnly, bitblood.auth.AuthAction.WriteTorrents)
+        assert !bitblood.auth.role_allows(bitblood.auth.UserRole.ReadOnly, bitblood.auth.AuthAction.DeleteData)
+        assert !bitblood.auth.role_allows(bitblood.auth.UserRole.ReadOnly, bitblood.auth.AuthAction.AdminConfig)
+
+        // 2. Store user management + salted SHA-256 + Transmission {sha1} password verification
+        let store = bitblood.auth.AuthStore.default()
+        let admin_acct = store.add_user("admin", "Adm!n-Pass:1", bitblood.auth.UserRole.Admin, "/data")?
+        assert admin_acct.password_hash.starts_with("sha256")
+        assert admin_acct.password_hash != "Adm!n-Pass:1"
+
+        // Duplicate username rejected
+        assert (try store.add_user("admin", "other", bitblood.auth.UserRole.User, "")) is .Err(_)
+
+        let _ = store.add_user("alice", "alice-secret", bitblood.auth.UserRole.User, "/data/alice")?
+        let _ = store.add_user("viewer", "view-only", bitblood.auth.UserRole.ReadOnly, "/data/public")?
+
+        // Legacy Transmission {sha1} user account
+        let legacy_hash = bitblood.config.hash_transmission_password("legacy-pw", "a1b2c3d4")
+        store.add_user_account(bitblood.auth.UserAccount {
+            username: "legacy",
+            password_hash: legacy_hash,
+            role: bitblood.auth.UserRole.User,
+            api_keys: [],
+            allowed_root: "/data/legacy",
+            enabled: true,
+        })?
+
+        // Unhashed plaintext stored in password_hash is NEVER accepted
+        assert !bitblood.auth.verify_password_hash("plaintext-pw", "plaintext-pw")
+        assert store.verify_password("admin", "Adm!n-Pass:1")
+        assert !store.verify_password("admin", "wrong")
+        assert store.verify_password("legacy", "legacy-pw")
+        assert !store.verify_password("legacy", "wrong")
+
+        // 3. API keys: create, verify, reject wrong key, reject revoked key
+        let (key_rec, raw_key) = store.create_api_key("alice", "Sonarr")?
+        assert raw_key.starts_with("bb_")
+        assert key_rec.key_prefix == raw_key[0..11]
+        assert key_rec.key_hash != raw_key
+        assert key_rec.key_hash.len() == 64
+
+        let verified_user = store.verify_api_key(raw_key)
+        assert verified_user is .Some(u) && u.username == "alice" && u.role == bitblood.auth.UserRole.User
+        assert store.verify_api_key("bb_0000000000000000000000000000000000000000000000000000000000000000").is_none()
+
+        // 4. Atomic persistence (`users.json`) round-trip
+        bitblood.auth.save_auth_store(tmp.path(), store)?
+        let loaded = bitblood.auth.load_auth_store(tmp.path())
+        assert loaded == store
+        assert loaded.verify_password("admin", "Adm!n-Pass:1")
+        assert loaded.verify_api_key(raw_key) is .Some(_)
+
+        // 5. HTTP Request authentication priority & checks
+        // 5a. X-Api-Key succeeds and reports ApiKey method
+        let req_apikey = make_test_http_request(http.Method.Get, "/api", "X-Api-Key: ${raw_key}\r\n")?
+        let res_apikey = loaded.authenticate_request(req_apikey, false, "Remote-User")
+        assert res_apikey is bitblood.auth.AuthResult.Authenticated {
+            username: "alice",
+            role: bitblood.auth.UserRole.User,
+            allowed_root: "/data/alice",
+            method: bitblood.auth.AuthMethod.ApiKey,
+        }
+        assert res_apikey.allows(bitblood.auth.AuthAction.WriteTorrents)
+        assert !res_apikey.allows(bitblood.auth.AuthAction.AdminConfig)
+
+        // 5b. Invalid X-Api-Key fails immediately even if a valid Remote-User header is also sent
+        let req_bad_key = make_test_http_request(
+            http.Method.Get,
+            "/api",
+            "X-Api-Key: bb_invalid\r\nRemote-User: admin\r\n",
+        )?
+        assert loaded.authenticate_request(req_bad_key, true, "Remote-User") is bitblood.auth.AuthResult.Unauthenticated { .. }
+
+        // 5c. Authorization: Bearer <api_key> succeeds
+        let req_bearer = make_test_http_request(http.Method.Get, "/api", "Authorization: Bearer ${raw_key}\r\n")?
+        let res_bearer = loaded.authenticate_request(req_bearer, false, "Remote-User")
+        assert res_bearer is bitblood.auth.AuthResult.Authenticated {
+            username: "alice",
+            method: bitblood.auth.AuthMethod.Bearer,
+            ..
+        }
+
+        // 5d. Authorization: Basic (salted SHA-256 + colon in password)
+        let b64_admin = std.enc.base64_str(std.bytes.of_str("admin:Adm!n-Pass:1"), std.enc.Base64.Standard)
+        let req_basic_ok = make_test_http_request(http.Method.Get, "/api", "Authorization: Basic ${b64_admin}\r\n")?
+        let res_basic_ok = loaded.authenticate_request(req_basic_ok, false, "Remote-User")
+        assert res_basic_ok is bitblood.auth.AuthResult.Authenticated {
+            username: "admin",
+            role: bitblood.auth.UserRole.Admin,
+            method: bitblood.auth.AuthMethod.Basic,
+            ..
+        }
+        assert res_basic_ok.allows(bitblood.auth.AuthAction.AdminConfig)
+
+        // 5e. Authorization: Basic with Transmission {sha1} hash
+        let b64_legacy = std.enc.base64_str(std.bytes.of_str("legacy:legacy-pw"), std.enc.Base64.Standard)
+        let req_legacy = make_test_http_request(http.Method.Get, "/api", "Authorization: Basic ${b64_legacy}\r\n")?
+        assert loaded.authenticate_request(req_legacy, false, "Remote-User") is bitblood.auth.AuthResult.Authenticated {
+            username: "legacy",
+            method: bitblood.auth.AuthMethod.Basic,
+            ..
+        }
+
+        // 5f. Authorization: Basic with wrong password -> Unauthenticated
+        let b64_bad = std.enc.base64_str(std.bytes.of_str("admin:wrong-pass"), std.enc.Base64.Standard)
+        let req_basic_bad = make_test_http_request(http.Method.Get, "/api", "Authorization: Basic ${b64_bad}\r\n")?
+        assert loaded.authenticate_request(req_basic_bad, false, "Remote-User") is bitblood.auth.AuthResult.Unauthenticated { .. }
+
+        // 5g. Trusted-Proxy SSO: MUST be REJECTED when trusted_proxy_enabled == false!
+        let req_proxy = make_test_http_request(http.Method.Get, "/api", "Remote-User: viewer\r\n")?
+        let res_proxy_off = loaded.authenticate_request(req_proxy, false, "Remote-User")
+        assert res_proxy_off is bitblood.auth.AuthResult.Unauthenticated { .. }
+
+        // 5h. Trusted-Proxy SSO: ACCEPTED when trusted_proxy_enabled == true!
+        let req_proxy2 = make_test_http_request(http.Method.Get, "/api", "Remote-User: viewer\r\n")?
+        let res_proxy_on = loaded.authenticate_request(req_proxy2, true, "Remote-User")
+        assert res_proxy_on is bitblood.auth.AuthResult.Authenticated {
+            username: "viewer",
+            role: bitblood.auth.UserRole.ReadOnly,
+            allowed_root: "/data/public",
+            method: bitblood.auth.AuthMethod.TrustedProxy,
+        }
+        assert res_proxy_on.allows(bitblood.auth.AuthAction.Read)
+        assert !res_proxy_on.allows(bitblood.auth.AuthAction.WriteTorrents)
+
+        // 5i. Trusted-Proxy SSO: unknown user rejected even when enabled
+        let req_proxy_unknown = make_test_http_request(http.Method.Get, "/api", "Remote-User: intruder\r\n")?
+        assert loaded.authenticate_request(req_proxy_unknown, true, "Remote-User") is bitblood.auth.AuthResult.Unauthenticated { .. }
+
+        // 6. Disabled user rejected across Basic, API key, and Trusted-Proxy; remove_user works
+        assert loaded.set_user_enabled("alice", false)
+        assert !loaded.verify_password("alice", "alice-secret")
+        assert loaded.verify_api_key(raw_key).is_none()
+        let req_disabled_proxy = make_test_http_request(http.Method.Get, "/api", "Remote-User: alice\r\n")?
+        assert loaded.authenticate_request(req_disabled_proxy, true, "Remote-User") is bitblood.auth.AuthResult.Forbidden { .. }
+
+        assert loaded.remove_user("legacy")
+        assert !loaded.remove_user("legacy")
+        assert loaded.find_user("legacy").is_none()
+    }
+}

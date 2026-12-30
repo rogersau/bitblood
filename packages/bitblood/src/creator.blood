@@ -1,0 +1,724 @@
+namespace bitblood.creator
+
+pub const MIN_AUTO_PIECE_LENGTH: u64 = 16384    // 16 KiB
+pub const MAX_AUTO_PIECE_LENGTH: u64 = 16777216 // 16 MiB
+pub const MAX_WALK_DEPTH: u64 = 64
+
+@derive(Eq, Show)
+pub enum CreatorError {
+    Io { err: std.sys.IoError },
+    InvalidOption { reason: str },
+    UnsafePath { path: str, reason: str },
+    SymlinkRejected { path: str },
+    EmptySource { path: str },
+    Merkle { err: bitblood_proto.merkle.MerkleError },
+}
+
+@derive(Eq, Show)
+pub struct CreateTorrentOptions {
+    pub source_path: str,
+    /// Piece size in bytes. `0` selects an automatic power-of-two size in `16 KiB..16 MiB`.
+    pub piece_length: u64 = 0,
+    pub trackers: Vec<str> = [],
+    pub web_seeds: Vec<str> = [],
+    pub comment: str = "",
+    pub created_by: str = "BitBlood/0.1.0",
+    pub creation_date: Option<i64> = .None,
+    pub private: bool = false,
+    pub format: bitblood_proto.metainfo.TorrentFormat = bitblood_proto.metainfo.TorrentFormat.V1,
+}
+
+priv struct WalkedFile {
+    rel_path: Vec<str>,
+    full_path: str,
+    length: u64,
+}
+
+priv struct HashedFile {
+    rel_path: Vec<str>,
+    length: u64,
+    pieces_root: Option<[u8; 32]>,
+}
+
+priv struct V1FileSpec {
+    rel_path: Vec<str>,
+    length: u64,
+    is_padding: bool,
+}
+
+priv struct PieceLayerEntry {
+    pieces_root: [u8; 32],
+    raw_hashes: Vec<u8>,
+}
+
+priv struct PieceHasher {
+    piece_length: u64,
+    in_piece: u64,
+    sha1: std.crypto.Sha1,
+    out: std.bytes.Bytes,
+    emitted: u64,
+}
+
+priv fn PieceHasher.new(piece_length: u64) -> PieceHasher {
+    PieceHasher {
+        piece_length: piece_length,
+        in_piece: 0,
+        sha1: std.crypto.Sha1.new(),
+        out: std.bytes.Bytes.new(),
+        emitted: 0,
+    }
+}
+
+priv fn PieceHasher.feed(mut h: PieceHasher, chunk: [u8]) {
+    let pos: u64 = 0
+    while pos < chunk.len() {
+        let rem_piece = h.piece_length - h.in_piece
+        let take = std.num.min(chunk.len() - pos, rem_piece)
+        h.sha1.update(chunk[pos..(pos + take)])
+        h.in_piece += take
+        pos += take
+        if h.in_piece == h.piece_length {
+            let digest = h.sha1.finish()
+            h.out.push_bytes(digest)
+            h.sha1.reset()
+            h.in_piece = 0
+            h.emitted += 1
+        }
+    }
+}
+
+priv fn PieceHasher.feed_zeros(mut h: PieceHasher, count: u64) {
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let rem = count
+    while rem > 0 {
+        let take = std.num.min(rem, 4096)
+        h.feed(zeros[0..take])
+        rem -= take
+    }
+}
+
+priv fn PieceHasher.finish_all(move h: PieceHasher) -> Vec<u8> {
+    if h.in_piece > 0 || h.emitted == 0 {
+        let digest = h.sha1.finish()
+        h.out.push_bytes(digest)
+    }
+    h.out.into_vec()
+}
+
+/// Choose a deterministic power-of-two piece length in `[16 KiB, 16 MiB]` for `total_bytes`.
+pub fn auto_piece_length(total_bytes: u64) -> u64 {
+    let pl = MIN_AUTO_PIECE_LENGTH
+    while pl < MAX_AUTO_PIECE_LENGTH && total_bytes > pl * 1500 {
+        pl = pl << 1u64
+    }
+    pl
+}
+
+/// Build a canonical `.torrent` byte buffer (V1, V2, or Hybrid) from a local file or directory.
+/// Rejects symlinks, escaping paths, and unsafe path segments.
+pub fn create_torrent_bytes(
+    opts: CreateTorrentOptions,
+) -> Vec<u8> needs { std.sys.Fs } fails { CreatorError } {
+    validate_non_empty_path(opts.source_path)?
+    let source_norm = std.path.normalize(opts.source_path)
+
+    let root_st = try {
+        std.sys.Fs.lstat(source_norm)?
+    } catch {
+        err => fail CreatorError.Io { err: err },
+    }
+    if root_st.kind == std.sys.FileKind.Symlink {
+        fail CreatorError.SymlinkRejected { path: source_norm }
+    }
+
+    let root_name = try {
+        std.path.file_name(source_norm)?
+    } catch {
+        NotFound => fail CreatorError.UnsafePath {
+            path: source_norm.clone(),
+            reason: "source path has no leaf file name",
+        },
+    }
+    validate_segment(root_name)?
+
+    let is_multi_file = false
+    let walked: Vec<WalkedFile> = []
+
+    if root_st.kind == std.sys.FileKind.File {
+        walked.push(WalkedFile {
+            rel_path: [root_name.clone()],
+            full_path: source_norm.clone(),
+            length: root_st.len,
+        })
+    } else if root_st.kind == std.sys.FileKind.Dir {
+        is_multi_file = true
+        let root_real = try {
+            std.path.normalize(std.sys.Fs.resolve(source_norm)?)
+        } catch {
+            err => fail CreatorError.Io { err: err },
+        }
+        let prefix: Vec<str> = []
+        walk_dir_safe(source_norm, root_real, prefix, mut walked, 0)?
+        if walked.len() == 0 {
+            fail CreatorError.EmptySource { path: source_norm }
+        }
+        walked.sort_by { a, b => cmp_path_segments(a.rel_path, b.rel_path) }
+    } else {
+        fail CreatorError.UnsafePath {
+            path: source_norm,
+            reason: "source path is neither a regular file nor a directory",
+        }
+    }
+
+    let total_data_bytes: u64 = 0
+    for i in 0..walked.len() {
+        total_data_bytes += walked[i].length
+    }
+
+    let piece_length = if opts.piece_length == 0 {
+        auto_piece_length(total_data_bytes)
+    } else {
+        opts.piece_length
+    }
+
+    let need_v1 = opts.format == bitblood_proto.metainfo.TorrentFormat.V1
+        || opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
+    let need_v2 = opts.format == bitblood_proto.metainfo.TorrentFormat.V2
+        || opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
+
+    if piece_length == 0 {
+        fail CreatorError.InvalidOption { reason: "piece_length must be > 0" }
+    }
+    if need_v2 {
+        if piece_length < bitblood_proto.merkle.BLOCK_SIZE
+            || !bitblood_proto.merkle.is_power_of_two(piece_length)
+        {
+            fail CreatorError.InvalidOption {
+                reason: "BEP 52 piece_length must be a power of two >= 16384",
+            }
+        }
+    }
+
+    let v1_hasher = PieceHasher.new(piece_length)
+    let v1_files: Vec<V1FileSpec> = []
+    let hashed_files: Vec<HashedFile> = Vec.with_capacity(walked.len())
+    let piece_layers: Vec<PieceLayerEntry> = []
+
+    for i in 0..walked.len() {
+        let wf = walked[i]
+        let fd = open_regular_nofollow(wf.full_path)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let block_buf = std.bytes.Bytes.with_capacity(bitblood_proto.merkle.BLOCK_SIZE)
+        let leaves: Vec<[u8; 32]> = []
+        let offset: u64 = 0
+
+        while true {
+            block_buf.clear()
+            // Read up to one full 16 KiB block (looping on short reads until EOF or full block).
+            while block_buf.len() < bitblood_proto.merkle.BLOCK_SIZE {
+                let want = bitblood_proto.merkle.BLOCK_SIZE - block_buf.len()
+                let n = try {
+                    std.sys.Fs.read_at(fd, offset, want, mut block_buf)?
+                } catch {
+                    err => fail CreatorError.Io { err: err },
+                }
+                if n == 0 {
+                    break
+                }
+                offset += n
+            }
+            if block_buf.len() == 0 {
+                break
+            }
+            let chunk = block_buf.view_of()
+            if need_v1 {
+                v1_hasher.feed(chunk)
+            }
+            if need_v2 {
+                leaves.push(std.crypto.sha256(chunk))
+            }
+        }
+
+        let actual_len = offset
+        let root_opt: Option<[u8; 32]> = if need_v2 && actual_len > 0 {
+            let root = bitblood_proto.merkle.merkle_root_from_leaves(leaves)
+            if actual_len > piece_length {
+                let layer_hashes = try {
+                    bitblood_proto.merkle.piece_layer_hashes_from_leaves(leaves, piece_length)?
+                } catch {
+                    err => fail CreatorError.Merkle { err: err },
+                }
+                add_piece_layer_unique(mut piece_layers, root, layer_hashes)
+            }
+            .Some(root)
+        } else {
+            .None
+        }
+
+        hashed_files.push(HashedFile {
+            rel_path: wf.rel_path.clone(),
+            length: actual_len,
+            pieces_root: root_opt,
+        })
+
+        if need_v1 {
+            v1_files.push(V1FileSpec {
+                rel_path: wf.rel_path.clone(),
+                length: actual_len,
+                is_padding: false,
+            })
+            // BEP 47 / BEP 52 hybrid multi-file alignment: pad non-empty files to piece boundaries
+            // whenever another non-empty file follows.
+            if opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
+                && is_multi_file
+                && actual_len > 0
+            {
+                let rem = actual_len % piece_length
+                if rem != 0 && has_later_non_empty(walked, i + 1) {
+                    let pad_len = piece_length - rem
+                    v1_hasher.feed_zeros(pad_len)
+                    v1_files.push(V1FileSpec {
+                        rel_path: [".pad", "${pad_len}"],
+                        length: pad_len,
+                        is_padding: true,
+                    })
+                }
+            }
+        }
+    }
+
+    // Build `info` dictionary.
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("name"),
+        value: bitblood_proto.bencode.Value.from_str(root_name),
+    })
+    info_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("piece length"),
+        value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+    })
+    if opts.private {
+        info_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("private"),
+            value: bitblood_proto.bencode.Value.from_int(1),
+        })
+    }
+
+    if need_v1 {
+        let pieces_bytes = PieceHasher.finish_all(move v1_hasher)
+        info_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(move pieces_bytes),
+        })
+        if is_multi_file {
+            let file_vals: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(v1_files.len())
+            for i in 0..v1_files.len() {
+                let vf = v1_files[i]
+                let f_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+                if vf.is_padding {
+                    f_entries.push(bitblood_proto.bencode.DictEntry {
+                        key: std.bytes.of_str("attr"),
+                        value: bitblood_proto.bencode.Value.from_str("p"),
+                    })
+                }
+                f_entries.push(bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("length"),
+                    value: bitblood_proto.bencode.Value.from_int(vf.length.to_i64()),
+                })
+                let path_items: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(vf.rel_path.len())
+                for j in 0..vf.rel_path.len() {
+                    path_items.push(bitblood_proto.bencode.Value.from_str(vf.rel_path[j]))
+                }
+                f_entries.push(bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("path"),
+                    value: bitblood_proto.bencode.Value.from_list(move path_items),
+                })
+                file_vals.push(bitblood_proto.bencode.Value.from_dict(move f_entries))
+            }
+            info_entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("files"),
+                value: bitblood_proto.bencode.Value.from_list(move file_vals),
+            })
+        } else {
+            let single_len = if hashed_files.len() > 0 { hashed_files[0].length } else { 0 }
+            info_entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(single_len.to_i64()),
+            })
+        }
+    }
+
+    if need_v2 {
+        info_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("meta version"),
+            value: bitblood_proto.bencode.Value.from_int(2),
+        })
+        let ft_val = build_file_tree_dict(hashed_files, 0)?
+        info_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("file tree"),
+            value: move ft_val,
+        })
+    }
+
+    // Build top-level torrent dictionary.
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+
+    // Clean non-empty deduplicated tracker list.
+    let clean_trackers: Vec<str> = []
+    for i in 0..opts.trackers.len() {
+        let tr = opts.trackers[i]
+        if !tr.is_empty() && !clean_trackers.contains(tr) {
+            clean_trackers.push(tr.clone())
+        }
+    }
+    if clean_trackers.len() > 0 {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("announce"),
+            value: bitblood_proto.bencode.Value.from_str(clean_trackers[0]),
+        })
+        if clean_trackers.len() > 1 {
+            let tiers: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(clean_trackers.len())
+            for i in 0..clean_trackers.len() {
+                let tier: Vec<bitblood_proto.bencode.Value> = [
+                    bitblood_proto.bencode.Value.from_str(clean_trackers[i]),
+                ]
+                tiers.push(bitblood_proto.bencode.Value.from_list(move tier))
+            }
+            root_entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("announce-list"),
+                value: bitblood_proto.bencode.Value.from_list(move tiers),
+            })
+        }
+    }
+
+    if !opts.comment.is_empty() {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("comment"),
+            value: bitblood_proto.bencode.Value.from_str(opts.comment),
+        })
+    }
+    if !opts.created_by.is_empty() {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("created by"),
+            value: bitblood_proto.bencode.Value.from_str(opts.created_by),
+        })
+    }
+    if opts.creation_date is .Some(ts) {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("creation date"),
+            value: bitblood_proto.bencode.Value.from_int(ts),
+        })
+    }
+
+    // BEP 19 url-list.
+    let clean_ws: Vec<str> = []
+    for i in 0..opts.web_seeds.len() {
+        let ws = opts.web_seeds[i]
+        if !ws.is_empty() && !clean_ws.contains(ws) {
+            clean_ws.push(ws.clone())
+        }
+    }
+    if clean_ws.len() == 1 {
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("url-list"),
+            value: bitblood_proto.bencode.Value.from_str(clean_ws[0]),
+        })
+    } else if clean_ws.len() > 1 {
+        let ws_items: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(clean_ws.len())
+        for i in 0..clean_ws.len() {
+            ws_items.push(bitblood_proto.bencode.Value.from_str(clean_ws[i]))
+        }
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("url-list"),
+            value: bitblood_proto.bencode.Value.from_list(move ws_items),
+        })
+    }
+
+    if need_v2 {
+        let pl_entries: Vec<bitblood_proto.bencode.DictEntry> = Vec.with_capacity(piece_layers.len())
+        for i in 0..piece_layers.len() {
+            pl_entries.push(bitblood_proto.bencode.DictEntry {
+                key: piece_layers[i].pieces_root.to_vec(),
+                value: bitblood_proto.bencode.Value.from_bytes(piece_layers[i].raw_hashes.clone()),
+            })
+        }
+        root_entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece layers"),
+            value: bitblood_proto.bencode.Value.from_dict(move pl_entries),
+        })
+    }
+
+    root_entries.push(bitblood_proto.bencode.DictEntry {
+        key: std.bytes.of_str("info"),
+        value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+    })
+
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}
+
+/// Create a `.torrent` file and write it atomically to `output_path` (refusing symlinks at destination).
+pub fn create_torrent_file(
+    opts: CreateTorrentOptions,
+    output_path: str,
+) needs { std.sys.Fs } fails { CreatorError } {
+    validate_non_empty_path(output_path)?
+    let out_norm = std.path.normalize(output_path)
+
+    let dst_st_res = try std.sys.Fs.lstat(out_norm)
+    match dst_st_res {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail CreatorError.SymlinkRejected { path: out_norm }
+            }
+            if st.kind == std.sys.FileKind.Dir {
+                fail CreatorError.UnsafePath {
+                    path: out_norm,
+                    reason: "output_path is a directory",
+                }
+            }
+        }
+        .Err(err) => {
+            if err.kind != std.sys.IoKind.NotFound {
+                fail CreatorError.Io { err: err }
+            }
+        }
+    }
+
+    let raw = create_torrent_bytes(opts)?
+    let tmp = try {
+        std.sys.AtomicFile.create(out_norm, 0o644u32)?
+    } catch {
+        err => fail CreatorError.Io { err: err },
+    }
+    let write_res = try tmp.write_all(raw)
+    if write_res is .Err(e) {
+        std.sys.AtomicFile.abort(move tmp)
+        fail CreatorError.Io { err: e }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail CreatorError.Io { err: err },
+    }
+}
+
+priv fn add_piece_layer_unique(
+    mut layers: Vec<PieceLayerEntry>,
+    root: [u8; 32],
+    hashes: [[u8; 32]],
+) {
+    for i in 0..layers.len() {
+        if layers[i].pieces_root == root {
+            return
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(hashes.len() * 32)
+    for i in 0..hashes.len() {
+        buf.push_bytes(hashes[i])
+    }
+    layers.push(PieceLayerEntry {
+        pieces_root: root,
+        raw_hashes: buf.into_vec(),
+    })
+}
+
+priv fn has_later_non_empty(walked: [WalkedFile], start_idx: u64) -> bool {
+    for i in start_idx..walked.len() {
+        if walked[i].length > 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_file_tree_dict(
+    files: [HashedFile],
+    depth: u64,
+) -> bitblood_proto.bencode.Value fails { CreatorError } {
+    if depth > MAX_WALK_DEPTH {
+        fail CreatorError.UnsafePath { path: "", reason: "file tree depth exceeded" }
+    }
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = []
+    let i: u64 = 0
+    while i < files.len() {
+        let seg = files[i].rel_path[depth]
+        if files[i].rel_path.len() == depth + 1 {
+            // Leaf file entry: `{ seg: { "": { "length": ..., ["pieces root": ...] } } }`.
+            let meta_entries: Vec<bitblood_proto.bencode.DictEntry> = []
+            meta_entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(files[i].length.to_i64()),
+            })
+            if files[i].pieces_root is .Some(root) {
+                meta_entries.push(bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("pieces root"),
+                    value: bitblood_proto.bencode.Value.from_bytes(root.to_vec()),
+                })
+            }
+            let leaf_wrapper: Vec<bitblood_proto.bencode.DictEntry> = [
+                bitblood_proto.bencode.DictEntry {
+                    key: [],
+                    value: bitblood_proto.bencode.Value.from_dict(move meta_entries),
+                },
+            ]
+            entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str(seg),
+                value: bitblood_proto.bencode.Value.from_dict(move leaf_wrapper),
+            })
+            i += 1
+        } else {
+            let group_end = i + 1
+            while group_end < files.len()
+                && files[group_end].rel_path.len() > depth + 1
+                && files[group_end].rel_path[depth] == seg
+            {
+                group_end += 1
+            }
+            let sub_dict = build_file_tree_dict(files[i..group_end], depth + 1)?
+            entries.push(bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str(seg),
+                value: move sub_dict,
+            })
+            i = group_end
+        }
+    }
+    bitblood_proto.bencode.Value.from_dict(move entries)
+}
+
+priv fn walk_dir_safe(
+    dir_path: str,
+    root_real: str,
+    prefix: Vec<str>,
+    mut out: Vec<WalkedFile>,
+    depth: u64,
+) needs { std.sys.Fs } fails { CreatorError } {
+    if depth > MAX_WALK_DEPTH {
+        fail CreatorError.UnsafePath {
+            path: dir_path.clone(),
+            reason: "directory nesting exceeds maximum depth",
+        }
+    }
+    let dir_entries = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        err => fail CreatorError.Io { err: err },
+    }
+    dir_entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+
+    for i in 0..dir_entries.len() {
+        let name = dir_entries[i].name
+        validate_segment(name)?
+        let child_path = std.path.normalize(std.path.join(dir_path, name))
+
+        let st = try {
+            std.sys.Fs.lstat(child_path)?
+        } catch {
+            err => fail CreatorError.Io { err: err },
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            fail CreatorError.SymlinkRejected { path: child_path }
+        }
+
+        let child_real = try {
+            std.path.normalize(std.sys.Fs.resolve(child_path)?)
+        } catch {
+            err => fail CreatorError.Io { err: err },
+        }
+        if child_real == root_real || !std.path.is_under_in(std.path.host_flavor(), child_real, root_real) {
+            fail CreatorError.UnsafePath {
+                path: child_path,
+                reason: "canonical path escapes source directory",
+            }
+        }
+
+        let next_prefix = prefix.clone()
+        next_prefix.push(name.clone())
+
+        if st.kind == std.sys.FileKind.Dir {
+            walk_dir_safe(child_path, root_real, next_prefix, mut out, depth + 1)?
+        } else if st.kind == std.sys.FileKind.File {
+            out.push(WalkedFile {
+                rel_path: move next_prefix,
+                full_path: child_path,
+                length: st.len,
+            })
+        } else {
+            fail CreatorError.UnsafePath {
+                path: child_path,
+                reason: "unsupported non-regular filesystem entry",
+            }
+        }
+    }
+}
+
+priv fn open_regular_nofollow(full_path: str) -> std.os.Fd needs { std.sys.Fs } fails { CreatorError } {
+    let fd = try {
+        std.sys.Fs.open(full_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        err => {
+            if (try std.sys.Fs.lstat(full_path)) is .Ok(st) {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail CreatorError.SymlinkRejected { path: full_path.clone() }
+                }
+            }
+            fail CreatorError.Io { err: err }
+        }
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                std.sys.Fs.close_quiet(move fd)
+                fail CreatorError.UnsafePath {
+                    path: full_path.clone(),
+                    reason: "opened source path is not a regular file",
+                }
+            }
+            fd
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail CreatorError.Io { err: err }
+        }
+    }
+}
+
+priv fn cmp_path_segments(a: [str], b: [str]) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ord = std.bytes.cmp(a[i], b[i])
+        if ord != Ordering.Equal {
+            return ord
+        }
+    }
+    if a.len() < b.len() {
+        Ordering.Less
+    } else if a.len() > b.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn validate_non_empty_path(p: str) fails { CreatorError } {
+    if p.is_empty() {
+        fail CreatorError.UnsafePath { path: p.clone(), reason: "empty path" }
+    }
+    for i in 0..p.len() {
+        if p.byte(i) == 0u8 {
+            fail CreatorError.UnsafePath { path: p.clone(), reason: "NUL byte in path" }
+        }
+    }
+}
+
+priv fn validate_segment(seg: str) fails { CreatorError } {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("/") || seg.contains("\\") {
+        fail CreatorError.UnsafePath { path: seg.clone(), reason: "unsafe path segment" }
+    }
+    for i in 0..seg.len() {
+        if seg.byte(i) == 0u8 {
+            fail CreatorError.UnsafePath { path: seg.clone(), reason: "NUL byte in path segment" }
+        }
+    }
+}

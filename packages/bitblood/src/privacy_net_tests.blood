@@ -1,0 +1,997 @@
+namespace bitblood.privacy_net_tests
+
+// ============================================================================
+// 1. IP Blocklist Engine & Subscription Tests
+// ============================================================================
+
+priv const BL_ROUTE_OK: u32 = 1u32
+priv const BL_ROUTE_HUGE: u32 = 2u32
+priv const BL_ROUTE_ERR: u32 = 3u32
+
+priv layer BlocklistFixtureApp(
+    body_text: std.sync.Shared<std.sync.Mutex<str>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/list.p2p", BL_ROUTE_OK)?
+        b.add(http.Method.Get, "/huge.p2p", BL_ROUTE_HUGE)?
+        b.add(http.Method.Get, "/err.p2p", BL_ROUTE_ERR)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == BL_ROUTE_OK {
+            let txt = std.sync.Shared.with_mutex(body_text) { s => s.clone() }
+            return http.Response.text(200u16, txt)
+                .with_header("Content-Type", "text/plain; charset=utf-8")
+        }
+        if rid == BL_ROUTE_HUGE {
+            let big = std.text.repeat("10.0.0.1-10.0.0.2\n", 100)
+            return http.Response.text(200u16, big)
+        }
+        if rid == BL_ROUTE_ERR {
+            return http.Response.text(503u16, "blocklist upstream down")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+test "blocklist parses P2P PeerGuardian, CIDR, single IPs, ignores comments, and merges overlapping/adjacent ranges" {
+    let raw = """
+# PeerGuardian / P2P + CIDR mixed blocklist
+
+Bad Corp: Inc:10.0.0.10-10.0.0.20
+Adjacent Range:10.0.0.21-10.0.0.30
+Overlapping Range:10.0.0.15-10.0.0.25
+Duplicate Subrange:10.0.0.12-10.0.0.18
+192.168.1.0/24 # inline comment
+192.168.2.0/24
+198.51.100.7
+198.51.100.8/32
+203.0.113.5-203.0.113.10
+# Malformed / reversed lines should be ignored safely:
+Broken:10.0.0.50-10.0.0.10
+not-an-ip/24
+1.2.3.4/99
+"""
+
+    let bl = bitblood.blocklist.IpBlocklist.parse(raw)
+
+    // Expected merged intervals:
+    // 1) 10.0.0.10 - 10.0.0.30 (4 overlapping/adjacent ranges merged into 1)
+    // 2) 192.168.1.0 - 192.168.2.255 (two adjacent /24s merged into 1)
+    // 3) 198.51.100.7 - 198.51.100.8 (single IP + adjacent /32 merged into 1)
+    // 4) 203.0.113.5 - 203.0.113.10 (bare range)
+    assert bl.entry_count() == 4
+    assert !bl.is_empty()
+    assert bl.total_blocked_ips() == 21 + 512 + 2 + 6
+
+    // Boundary checks on range 1 (10.0.0.10..=10.0.0.30).
+    assert !bl.is_blocked_v4([10u8, 0u8, 0u8, 9u8])
+    assert bl.is_blocked_v4([10u8, 0u8, 0u8, 10u8])
+    assert bl.is_blocked_v4([10u8, 0u8, 0u8, 20u8])
+    assert bl.is_blocked_v4([10u8, 0u8, 0u8, 21u8])
+    assert bl.is_blocked_v4([10u8, 0u8, 0u8, 30u8])
+    assert !bl.is_blocked_v4([10u8, 0u8, 0u8, 31u8])
+
+    // Boundary checks on merged CIDR ranges (192.168.1.0..=192.168.2.255).
+    assert !bl.is_blocked_ip_str("192.168.0.255")
+    assert bl.is_blocked_ip_str("192.168.1.0")
+    assert bl.is_blocked_ip_str("192.168.1.255")
+    assert bl.is_blocked_ip_str("192.168.2.0")
+    assert bl.is_blocked_ip_str("192.168.2.255")
+    assert !bl.is_blocked_ip_str("192.168.3.0")
+
+    // Single IP + adjacent /32.
+    assert !bl.is_blocked_ip_str("198.51.100.6")
+    assert bl.is_blocked_ip_str("198.51.100.7")
+    assert bl.is_blocked_ip_str("198.51.100.8")
+    assert !bl.is_blocked_ip_str("198.51.100.9")
+
+    // Bare range & invalid strings.
+    assert bl.is_blocked_ip_str("203.0.113.5")
+    assert bl.is_blocked_ip_str("203.0.113.10")
+    assert !bl.is_blocked_ip_str("203.0.113.11")
+    assert !bl.is_blocked_ip_str("not-an-ip")
+    assert !bl.is_blocked_ip_str("")
+}
+
+test "blocklist handles extreme 0.0.0.0 and 255.255.255.255 boundaries and /0 without u32 overflow" {
+    let edge = bitblood.blocklist.IpBlocklist.parse(
+        "Zero:0.0.0.0-0.0.0.1\nTopA:255.255.255.254-255.255.255.255\nTopB:255.255.255.255\n"
+    )
+    assert edge.entry_count() == 2
+    assert edge.is_blocked_v4([0u8, 0u8, 0u8, 0u8])
+    assert edge.is_blocked_v4([0u8, 0u8, 0u8, 1u8])
+    assert !edge.is_blocked_v4([0u8, 0u8, 0u8, 2u8])
+    assert !edge.is_blocked_v4([255u8, 255u8, 255u8, 253u8])
+    assert edge.is_blocked_v4([255u8, 255u8, 255u8, 254u8])
+    assert edge.is_blocked_v4([255u8, 255u8, 255u8, 255u8])
+
+    let all = bitblood.blocklist.IpBlocklist.parse("0.0.0.0/0\n")
+    assert all.entry_count() == 1
+    assert all.is_blocked_v4([0u8, 0u8, 0u8, 0u8])
+    assert all.is_blocked_v4([127u8, 0u8, 0u8, 1u8])
+    assert all.is_blocked_v4([255u8, 255u8, 255u8, 255u8])
+}
+
+test "blocklist live loopback HTTP fetch, atomic cache write, cache reload, and size cap" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let payload = std.sync.Shared.new_mutex(
+            "# Live list\nPeerA:1.2.3.0-1.2.3.10\n1.2.3.11-1.2.3.20\n45.33.32.0/24\n"
+        )
+        defer std.sync.Shared.release_mutex(move payload)
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_bl_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cache_path = tmp.join("cache/blocklist.p2p")?
+
+        scope {
+            let srv = fork {
+                let p = payload.share()
+                defer std.sync.Shared.release_mutex(move p)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions {
+                    addr: http.ANY_ADDR,
+                    tick_ms: .Some(50),
+                    drain_ms: 200,
+                }
+                provide { BlocklistFixtureApp(p) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let done = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            // 1. Fetch live blocklist and atomically write cache file.
+            let fetched = bitblood.blocklist.fetch_blocklist_url(
+                "http://127.0.0.1:${port}/list.p2p",
+                cache_path,
+                5000,
+                65536,
+            )?
+            assert fetched.entry_count() == 2
+            assert fetched.is_blocked_ip_str("1.2.3.15")
+            assert fetched.is_blocked_ip_str("45.33.32.156")
+            assert !fetched.is_blocked_ip_str("8.8.8.8")
+            assert std.sys.Fs.exists(cache_path)?
+
+            // 2. Reload from the atomic cache file and verify identical lookups.
+            let reloaded = bitblood.blocklist.load_blocklist_file(cache_path)?
+            assert reloaded == fetched
+
+            // 3. Enforce max_bytes cap cleanly.
+            let huge_res = try bitblood.blocklist.fetch_blocklist_url(
+                "http://127.0.0.1:${port}/huge.p2p",
+                "",
+                5000,
+                256,
+            )
+            assert huge_res is .Err(bitblood.blocklist.BlocklistError.ResponseTooLarge { .. })
+
+            // 4. Non-2xx HTTP status surfaces BlocklistError.Http.
+            let err_res = try bitblood.blocklist.fetch_blocklist_url(
+                "http://127.0.0.1:${port}/err.p2p",
+                "",
+                5000,
+                65536,
+            )
+            assert err_res is .Err(bitblood.blocklist.BlocklistError.Http { status: 503u16, .. })
+
+            // 5. Invalid URL scheme rejected before hitting network.
+            let bad_url = try bitblood.blocklist.fetch_blocklist_url("ftp://127.0.0.1/list", "", 5000, 65536)
+            assert bad_url is .Err(bitblood.blocklist.BlocklistError.InvalidUrl { .. })
+        }
+    }
+}
+
+// ============================================================================
+// 2. RFC 1928 / RFC 1929 SOCKS5 Proxy Client Tests
+// ============================================================================
+
+priv fn recv_exact_test(fd: std.os.Fd, want: u64, timeout_ms: u64) -> Option<Vec<u8>>
+needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let waited: u64 = 0
+    while buf.len() < want && waited < timeout_ms {
+        let ready = try { bitblood.tracker.wait_readable(fd, 100)? } catch { _ => false }
+        if !ready {
+            waited += 100
+            continue
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, want - buf.len())? } catch { _ => return .None }
+        if n == 0 {
+            return .None
+        }
+    }
+    if buf.len() < want {
+        return .None
+    }
+    .Some(buf.into_vec())
+}
+
+// Mock SOCKS5 server handling a single connection according to `mode`:
+// - mode 0: No-Auth (0x00), accepts CONNECT (v4/domain/v6), echoes 12 bytes of tunneled payload.
+// - mode 1: Requires RFC 1929 Username/Password ("alice"/"secret123"), returns 0x00 on match else 0x01.
+// - mode 2: Replies 0xFF (No Acceptable Auth Method).
+// - mode 3: No-Auth, returns CONNECT reply code `reply_code` (e.g. 0x05 ConnectionRefused or 0x02 NotAllowed).
+priv fn handle_mock_socks5_conn(
+    move fd: std.os.Fd,
+    mode: u8,
+    reply_code: u8,
+    observed_atyp: std.sync.Shared<std.sync.Mutex<u8>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. Read greeting: VER | NMETHODS | METHODS...
+    let .Some(g_hdr) = recv_exact_test(fd, 2, 3000) else { return }
+    if g_hdr[0] != 0x05u8 { return }
+    let nmethods = g_hdr[1].to_u64()
+    let .Some(methods) = recv_exact_test(fd, nmethods, 3000) else { return }
+
+    if mode == 2u8 {
+        let _ = try std.sys.Net.send(fd, [0x05u8, 0xFFu8])
+        return
+    }
+
+    if mode == 1u8 {
+        let has_userpass = false
+        for i in 0..methods.len() {
+            if methods[i] == 0x02u8 { has_userpass = true }
+        }
+        if !has_userpass {
+            let _ = try std.sys.Net.send(fd, [0x05u8, 0xFFu8])
+            return
+        }
+        let _ = try std.sys.Net.send(fd, [0x05u8, 0x02u8])
+
+        // Read RFC 1929 auth packet: VER(1) | ULEN | UNAME | PLEN | PASSWD
+        let .Some(ahdr) = recv_exact_test(fd, 2, 3000) else { return }
+        if ahdr[0] != 0x01u8 { return }
+        let .Some(ubytes) = recv_exact_test(fd, ahdr[1].to_u64(), 3000) else { return }
+        let .Some(plen_b) = recv_exact_test(fd, 1, 3000) else { return }
+        let .Some(pbytes) = recv_exact_test(fd, plen_b[0].to_u64(), 3000) else { return }
+        let uname = std.text.from_utf8_lossy(ubytes)
+        let passwd = std.text.from_utf8_lossy(pbytes)
+        if uname == "alice" && passwd == "secret123" {
+            let _ = try std.sys.Net.send(fd, [0x01u8, 0x00u8])
+        } else {
+            let _ = try std.sys.Net.send(fd, [0x01u8, 0x01u8])
+            return
+        }
+    } else {
+        let _ = try std.sys.Net.send(fd, [0x05u8, 0x00u8])
+    }
+
+    // 2. Read CONNECT request header: VER | CMD | RSV | ATYP
+    let .Some(req_hdr) = recv_exact_test(fd, 4, 3000) else { return }
+    if req_hdr[0] != 0x05u8 || req_hdr[1] != 0x01u8 { return }
+    let atyp = req_hdr[3]
+    std.sync.Shared.with_mutex(observed_atyp) { a => a = atyp }
+
+    if atyp == 0x01u8 {
+        let .Some(_) = recv_exact_test(fd, 6, 3000) else { return }
+    } else if atyp == 0x03u8 {
+        let .Some(dlen) = recv_exact_test(fd, 1, 3000) else { return }
+        let .Some(_) = recv_exact_test(fd, dlen[0].to_u64() + 2, 3000) else { return }
+    } else if atyp == 0x04u8 {
+        let .Some(_) = recv_exact_test(fd, 18, 3000) else { return }
+    } else {
+        let _ = try std.sys.Net.send(fd, [0x05u8, 0x08u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        return
+    }
+
+    if mode == 3u8 {
+        let _ = try std.sys.Net.send(fd, [0x05u8, reply_code, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        return
+    }
+
+    // Send success reply with IPv4 BND.ADDR = 127.0.0.1:1080
+    let _ = try std.sys.Net.send(fd, [0x05u8, 0x00u8, 0x00u8, 0x01u8, 127u8, 0u8, 0u8, 1u8, 0x04u8, 0x38u8])
+
+    // Relay echo: read 12 bytes from client and send back "ACK:" + payload
+    if recv_exact_test(fd, 12, 3000) is .Some(msg) {
+        let reply = std.bytes.Bytes.with_capacity(16)
+        reply.push_str("ACK:")
+        reply.push_bytes(msg)
+        let _ = try std.sys.Net.send(fd, reply.view_of())
+    }
+}
+
+test "SOCKS5 reply code mapping covers 0x00..0x08 and wire builders validate inputs" {
+    assert bitblood.socks5.map_reply_code(0x00u8).is_none()
+    assert bitblood.socks5.map_reply_code(0x01u8) == .Some(bitblood.socks5.Socks5Error.GeneralFailure)
+    assert bitblood.socks5.map_reply_code(0x02u8) == .Some(bitblood.socks5.Socks5Error.ConnectionNotAllowed)
+    assert bitblood.socks5.map_reply_code(0x03u8) == .Some(bitblood.socks5.Socks5Error.NetworkUnreachable)
+    assert bitblood.socks5.map_reply_code(0x04u8) == .Some(bitblood.socks5.Socks5Error.HostUnreachable)
+    assert bitblood.socks5.map_reply_code(0x05u8) == .Some(bitblood.socks5.Socks5Error.ConnectionRefused)
+    assert bitblood.socks5.map_reply_code(0x06u8) == .Some(bitblood.socks5.Socks5Error.TtlExpired)
+    assert bitblood.socks5.map_reply_code(0x07u8) == .Some(bitblood.socks5.Socks5Error.CommandNotSupported)
+    assert bitblood.socks5.map_reply_code(0x08u8) == .Some(bitblood.socks5.Socks5Error.AddressTypeNotSupported)
+    assert bitblood.socks5.map_reply_code(0x42u8) == .Some(bitblood.socks5.Socks5Error.UnknownReplyCode { code: 0x42u8 })
+
+    assert bitblood.socks5.build_greeting(false) == [0x05u8, 0x01u8, 0x00u8].to_vec()
+    assert bitblood.socks5.build_greeting(true) == [0x05u8, 0x02u8, 0x00u8, 0x02u8].to_vec()
+
+    let auth = bitblood.socks5.build_userpass_auth("bob", "pw")?
+    assert auth == [0x01u8, 3u8, 'b', 'o', 'b', 2u8, 'p', 'w'].to_vec()
+
+    let dom_req = bitblood.socks5.build_connect_request(
+        bitblood.socks5.Socks5Target.Domain { host: "peer.test", port: 6881u16 }
+    )?
+    assert dom_req[0] == 0x05u8
+    assert dom_req[1] == 0x01u8
+    assert dom_req[3] == 0x03u8
+    assert dom_req[4] == 9u8
+    assert dom_req[dom_req.len() - 2] == 0x1Au8
+    assert dom_req[dom_req.len() - 1] == 0xE1u8
+}
+
+test "SOCKS5 live loopback No-Auth (IPv4/Domain/IPv6), RFC 1929 auth (valid + rejected), and proxy error codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let observed_atyp = std.sync.Shared.new_mutex(0u8)
+        defer std.sync.Shared.release_mutex(move observed_atyp)
+
+        // Sequence of 8 mock connections:
+        // 0: No-Auth IPv4
+        // 1: No-Auth Domain
+        // 2: No-Auth IPv6
+        // 3: RFC 1929 valid auth
+        // 4: RFC 1929 rejected auth
+        // 5: 0xFF NoAcceptableAuthMethod
+        // 6: REP 0x05 ConnectionRefused
+        // 7: REP 0x02 ConnectionNotAllowed
+        scope {
+            let srv = fork {
+                let obs = observed_atyp.share()
+                defer std.sync.Shared.release_mutex(move obs)
+                let modes: Vec<(u8, u8)> = [
+                    (0u8, 0u8),
+                    (0u8, 0u8),
+                    (0u8, 0u8),
+                    (1u8, 0u8),
+                    (1u8, 0u8),
+                    (2u8, 0u8),
+                    (3u8, 0x05u8),
+                    (3u8, 0x02u8),
+                ]
+                for i in 0..modes.len() {
+                    let (m, rc) = modes[i]
+                    let ready = try { bitblood.tracker.wait_readable(listener, 4000)? } catch { _ => false }
+                    if !ready { break }
+                    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    if move conn_opt is .Some(conn) {
+                        handle_mock_socks5_conn(move conn, m, rc, obs)
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            let noauth_cfg = bitblood.socks5.Socks5Config {
+                enabled: true,
+                host: "127.0.0.1",
+                port: port,
+            }
+
+            // 0. No-Auth IPv4 CONNECT + bidirectional relay.
+            {
+                let fd0 = bitblood.socks5.connect_via_socks5_v4(noauth_cfg, [93u8, 184u8, 216u8, 34u8], 6881u16, 3000)?
+                defer std.sys.Net.close_quiet(move fd0)
+                std.sys.Net.send(fd0, std.bytes.of_str("HELLO-IPV4!!"))?
+                let r0 = recv_exact_test(fd0, 16, 3000)
+                assert r0 == .Some(std.bytes.of_str("ACK:HELLO-IPV4!!"))
+                assert std.sync.Shared.with_mutex(observed_atyp) { a => a } == bitblood.socks5.ATYP_IPV4
+            }
+
+            // 1. No-Auth Domain CONNECT via connect_via_socks5_host.
+            {
+                let fd1 = bitblood.socks5.connect_via_socks5_host(noauth_cfg, "tracker.example.org", 6969u16, 3000)?
+                defer std.sys.Net.close_quiet(move fd1)
+                std.sys.Net.send(fd1, std.bytes.of_str("HELLO-HOST!!"))?
+                let r1 = recv_exact_test(fd1, 16, 3000)
+                assert r1 == .Some(std.bytes.of_str("ACK:HELLO-HOST!!"))
+                assert std.sync.Shared.with_mutex(observed_atyp) { a => a } == bitblood.socks5.ATYP_DOMAIN
+            }
+
+            // 2. No-Auth IPv6 CONNECT via connect_via_socks5_host with IPv6 literal.
+            {
+                let fd2 = bitblood.socks5.connect_via_socks5_host(noauth_cfg, "[2001:db8::1]", 51413u16, 3000)?
+                defer std.sys.Net.close_quiet(move fd2)
+                std.sys.Net.send(fd2, std.bytes.of_str("HELLO-IPV6!!"))?
+                let r2 = recv_exact_test(fd2, 16, 3000)
+                assert r2 == .Some(std.bytes.of_str("ACK:HELLO-IPV6!!"))
+                assert std.sync.Shared.with_mutex(observed_atyp) { a => a } == bitblood.socks5.ATYP_IPV6
+            }
+
+            // 3. RFC 1929 Username/Password valid credentials.
+            {
+                let auth_ok_cfg = bitblood.socks5.Socks5Config {
+                    enabled: true,
+                    host: "127.0.0.1",
+                    port: port,
+                    username: "alice",
+                    password: "secret123",
+                }
+                let fd3 = bitblood.socks5.connect_via_socks5_v4(auth_ok_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)?
+                defer std.sys.Net.close_quiet(move fd3)
+                std.sys.Net.send(fd3, std.bytes.of_str("HELLO-AUTH!!"))?
+                let r3 = recv_exact_test(fd3, 16, 3000)
+                assert r3 == .Some(std.bytes.of_str("ACK:HELLO-AUTH!!"))
+            }
+
+            // 4. RFC 1929 Username/Password rejected credentials.
+            let auth_bad_cfg = bitblood.socks5.Socks5Config {
+                enabled: true,
+                host: "127.0.0.1",
+                port: port,
+                username: "alice",
+                password: "wrong-password",
+            }
+            let bad_auth_res = try bitblood.socks5.connect_via_socks5_v4(auth_bad_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)
+            let got_auth_err = match move bad_auth_res {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    false
+                }
+                .Err(err) => err == bitblood.socks5.Socks5Error.AuthFailed { status: 1u8 },
+            }
+            assert got_auth_err
+
+            // 5. Server returns 0xFF NoAcceptableAuthMethod.
+            let no_meth_res = try bitblood.socks5.connect_via_socks5_v4(noauth_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)
+            let got_no_meth = match move no_meth_res {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    false
+                }
+                .Err(err) => err == bitblood.socks5.Socks5Error.NoAcceptableAuthMethod,
+            }
+            assert got_no_meth
+
+            // 6. Server returns REP 0x05 ConnectionRefused.
+            let refused_res = try bitblood.socks5.connect_via_socks5_v4(noauth_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)
+            let got_refused = match move refused_res {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    false
+                }
+                .Err(err) => err == bitblood.socks5.Socks5Error.ConnectionRefused,
+            }
+            assert got_refused
+
+            // 7. Server returns REP 0x02 ConnectionNotAllowed.
+            let denied_res = try bitblood.socks5.connect_via_socks5_v4(noauth_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)
+            let got_denied = match move denied_res {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    false
+                }
+                .Err(err) => err == bitblood.socks5.Socks5Error.ConnectionNotAllowed,
+            }
+            assert got_denied
+
+            // Disabled config fails without dialing.
+            let disabled_cfg = bitblood.socks5.Socks5Config.default()
+            let dis_res = try bitblood.socks5.connect_via_socks5_v4(disabled_cfg, [10u8, 0u8, 0u8, 1u8], 6881u16, 3000)
+            let got_disabled = match move dis_res {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    false
+                }
+                .Err(err) => err == bitblood.socks5.Socks5Error.Disabled,
+            }
+            assert got_disabled
+        }
+    }
+}
+
+// ============================================================================
+// 3. VPN Interface Binding & Fail-Closed Kill-Switch Tests
+// ============================================================================
+
+test "VPN interface name validation and Linux parser helpers" {
+    assert bitblood.netbind.is_valid_interface_name("lo")
+    assert bitblood.netbind.is_valid_interface_name("wg0")
+    assert bitblood.netbind.is_valid_interface_name("tun0")
+    assert bitblood.netbind.is_valid_interface_name("eth0.100")
+    assert bitblood.netbind.is_valid_interface_name("br-a3e834243245")
+    assert bitblood.netbind.is_valid_interface_name("utun_1")
+
+    // Reject empty, too long (>15), leading dash, dot traversal, whitespace, and shell metachars.
+    assert !bitblood.netbind.is_valid_interface_name("")
+    assert !bitblood.netbind.is_valid_interface_name("0123456789abcdef") // 16 chars
+    assert !bitblood.netbind.is_valid_interface_name("-wg0")
+    assert !bitblood.netbind.is_valid_interface_name(".")
+    assert !bitblood.netbind.is_valid_interface_name("..")
+    assert !bitblood.netbind.is_valid_interface_name("../lo")
+    assert !bitblood.netbind.is_valid_interface_name("wg0;rm -rf /")
+    assert !bitblood.netbind.is_valid_interface_name("wg0$(id)")
+    assert !bitblood.netbind.is_valid_interface_name("wg0`id`")
+    assert !bitblood.netbind.is_valid_interface_name("wg0|sh")
+    assert !bitblood.netbind.is_valid_interface_name("eth 0")
+
+    // Parse `/proc/net/if_inet6` preferring non-link-local IPv6 over fe80:: link-local.
+    let sample_proc = """
+fe800000000000002ef05dfffe0f1ef4 02 40 20 80   enp2s0
+2400a844618500002ef05dfffe0f1ef4 02 40 00 00   enp2s0
+00000000000000000000000000000001 01 80 10 80       lo
+"""
+    let lo_v6 = bitblood.netbind.parse_proc_if_inet6(sample_proc, "lo")
+    assert lo_v6 == .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    let enp_v6 = bitblood.netbind.parse_proc_if_inet6(sample_proc, "enp2s0")
+    assert enp_v6 is .Some(b) && b[0] == 0x24u8 && b[1] == 0x00u8
+    assert bitblood.netbind.parse_proc_if_inet6(sample_proc, "wg9").is_none()
+
+    // Parse `ip -o addr show dev` output.
+    let sample_ip = "2: wg0    inet 10.64.12.34/32 scope global wg0\\       valid_lft forever\n2: wg0    inet6 fe80::1/64 scope link\n2: wg0    inet6 fc00:bbbb::1234/128 scope global\n"
+    let (v4, v6) = bitblood.netbind.parse_ip_addr_output(sample_ip)
+    assert v4 == .Some([10u8, 64u8, 12u8, 34u8])
+    assert v6 is .Some(g6) && g6[0] == 0xFCu8 && g6[15] == 0x34u8
+}
+
+test "VPN interface binding resolves lo (127.0.0.1), binds listener, and fails closed on missing/invalid interface" {
+    provide { std.sys.Host } {
+        // 1. Live loopback `lo` resolution -> 127.0.0.1
+        let lo_res = bitblood.netbind.resolve_interface("lo")
+        match lo_res {
+            .Ok(binding) => {
+                assert binding.name == "lo"
+                assert binding.ipv4 == .Some([127u8, 0u8, 0u8, 1u8])
+            }
+            .Err(_) => assert false,
+        }
+
+        // 2. Empty bind_interface allows wildcard 0.0.0.0; `"lo"` resolves to 127.0.0.1.
+        assert bitblood.netbind.resolve_bind_ip_or_fail("") == .Ok([0u8, 0u8, 0u8, 0u8])
+        assert bitblood.netbind.resolve_bind_ip_or_fail("lo") == .Ok([127u8, 0u8, 0u8, 1u8])
+
+        // 3. Bind a real TCP listener on `lo` (ephemeral port).
+        let bound_fd = bitblood.netbind.bind_tcp_listener_on_interface("lo", 0u16)?
+        defer std.sys.Net.close_quiet(move bound_fd)
+        let bound_port = std.sys.Net.local_port(bound_fd)?
+        assert bound_port > 0u16
+
+        // 4. Invalid interface name rejected cleanly.
+        assert bitblood.netbind.resolve_interface("wg0;touch /tmp/x")
+            is .Err(bitblood.netbind.InterfaceBindError.InvalidInterfaceName { .. })
+        assert bitblood.netbind.resolve_bind_ip_or_fail("bad iface")
+            is .Err(bitblood.netbind.InterfaceBindError.InvalidInterfaceName { .. })
+
+        // 5. Missing interface STRICTLY FAILS CLOSED (never falls back to 0.0.0.0!).
+        let missing_name = "bb_missing_vpn0"
+        assert bitblood.netbind.resolve_interface(missing_name)
+            == .Err(bitblood.netbind.InterfaceBindError.InterfaceNotFound { name: missing_name.clone() })
+        assert bitblood.netbind.resolve_bind_ip_or_fail(missing_name)
+            == .Err(bitblood.netbind.InterfaceBindError.InterfaceNotFound { name: missing_name.clone() })
+
+        let bind_missing = try bitblood.netbind.bind_tcp_listener_on_interface(missing_name, 0u16)
+        match move bind_missing {
+            .Err(bitblood.netbind.InterfaceBindError.InterfaceNotFound { name }) => {
+                assert name == missing_name
+            }
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 4. Live TCP BEP 8 MSE/PE Stream Wrapper Tests
+// ============================================================================
+
+priv fn run_mse_encrypted_responder_test(
+    listener: std.os.Fd,
+    ih_a: [u8; 20],
+    ih_b: [u8; 20],
+    bt_hs: Vec<u8>,
+    ok_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    let .Some(conn) = move conn_opt else { return }
+
+    let known: Vec<[u8; 20]> = [ih_a, ih_b]
+    let acc_res = try bitblood.mse_stream.accept_mse_responder(
+        move conn,
+        known,
+        bitblood_proto.mse.EncryptionPolicy.Required,
+        5000,
+    )
+    let .Ok((rstream, matched_ih, ia)) = move acc_res else { return }
+    defer bitblood.mse_stream.MseTcpStream.close(move rstream)
+
+    if !rstream.is_encrypted() { return }
+    if matched_ih != .Some(ih_b) { return }
+    if ia != bt_hs { return }
+
+    // Bidirectional encrypted exchange: recv 2 messages from initiator, reply to each.
+    let m1 = try { rstream.read_exact(19, 4000)? } catch { _ => return }
+    if m1 != std.bytes.of_str("encrypted-ping-0001") { return }
+    try { rstream.write_all(std.bytes.of_str("encrypted-pong-0001"))? } catch { _ => return }
+
+    let m2 = try { rstream.read_exact(24, 4000)? } catch { _ => return }
+    if m2 != std.bytes.of_str("second-rc4-stream-frame!") { return }
+    try { rstream.write_all(std.bytes.of_str("rc4-keystream-in-sync-ok"))? } catch { _ => return }
+
+    std.sync.Shared.with(ok_flag) { a => a.store(true, std.sync.Ordering.Relaxed) }
+}
+
+test "Live MSE/PE TCP loopback encrypted RC4 handshake, IA delivery, and bidirectional payload exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let ih_a: [u8; 20] = [0x11u8; 20]
+        let ih_b: [u8; 20] = [0xABu8; 20]
+        let peer_id: [u8; 20] = [0x2Du8; 20]
+        let bt_hs = bitblood_proto.wire.encode_handshake(
+            bitblood_proto.wire.Handshake.new(ih_b, peer_id, true)
+        )
+
+        let resp_ok = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move resp_ok)
+
+        scope {
+            let srv = fork {
+                let ok_flag = resp_ok.share()
+                defer std.sync.Shared.release_atomic(move ok_flag)
+                run_mse_encrypted_responder_test(listener, ih_a, ih_b, bt_hs.clone(), ok_flag)
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            let client_fd = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+            )?
+            let istream = bitblood.mse_stream.connect_mse_initiator_with_ia(
+                move client_fd,
+                ih_b,
+                bitblood_proto.mse.EncryptionPolicy.Required,
+                bt_hs,
+                5000,
+            )?
+            defer bitblood.mse_stream.MseTcpStream.close(move istream)
+
+            assert istream.is_encrypted()
+
+            istream.write_all(std.bytes.of_str("encrypted-ping-0001"))?
+            let p1 = istream.read_exact(19, 4000)?
+            assert p1 == std.bytes.of_str("encrypted-pong-0001")
+
+            istream.write_all(std.bytes.of_str("second-rc4-stream-frame!"))?
+            let p2 = istream.read_exact(24, 4000)?
+            assert p2 == std.bytes.of_str("rc4-keystream-in-sync-ok")
+        }
+
+        assert std.sync.Shared.with(resp_ok) { a => a.load(std.sync.Ordering.Relaxed) }
+    }
+}
+
+test "Live MSE/PE TCP Required policy rejects plaintext peer while Preferred accepts plaintext peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let ih: [u8; 20] = [0x42u8; 20]
+        let peer_id: [u8; 20] = [0x33u8; 20]
+        let bt_hs = bitblood_proto.wire.encode_handshake(
+            bitblood_proto.wire.Handshake.new(ih, peer_id, false)
+        )
+
+        let rejected_plaintext = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move rejected_plaintext)
+        let accepted_plaintext = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move accepted_plaintext)
+
+        scope {
+            let srv = fork {
+                let rej = rejected_plaintext.share()
+                defer std.sync.Shared.release_atomic(move rej)
+                let acc = accepted_plaintext.share()
+                defer std.sync.Shared.release_atomic(move acc)
+
+                // Connection 1: Responder with Required policy MUST reject plaintext BT handshake.
+                let c1_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                if move c1_opt is .Some(c1) {
+                    let res1 = try bitblood.mse_stream.accept_mse_responder(
+                        move c1,
+                        [ih],
+                        bitblood_proto.mse.EncryptionPolicy.Required,
+                        3000,
+                    )
+                    match move res1 {
+                        .Err(bitblood.mse_stream.MseStreamError.PlaintextRejectedByPolicy) => {
+                            std.sync.Shared.with(rej) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        }
+                        .Ok((st, _, _)) => bitblood.mse_stream.MseTcpStream.close(move st),
+                        .Err(_) => (),
+                    }
+                }
+
+                // Connection 2: Responder with Preferred policy accepts plaintext BT handshake.
+                let c2_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                if move c2_opt is .Some(c2) {
+                    let res2 = try bitblood.mse_stream.accept_mse_responder(
+                        move c2,
+                        [ih],
+                        bitblood_proto.mse.EncryptionPolicy.Preferred,
+                        3000,
+                    )
+                    match move res2 {
+                        .Ok((rstream, matched_ih, initial_bytes)) => {
+                            defer bitblood.mse_stream.MseTcpStream.close(move rstream)
+                            if !rstream.is_encrypted()
+                                && matched_ih.is_none()
+                                && bitblood.mse_stream.starts_with_bt_protocol_header(initial_bytes)
+                            {
+                                // Drain remainder of the 68-byte BT handshake if split across packets.
+                                let full = std.bytes.Bytes.new()
+                                full.push_bytes(initial_bytes)
+                                if full.len() < bitblood_proto.wire.HANDSHAKE_LEN {
+                                    let rem = bitblood_proto.wire.HANDSHAKE_LEN - full.len()
+                                    if (try rstream.read_exact(rem, 3000)) is .Ok(tail) {
+                                        full.push_bytes(tail)
+                                    }
+                                }
+                                if full.view_of() == bt_hs {
+                                    let _ = try rstream.write_all(std.bytes.of_str("PLAIN-OK"))
+                                    std.sync.Shared.with(acc) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                                }
+                            }
+                        }
+                        .Err(_) => (),
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            // Client 1: sends plaintext handshake to Required responder -> responder rejects and closes.
+            {
+                let fd1 = std.sys.Net.connect(
+                    std.sys.SocketAddr.localhost(port),
+                    .Some(std.os.Timespec { sec: 3, nsec: 0 }),
+                )?
+                defer std.sys.Net.close_quiet(move fd1)
+                let _ = try std.sys.Net.send(fd1, bt_hs)
+                let _ = recv_exact_test(fd1, 1, 2000)
+            }
+
+            // Client 2: sends plaintext handshake to Preferred responder -> receives "PLAIN-OK".
+            {
+                let fd2 = std.sys.Net.connect(
+                    std.sys.SocketAddr.localhost(port),
+                    .Some(std.os.Timespec { sec: 3, nsec: 0 }),
+                )?
+                defer std.sys.Net.close_quiet(move fd2)
+                std.sys.Net.send(fd2, bt_hs)?
+                let reply2 = recv_exact_test(fd2, 8, 3000)
+                assert reply2 == .Some(std.bytes.of_str("PLAIN-OK"))
+            }
+        }
+
+        assert std.sync.Shared.with(rejected_plaintext) { a => a.load(std.sync.Ordering.Relaxed) }
+        assert std.sync.Shared.with(accepted_plaintext) { a => a.load(std.sync.Ordering.Relaxed) }
+    }
+}
+
+test "Live MSE/PE TCP rejects wrong info_hash and supports Tolerated plaintext negotiation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let real_ih: [u8; 20] = [0xDEu8; 20]
+        let wrong_ih: [u8; 20] = [0xADu8; 20]
+
+        let wrong_ih_rejected = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move wrong_ih_rejected)
+        let tolerated_ok = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move tolerated_ok)
+
+        scope {
+            let srv = fork {
+                let wr = wrong_ih_rejected.share()
+                defer std.sync.Shared.release_atomic(move wr)
+                let tol = tolerated_ok.share()
+                defer std.sync.Shared.release_atomic(move tol)
+
+                // Connection 1: Wrong info_hash -> responder fails with UnknownInfoHash.
+                let c1_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                if move c1_opt is .Some(c1) {
+                    let res1 = try bitblood.mse_stream.accept_mse_responder(
+                        move c1,
+                        [real_ih],
+                        bitblood_proto.mse.EncryptionPolicy.Preferred,
+                        4000,
+                    )
+                    match move res1 {
+                        .Err(bitblood.mse_stream.MseStreamError.Mse { err: bitblood_proto.mse.MseError.UnknownInfoHash }) => {
+                            std.sync.Shared.with(wr) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        }
+                        .Ok((st, _, _)) => bitblood.mse_stream.MseTcpStream.close(move st),
+                        .Err(_) => (),
+                    }
+                }
+
+                // Connection 2: Tolerated responder + Preferred initiator -> negotiates CRYPTO_PLAINTEXT.
+                let c2_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                if move c2_opt is .Some(c2) {
+                    let res2 = try bitblood.mse_stream.accept_mse_responder(
+                        move c2,
+                        [real_ih],
+                        bitblood_proto.mse.EncryptionPolicy.Tolerated,
+                        4000,
+                    )
+                    match move res2 {
+                        .Ok((rstream, matched_ih, _)) => {
+                            defer bitblood.mse_stream.MseTcpStream.close(move rstream)
+                            if !rstream.is_encrypted() && matched_ih == .Some(real_ih) {
+                                if (try rstream.read_exact(10, 3000)) is .Ok(msg) {
+                                    if msg == std.bytes.of_str("PLAIN-MSE!") {
+                                        let _ = try rstream.write_all(std.bytes.of_str("OK-PLAIN!!"))
+                                        std.sync.Shared.with(tol) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => (),
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            // Client 1: initiates MSE with wrong_ih -> handshake fails once responder rejects & closes.
+            let fd1 = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 4, nsec: 0 }),
+            )?
+            let bad_res = try bitblood.mse_stream.connect_mse_initiator(
+                move fd1,
+                wrong_ih,
+                bitblood_proto.mse.EncryptionPolicy.Preferred,
+                4000,
+            )
+            let wrong_failed = match move bad_res {
+                .Ok(st) => {
+                    bitblood.mse_stream.MseTcpStream.close(move st)
+                    false
+                }
+                .Err(_) => true,
+            }
+            assert wrong_failed
+
+            // Client 2: initiates MSE with Preferred policy against Tolerated responder -> plaintext mode.
+            let fd2 = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 4, nsec: 0 }),
+            )?
+            let istream = bitblood.mse_stream.connect_mse_initiator(
+                move fd2,
+                real_ih,
+                bitblood_proto.mse.EncryptionPolicy.Preferred,
+                4000,
+            )?
+            defer bitblood.mse_stream.MseTcpStream.close(move istream)
+            assert !istream.is_encrypted()
+            istream.write_all(std.bytes.of_str("PLAIN-MSE!"))?
+            let reply = istream.read_exact(10, 3000)?
+            assert reply == std.bytes.of_str("OK-PLAIN!!")
+        }
+
+        assert std.sync.Shared.with(wrong_ih_rejected) { a => a.load(std.sync.Ordering.Relaxed) }
+        assert std.sync.Shared.with(tolerated_ok) { a => a.load(std.sync.Ordering.Relaxed) }
+    }
+}
+
+test "Live MSE/PE dial_mse_initiator falls back to plaintext under Preferred and fails closed under Required" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+        let ih: [u8; 20] = [0x77u8; 20]
+
+        scope {
+            // Plaintext-only legacy server: immediately closes any connection that does NOT start
+            // with `\x13BitTorrent protocol`, and echoes "FALLBACK-OK" on a plaintext connection.
+            let srv = fork {
+                for _ in 0..3 {
+                    let ready = try { bitblood.tracker.wait_readable(listener, 4000)? } catch { _ => false }
+                    if !ready { break }
+                    let c_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    if move c_opt is .Some(c) {
+                        defer std.sys.Net.close_quiet(move c)
+                        if recv_exact_test(c, 20, 3000) is .Some(hdr) {
+                            if bitblood.mse_stream.starts_with_bt_protocol_header(hdr) {
+                                let _ = try std.sys.Net.send(c, std.bytes.of_str("FALLBACK-OK"))
+                            }
+                        }
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            // 1. Required policy MUST fail closed (1 connection rejected, no plaintext retry).
+            let req_res = try bitblood.mse_stream.dial_mse_initiator(
+                addr,
+                ih,
+                bitblood_proto.mse.EncryptionPolicy.Required,
+                3000,
+            )
+            let req_failed = match move req_res {
+                .Ok(st) => {
+                    bitblood.mse_stream.MseTcpStream.close(move st)
+                    false
+                }
+                .Err(_) => true,
+            }
+            assert req_failed
+
+            // 2. Preferred policy retries cleanly in plaintext after MSE is rejected.
+            let pref_stream = bitblood.mse_stream.dial_mse_initiator(
+                addr,
+                ih,
+                bitblood_proto.mse.EncryptionPolicy.Preferred,
+                3000,
+            )?
+            defer bitblood.mse_stream.MseTcpStream.close(move pref_stream)
+            assert !pref_stream.is_encrypted()
+
+            let bt_hdr = std.bytes.Bytes.with_capacity(20)
+            bt_hdr.push_byte(19u8)
+            bt_hdr.push_str("BitTorrent protocol")
+            pref_stream.write_all(bt_hdr.view_of())?
+            let reply = pref_stream.read_exact(11, 3000)?
+            assert reply == std.bytes.of_str("FALLBACK-OK")
+        }
+    }
+}
+

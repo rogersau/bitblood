@@ -1,0 +1,654 @@
+namespace bitblood.mse_stream
+
+// Live TCP BEP 8 Message Stream Encryption / Protocol Encryption (MSE/PE) Stream Wrapper.
+// Wraps Blood's linear TCP `std.os.Fd` using `bitblood_proto.mse` (768-bit DH, SHA-1 KDF, RC4-1024).
+
+pub const DEFAULT_MSE_TIMEOUT_MS: u64 = 10000
+pub const DEFAULT_DH_PRIVATE_KEY_LEN: u64 = 20 // 160-bit BEP 8 recommended exponent
+pub const MAX_OUTBOUND_PAD_LEN: u64 = 32       // Bounded random padding <= MAX_PAD_LEN (512)
+pub const BT_HEADER_LEN: u64 = 20
+
+@derive(Eq, Show)
+pub enum MseStreamError {
+    Mse { err: bitblood_proto.mse.MseError },
+    Io { err: std.sys.IoError },
+    Timeout,
+    Eof,
+    PlaintextRejectedByPolicy,
+    RandomFailed,
+}
+
+pub fn MseStreamError.describe(err: MseStreamError) -> str {
+    match err {
+        MseStreamError.Mse { err: me } => "MSE protocol error: ${me}",
+        MseStreamError.Io { err: ioe } => "MSE TCP I/O error: ${ioe}",
+        MseStreamError.Timeout => "MSE handshake or stream read timed out",
+        MseStreamError.Eof => "MSE peer closed connection unexpectedly",
+        MseStreamError.PlaintextRejectedByPolicy => "plaintext BitTorrent peer rejected by EncryptionPolicy.Required",
+        MseStreamError.RandomFailed => "failed to generate cryptographic random bytes for MSE",
+    }
+}
+
+/// Transparent TCP stream wrapper that applies BEP 8 RC4-1024 encryption/decryption
+/// when negotiated or passes bytes straight through in plaintext mode.
+pub linear struct MseTcpStream {
+    priv fd: std.os.Fd,
+    priv cipher: Option<bitblood_proto.mse.MseCipher>,
+    priv read_buf: std.bytes.Bytes,
+}
+
+/// Construct a plaintext pass-through `MseTcpStream`.
+pub fn MseTcpStream.new_plaintext(move fd: std.os.Fd) -> MseTcpStream {
+    MseTcpStream {
+        fd: move fd,
+        cipher: .None,
+        read_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Construct an `MseTcpStream` backed by an established `MseCipher`.
+pub fn MseTcpStream.new_encrypted(
+    move fd: std.os.Fd,
+    cipher: bitblood_proto.mse.MseCipher,
+) -> MseTcpStream {
+    MseTcpStream {
+        fd: move fd,
+        cipher: .Some(cipher),
+        read_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Return `true` when post-handshake traffic on this stream is RC4-encrypted.
+pub fn MseTcpStream.is_encrypted(s: MseTcpStream) -> bool {
+    if s.cipher is .Some(c) {
+        c.is_encrypted()
+    } else {
+        false
+    }
+}
+
+/// Borrow the underlying socket descriptor for external polling.
+pub fn MseTcpStream.fd_borrow(s: MseTcpStream) -> std.os.BorrowedFd {
+    s.fd.borrow()
+}
+
+/// Encrypt (if active) and transmit all bytes in `data` over the underlying TCP socket.
+pub fn MseTcpStream.write_all(mut s: MseTcpStream, data: [u8])
+needs { std.sys.Net }
+fails { MseStreamError } {
+    if data.len() == 0 {
+        return
+    }
+    let to_send: Vec<u8> = if s.cipher is .Some(c) {
+        let mut_c = c
+        if mut_c.is_encrypted() {
+            let enc = mut_c.encrypt_bytes(data)
+            s.cipher = .Some(mut_c)
+            move enc
+        } else {
+            data.to_vec()
+        }
+    } else {
+        data.to_vec()
+    }
+    try {
+        std.sys.Net.send(s.fd, to_send)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+}
+
+/// Read up to `max_bytes` decrypted bytes from the stream within `timeout_ms` milliseconds.
+/// Returns an empty `Vec<u8>` on clean EOF. Fails with `MseStreamError.Timeout` if no bytes
+/// arrive before `timeout_ms` expires.
+pub fn MseTcpStream.read(
+    mut s: MseTcpStream,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Vec<u8>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { MseStreamError } {
+    if max_bytes == 0 {
+        return []
+    }
+
+    // 1. Drain any already-decrypted buffered bytes first.
+    if s.read_buf.len() > 0 {
+        let take = std.num.min(max_bytes, s.read_buf.len())
+        let out = s.read_buf.view_of()[0..take].to_vec()
+        s.read_buf.consume(take)
+        return out
+    }
+
+    // 2. Wait for the socket to become readable up to `timeout_ms`.
+    if timeout_ms > 0 {
+        let ready = try {
+            bitblood.tracker.wait_readable(s.fd, timeout_ms)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        if !ready {
+            fail MseStreamError.Timeout
+        }
+    }
+
+    // 3. Receive raw bytes and decrypt transparently when RC4 is active.
+    let raw = std.bytes.Bytes.with_capacity(std.num.min(max_bytes, 65536))
+    let n = try {
+        std.sys.Net.recv_upto(s.fd, mut raw, max_bytes)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+    if n == 0 {
+        return []
+    }
+    if s.cipher is .Some(c) {
+        let mut_c = c
+        if mut_c.is_encrypted() {
+            let dec = mut_c.decrypt_bytes(raw.view_of())
+            s.cipher = .Some(mut_c)
+            return dec
+        }
+    }
+    raw.into_vec()
+}
+
+/// Read exactly `want` decrypted bytes within `timeout_ms` milliseconds.
+pub fn MseTcpStream.read_exact(
+    mut s: MseTcpStream,
+    want: u64,
+    timeout_ms: u64,
+) -> Vec<u8>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { MseStreamError } {
+    if want == 0 {
+        return []
+    }
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
+    let deadline_ms = now_mono_ms() + eff_timeout
+    let out = std.bytes.Bytes.with_capacity(want)
+    while out.len() < want {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail MseStreamError.Timeout
+        }
+        let rem_ms = std.num.min(deadline_ms - now, 500)
+        let chunk_res = try s.read(want - out.len(), rem_ms)
+        match chunk_res {
+            .Ok(chunk) => {
+                if chunk.len() == 0 {
+                    fail MseStreamError.Eof
+                }
+                out.push_bytes(chunk)
+            }
+            .Err(MseStreamError.Timeout) => {
+                if now_mono_ms() >= deadline_ms {
+                    fail MseStreamError.Timeout
+                }
+            }
+            .Err(err) => fail err,
+        }
+    }
+    out.into_vec()
+}
+
+/// Close the underlying TCP socket cleanly.
+pub fn MseTcpStream.close(move s: MseTcpStream) needs { std.sys.Net } {
+    let MseTcpStream { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ============================================================================
+// BEP 8 Initiator Handshake (Steps 1-4)
+// ============================================================================
+
+/// Perform the live BEP 8 MSE/PE initiator handshake (Steps 1-4) over `fd`.
+/// Supports RC4 and plaintext negotiation per `policy`, falling back to plaintext when
+/// `policy` is `Preferred`/`Tolerated` and the peer selects plaintext (or sends a plaintext
+/// BitTorrent protocol header), and failing closed when `policy == Required`.
+pub fn connect_mse_initiator(
+    move fd: std.os.Fd,
+    info_hash: [u8; 20],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    timeout_ms: u64,
+) -> MseTcpStream
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    connect_mse_initiator_with_ia(move fd, info_hash, policy, [], timeout_ms)?
+}
+
+/// Perform the live BEP 8 MSE/PE initiator handshake (Steps 1-4) over `fd` with an optional
+/// encrypted initial payload `IA` piggybacked in Step 3.
+pub fn connect_mse_initiator_with_ia(
+    move fd: std.os.Fd,
+    info_hash: [u8; 20],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    initial_payload: [u8],
+    timeout_ms: u64,
+) -> MseTcpStream
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    let res = try initiator_handshake_inner(fd, info_hash, policy, initial_payload, timeout_ms)
+    match res {
+        .Ok((cipher_opt, leftover)) => MseTcpStream {
+            fd: move fd,
+            cipher: cipher_opt,
+            read_buf: move leftover,
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+/// Dial `addr` and establish an `MseTcpStream`. When `policy` is `Preferred` or `Tolerated`
+/// and the remote peer rejects/closes the MSE handshake, transparently opens a fresh plaintext
+/// TCP connection to `addr`. When `policy == Required`, strictly fails closed without fallback.
+pub fn dial_mse_initiator(
+    addr: std.sys.SocketAddr,
+    info_hash: [u8; 20],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    timeout_ms: u64,
+) -> MseTcpStream
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
+    let ts = std.os.Timespec {
+        sec: (eff_timeout / 1000).to_i64(),
+        nsec: ((eff_timeout % 1000) * 1000000).to_i64(),
+    }
+    let fd1 = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.TimedOut {
+                fail MseStreamError.Timeout
+            }
+            fail MseStreamError.Io { err: err }
+        }
+    }
+
+    let mse_res = try connect_mse_initiator(move fd1, info_hash, policy, eff_timeout)
+    match move mse_res {
+        .Ok(stream) => move stream,
+        .Err(err) => {
+            if policy == bitblood_proto.mse.EncryptionPolicy.Required {
+                fail err
+            }
+            // Peer rejected MSE under Preferred/Tolerated: open a clean plaintext TCP connection.
+            let fd2 = try {
+                std.sys.Net.connect(addr, .Some(ts))?
+            } catch {
+                io_err => {
+                    if io_err.kind == std.sys.IoKind.TimedOut {
+                        fail MseStreamError.Timeout
+                    }
+                    fail MseStreamError.Io { err: io_err }
+                }
+            }
+            MseTcpStream.new_plaintext(move fd2)
+        }
+    }
+}
+
+// ============================================================================
+// BEP 8 Responder Handshake (Steps 1-4 + Plaintext Auto-Detection)
+// ============================================================================
+
+/// Accept an inbound TCP peer connection, distinguishing a plaintext BitTorrent handshake
+/// (`\x13BitTorrent protocol`) from an inbound BEP 8 MSE DH public key:
+/// - Plaintext peer: rejected with `PlaintextRejectedByPolicy` when `policy == Required`;
+///   otherwise returns `(plaintext MseTcpStream, .None, initial_bytes)`.
+/// - MSE peer: completes Steps 1-4, authenticates `req2 ^ req3` against `known_info_hashes`,
+///   and returns `(MseTcpStream, .Some(matched_info_hash), initial_payload)`.
+pub fn accept_mse_responder(
+    move fd: std.os.Fd,
+    known_info_hashes: [[u8; 20]],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    timeout_ms: u64,
+) -> (MseTcpStream, Option<[u8; 20]>, Vec<u8>)
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    let res = try responder_handshake_inner(fd, known_info_hashes, policy, timeout_ms)
+    match res {
+        .Ok((cipher_opt, matched_ih, initial_payload, leftover)) => {
+            let stream = MseTcpStream {
+                fd: move fd,
+                cipher: cipher_opt,
+                read_buf: move leftover,
+            }
+            (move stream, matched_ih, move initial_payload)
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+// ============================================================================
+// Internal Handshake Engines & Helpers
+// ============================================================================
+
+priv fn initiator_handshake_inner(
+    fd: std.os.Fd,
+    info_hash: [u8; 20],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    initial_payload: [u8],
+    timeout_ms: u64,
+) -> (Option<bitblood_proto.mse.MseCipher>, std.bytes.Bytes)
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
+    let deadline_ms = now_mono_ms() + eff_timeout
+
+    // Step 1: Generate DH keypair & send PubA || PadA.
+    let xa = generate_dh_private_key()?
+    let pub_a = bitblood_proto.mse.dh_public_key(xa)
+    let pad_a = generate_random_pad()?
+    let step1_msg = try {
+        bitblood_proto.mse.build_pubkey_message(pub_a, pad_a)?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    send_raw(fd, step1_msg)?
+
+    // Step 2: Receive Responder's PubB (96 bytes) — or detect plaintext BT banner on first 20 bytes.
+    let rx = std.bytes.Bytes.with_capacity(1024)
+    recv_at_least(fd, mut rx, BT_HEADER_LEN, deadline_ms)?
+    if starts_with_bt_protocol_header(rx.view_of()) {
+        if policy == bitblood_proto.mse.EncryptionPolicy.Required {
+            fail MseStreamError.PlaintextRejectedByPolicy
+        }
+        return (.None, move rx)
+    }
+    recv_at_least(fd, mut rx, bitblood_proto.mse.DH_BYTES, deadline_ms)?
+    let pub_b = try {
+        bitblood_proto.mse.parse_pubkey_message(rx.view_of()[0..bitblood_proto.mse.DH_BYTES])?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    rx.consume(bitblood_proto.mse.DH_BYTES)
+
+    let shared = try {
+        bitblood_proto.mse.dh_shared_secret(pub_b, xa)?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+
+    // Step 3: Send req1 || req2^req3 || ENCRYPT_A(VC || crypto_provide || len(PadC) || PadC || len(IA) || IA).
+    let pad_c = generate_random_pad()?
+    let step3 = try {
+        bitblood_proto.mse.build_initiator_handshake(
+            shared,
+            info_hash,
+            policy.crypto_provide(),
+            pad_c,
+            initial_payload,
+        )?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    send_raw(fd, step3.message)?
+
+    // Step 4: Receive PadB || ENCRYPT_B(VC || crypto_select || len(PadD) || PadD).
+    let max_step4_buf = bitblood_proto.mse.MAX_PAD_LEN + 14 + bitblood_proto.mse.MAX_PAD_LEN + 1024
+    let sync_limit = bitblood_proto.mse.MAX_PAD_LEN + bitblood_proto.mse.VC_LEN
+    loop {
+        let parsed = try bitblood_proto.mse.parse_responder_handshake(
+            rx.view_of(),
+            step3.dec_b,
+            policy,
+        )
+        match parsed {
+            .Ok(res) => {
+                rx.consume(res.bytes_consumed)
+                let cipher = bitblood_proto.mse.MseCipher.new(
+                    res.crypto_select,
+                    step3.enc_a,
+                    res.dec_b,
+                )
+                let leftover = std.bytes.Bytes.new()
+                if rx.len() > 0 {
+                    let dec_tail = cipher.decrypt_bytes(rx.view_of())
+                    leftover.push_bytes(dec_tail)
+                }
+                return (.Some(cipher), move leftover)
+            }
+            .Err(bitblood_proto.mse.MseError.ShortBuffer) => {
+                if rx.len() >= max_step4_buf {
+                    fail MseStreamError.Mse { err: bitblood_proto.mse.MseError.ShortBuffer }
+                }
+                recv_more(fd, mut rx, max_step4_buf - rx.len(), deadline_ms)?
+            }
+            .Err(bitblood_proto.mse.MseError.SyncNotFound) => {
+                if rx.len() >= sync_limit {
+                    fail MseStreamError.Mse { err: bitblood_proto.mse.MseError.SyncNotFound }
+                }
+                recv_more(fd, mut rx, max_step4_buf - rx.len(), deadline_ms)?
+            }
+            .Err(err) => fail MseStreamError.Mse { err: err },
+        }
+    }
+}
+
+priv fn responder_handshake_inner(
+    fd: std.os.Fd,
+    known_info_hashes: [[u8; 20]],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    timeout_ms: u64,
+) -> (Option<bitblood_proto.mse.MseCipher>, Option<[u8; 20]>, Vec<u8>, std.bytes.Bytes)
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
+    let deadline_ms = now_mono_ms() + eff_timeout
+
+    // Peek the first 20 bytes to distinguish plaintext `\x13BitTorrent protocol` from MSE PubA.
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    recv_at_least(fd, mut rx, BT_HEADER_LEN, deadline_ms)?
+    if starts_with_bt_protocol_header(rx.view_of()) {
+        if policy == bitblood_proto.mse.EncryptionPolicy.Required {
+            fail MseStreamError.PlaintextRejectedByPolicy
+        }
+        return (.None, .None, rx.into_vec(), std.bytes.Bytes.new())
+    }
+
+    // Step 1 (receive): Complete reading Initiator's 96-byte DH PubA.
+    recv_at_least(fd, mut rx, bitblood_proto.mse.DH_BYTES, deadline_ms)?
+    let pub_a = try {
+        bitblood_proto.mse.parse_pubkey_message(rx.view_of()[0..bitblood_proto.mse.DH_BYTES])?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    rx.consume(bitblood_proto.mse.DH_BYTES)
+
+    // Step 2 (send): Generate DH keypair, compute shared secret, send PubB || PadB.
+    let xb = generate_dh_private_key()?
+    let pub_b = bitblood_proto.mse.dh_public_key(xb)
+    let shared = try {
+        bitblood_proto.mse.dh_shared_secret(pub_a, xb)?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    let pad_b = generate_random_pad()?
+    let step2_msg = try {
+        bitblood_proto.mse.build_pubkey_message(pub_b, pad_b)?
+    } catch {
+        err => fail MseStreamError.Mse { err: err },
+    }
+    send_raw(fd, step2_msg)?
+
+    // Step 3 (receive): Locate HASH('req1', S), match info_hash, decrypt VC/PadC/IA.
+    let max_step3_buf = bitblood_proto.mse.MAX_PAD_LEN
+        + 54
+        + bitblood_proto.mse.MAX_PAD_LEN
+        + 2
+        + bitblood_proto.mse.MAX_IA_LEN
+    let sync_limit = bitblood_proto.mse.MAX_PAD_LEN + 20
+    loop {
+        let parsed = try bitblood_proto.mse.parse_initiator_handshake(
+            rx.view_of(),
+            shared,
+            known_info_hashes,
+            policy,
+        )
+        match move parsed {
+            .Ok(step3) => {
+                rx.consume(step3.bytes_consumed)
+
+                // Step 4 (send): ENCRYPT_B(VC || crypto_select || len(PadD) || PadD).
+                let pad_d = generate_random_pad()?
+                let step4 = try {
+                    bitblood_proto.mse.build_responder_handshake(
+                        step3.enc_b,
+                        step3.crypto_select,
+                        pad_d,
+                    )?
+                } catch {
+                    err => fail MseStreamError.Mse { err: err },
+                }
+                send_raw(fd, step4.message)?
+
+                let cipher = bitblood_proto.mse.MseCipher.new(
+                    step3.crypto_select,
+                    step4.enc_b,
+                    step3.dec_a,
+                )
+                let leftover = std.bytes.Bytes.new()
+                if rx.len() > 0 {
+                    let dec_tail = cipher.decrypt_bytes(rx.view_of())
+                    leftover.push_bytes(dec_tail)
+                }
+                return (.Some(cipher), .Some(step3.info_hash), step3.initial_payload.clone(), move leftover)
+            }
+            .Err(bitblood_proto.mse.MseError.ShortBuffer) => {
+                if rx.len() >= max_step3_buf {
+                    fail MseStreamError.Mse { err: bitblood_proto.mse.MseError.ShortBuffer }
+                }
+                recv_more(fd, mut rx, std.num.min(4096, max_step3_buf - rx.len()), deadline_ms)?
+            }
+            .Err(bitblood_proto.mse.MseError.SyncNotFound) => {
+                if rx.len() >= sync_limit {
+                    fail MseStreamError.Mse { err: bitblood_proto.mse.MseError.SyncNotFound }
+                }
+                recv_more(fd, mut rx, std.num.min(4096, max_step3_buf - rx.len()), deadline_ms)?
+            }
+            .Err(err) => fail MseStreamError.Mse { err: err },
+        }
+    }
+}
+
+/// Return `true` when `buf` starts with the 20-byte BitTorrent v1 plaintext protocol header
+/// `\x13BitTorrent protocol`.
+pub fn starts_with_bt_protocol_header(buf: [u8]) -> bool {
+    if buf.len() < BT_HEADER_LEN {
+        return false
+    }
+    if buf[0] != 19u8 {
+        return false
+    }
+    let proto = std.bytes.of_str("BitTorrent protocol")
+    for i in 0..proto.len() {
+        if buf[i + 1] != proto[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn generate_dh_private_key() -> Vec<u8> needs { std.sys.Random } fails { MseStreamError } {
+    let key = try {
+        std.sys.Random.bytes(DEFAULT_DH_PRIVATE_KEY_LEN)?
+    } catch {
+        _ => fail MseStreamError.RandomFailed,
+    }
+    // Ensure exponent is strictly >= 2 so `2^x mod P` is always in (1, P-1).
+    let all_small = true
+    for i in 0..(key.len() - 1) {
+        if key[i] != 0u8 {
+            all_small = false
+            break
+        }
+    }
+    if all_small && key[key.len() - 1] < 2u8 {
+        key[0] = 0x80u8
+        key[key.len() - 1] = 0x05u8
+    }
+    key
+}
+
+priv fn generate_random_pad() -> Vec<u8> needs { std.sys.Random } fails { MseStreamError } {
+    let len_byte = try {
+        std.sys.Random.bytes(1)?
+    } catch {
+        _ => fail MseStreamError.RandomFailed,
+    }
+    let pad_len = (len_byte[0].to_u64()) % (MAX_OUTBOUND_PAD_LEN + 1)
+    if pad_len == 0 {
+        return []
+    }
+    try {
+        std.sys.Random.bytes(pad_len)?
+    } catch {
+        _ => fail MseStreamError.RandomFailed,
+    }
+}
+
+priv fn send_raw(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { MseStreamError } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+}
+
+priv fn recv_at_least(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    while buf.len() < want {
+        recv_more(fd, mut buf, std.num.max(want - buf.len(), 256), deadline_ms)?
+    }
+}
+
+priv fn recv_more(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    loop {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail MseStreamError.Timeout
+        }
+        let rem_ms = std.num.min(deadline_ms - now, 500)
+        let ready = try {
+            bitblood.tracker.wait_readable(fd, rem_ms)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        if !ready {
+            if now_mono_ms() >= deadline_ms {
+                fail MseStreamError.Timeout
+            }
+            continue
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, max_bytes)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        if n == 0 {
+            fail MseStreamError.Eof
+        }
+        return
+    }
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}

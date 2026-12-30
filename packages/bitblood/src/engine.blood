@@ -210,6 +210,7 @@ pub struct PeerSessionInfo {
     pub session_id: u64,
     pub addr: bitblood_proto.wire.PeerAddr,
     pub is_inbound: bool,
+    pub is_encrypted: bool = false,
     pub am_choking: bool,
     pub target_unchoked: bool,
     pub peer_choking: bool,
@@ -356,6 +357,8 @@ pub struct EngineState {
     pub seed_idle_limited: bool,
     pub completed_events: Vec<CompletedTorrentEvent>,
     pub nat_mapper: bitblood.nat.PortMapper,
+    pub blocklist: bitblood.blocklist.IpBlocklist,
+    pub qbit_store: bitblood.qbit_api.QbitSessionStore,
 }
 
 pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
@@ -432,7 +435,37 @@ pub fn EngineState.new(
         seed_idle_limited: cfg.seed_idle_limited,
         completed_events: [],
         nat_mapper: bitblood.nat.PortMapper.new(),
+        blocklist: bitblood.blocklist.IpBlocklist.empty(),
+        qbit_store: bitblood.qbit_api.QbitSessionStore.new(),
     }
+}
+
+/// Build a `PiecePicker` whose per-piece byte lengths match `meta.piece_size(i)`
+/// (required for BEP 52 V2-only multi-file torrents where each file is piece-aligned).
+pub fn picker_for_meta(
+    meta: bitblood_proto.metainfo.Metainfo,
+    move have: bitblood_proto.bitfield.Bitfield,
+) -> bitblood_proto.picker.PiecePicker {
+    let picker = bitblood_proto.picker.PiecePicker.new(meta.total_length, meta.piece_length, move have)
+    for i in 0..picker.piece_lengths.len() {
+        picker.piece_lengths[i] = meta.piece_size(i).to_u32()
+    }
+    picker
+}
+
+/// Return `true` when the daemon IP blocklist is enabled and `ip` matches a blocked range.
+pub fn EngineState.is_ip_blocked_v4(eng: EngineState, ip: [u8; 4]) -> bool {
+    eng.config.blocklist_enabled && eng.blocklist.is_blocked_v4(ip)
+}
+
+/// Replace the active in-memory IP blocklist.
+pub fn EngineState.set_blocklist(mut eng: EngineState, move bl: bitblood.blocklist.IpBlocklist) {
+    eng.blocklist = move bl
+}
+
+/// Number of merged IPv4 ranges currently loaded in the engine's IP blocklist.
+pub fn EngineState.blocklist_size(eng: EngineState) -> u64 {
+    eng.blocklist.entry_count()
 }
 
 priv fn build_tracker_entries_from_meta(meta: bitblood_proto.metainfo.Metainfo) -> Vec<TrackerEntry> {
@@ -603,6 +636,11 @@ pub fn TorrentState.wanted_meta(t: TorrentState) -> Option<bitblood_proto.metain
         comment: meta.comment.clone(),
         created_by: meta.created_by.clone(),
         creation_date: meta.creation_date,
+        format: meta.format,
+        info_hash_v2: meta.info_hash_v2,
+        info_hash_v2_hex: meta.info_hash_v2_hex.clone(),
+        piece_layers: meta.piece_layers.clone(),
+        url_list: meta.url_list.clone(),
     })
 }
 
@@ -1002,7 +1040,7 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
             } catch {
                 _ => bitblood_proto.bitfield.Bitfield.new(m.piece_count()),
             }
-            .Some(bitblood_proto.picker.PiecePicker.new(m.total_length, m.piece_length, move bf))
+            .Some(picker_for_meta(m, move bf))
         } else {
             .None
         }
@@ -2197,6 +2235,9 @@ pub fn EngineState.pick_outbound_dial_jobs(
             let paddr = eng.torrents[i].known_peers[pos]
             eng.torrents[i].dial_cursor = (pos + 1) % n_known
 
+            if eng.is_ip_blocked_v4(paddr.ip) {
+                continue
+            }
             if eng.torrents[i].connected_peers.contains(paddr)
                 || eng.torrents[i].dialing_peers.contains(paddr)
             {
@@ -2317,7 +2358,7 @@ pub fn EngineState.add_torrent_bytes(
     let n_files = meta.files.len()
     let file_wanted = Vec.filled(n_files, true)
     let file_priorities = Vec.filled(n_files, bitblood_proto.picker.PRIORITY_NORMAL)
-    let picker = bitblood_proto.picker.PiecePicker.new(meta.total_length, meta.piece_length, move have_bf)
+    let picker = picker_for_meta(meta, move have_bf)
     let init_event: Option<bitblood_proto.tracker.AnnounceEvent> =
         if !paused { .Some(bitblood_proto.tracker.AnnounceEvent.Started) } else { .None }
 
@@ -2732,11 +2773,7 @@ pub fn process_verify_queue_unlocked(
                 let .Some(idx) = eng.find_by_id(tid) else {
                     return .None
                 }
-                eng.torrents[idx].picker = .Some(bitblood_proto.picker.PiecePicker.new(
-                    meta.total_length,
-                    meta.piece_length,
-                    move bf,
-                ))
+                eng.torrents[idx].picker = .Some(picker_for_meta(meta, move bf))
                 eng.torrents[idx].sync_picker_policy()
                 if fin_err_opt is .Some(err_msg) {
                     eng.torrents[idx].error_string = err_msg.clone()
@@ -2784,6 +2821,9 @@ pub fn EngineState.add_peers(mut eng: EngineState, torrent_id: i64, peers: [bitb
     for i in 0..peers.len() {
         if eng.torrents[idx].known_peers.len() >= 512 {
             break
+        }
+        if eng.is_ip_blocked_v4(peers[i].ip) {
+            continue
         }
         if !eng.torrents[idx].known_peers.contains(peers[i]) {
             eng.torrents[idx].known_peers.push(peers[i])

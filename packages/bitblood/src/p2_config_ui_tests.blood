@@ -1,0 +1,390 @@
+namespace bitblood.p2_config_ui_tests
+
+/// Minimal in-memory `std.sys.Env` layer for deterministic `BITBLOOD_*` env override tests.
+priv layer MockEnv(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        for i in 0..vars.len() {
+            if vars[i].0 == name {
+                return .Some(vars[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        for i in 0..vars.len() {
+            if vars[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(vars[i].1)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        []
+    }
+    fn arg(_i: u64) -> std.Option<str> {
+        .None
+    }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> {
+        .None
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        "bitblood-test"
+    }
+}
+
+test "P2 DaemonConfig defaults, JSON round-trip, and atomic settings.json persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p2_cfg_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Verify backwards-compatible P2 defaults
+        let def = bitblood.config.DaemonConfig.default()
+        assert def.qbit_api_enabled == true
+        assert def.streaming_enabled == true
+        assert def.bind_interface == ""
+        assert def.socks5_enabled == false
+        assert def.socks5_host == ""
+        assert def.socks5_port == 1080u16
+        assert def.socks5_username == ""
+        assert def.socks5_password == ""
+        assert def.blocklist_enabled == false
+        assert def.blocklist_url == ""
+        assert def.multi_user_enabled == false
+        assert def.trusted_proxy_auth_enabled == false
+        assert def.trusted_proxy_user_header == "Remote-User"
+
+        // 2. Customize all P2 fields and persist atomically
+        let cfg = bitblood.config.DaemonConfig.default()
+        cfg.config_dir = tmp.path()
+        cfg.qbit_api_enabled = false
+        cfg.streaming_enabled = false
+        cfg.bind_interface = "wg0"
+        cfg.socks5_enabled = true
+        cfg.socks5_host = "127.0.0.1"
+        cfg.socks5_port = 9050u16
+        cfg.socks5_username = "proxyuser"
+        cfg.socks5_password = "proxypass:123"
+        cfg.blocklist_enabled = true
+        cfg.blocklist_url = "https://lists.example.org/level1.p2p.gz"
+        cfg.multi_user_enabled = true
+        cfg.trusted_proxy_auth_enabled = true
+        cfg.trusted_proxy_user_header = "X-Forwarded-User"
+
+        cfg.save_settings()?
+        let settings_path = tmp.join("settings.json")?
+        let raw_json = std.sys.Fs.read_text(settings_path)?
+
+        // Confirm valid JSON and expected P2 keys
+        let parsed_doc = std.json.decode<std.json.Value>(raw_json)?
+        assert parsed_doc.get("qbit-api-enabled")?.as_bool() == .Some(false)
+        assert parsed_doc.get("streaming-enabled")?.as_bool() == .Some(false)
+        assert parsed_doc.get("bind-interface")?.as_str() == .Some("wg0")
+        assert parsed_doc.get("socks5-enabled")?.as_bool() == .Some(true)
+        assert parsed_doc.get("socks5-host")?.as_str() == .Some("127.0.0.1")
+        assert parsed_doc.get("socks5-port")?.as_u64() == .Some(9050)
+        assert parsed_doc.get("socks5-username")?.as_str() == .Some("proxyuser")
+        assert parsed_doc.get("socks5-password")?.as_str() == .Some("proxypass:123")
+        assert parsed_doc.get("blocklist-enabled")?.as_bool() == .Some(true)
+        assert parsed_doc.get("blocklist-url")?.as_str() == .Some("https://lists.example.org/level1.p2p.gz")
+        assert parsed_doc.get("multi-user-enabled")?.as_bool() == .Some(true)
+        assert parsed_doc.get("trusted-proxy-auth-enabled")?.as_bool() == .Some(true)
+        assert parsed_doc.get("trusted-proxy-user-header")?.as_str() == .Some("X-Forwarded-User")
+
+        // 3. Reload into a fresh config via load_settings_json (with empty mock env)
+        let loaded = provide { MockEnv([]) } {
+            bitblood.config.load_settings_json(tmp.path())
+        }
+        assert loaded.qbit_api_enabled == false
+        assert loaded.streaming_enabled == false
+        assert loaded.bind_interface == "wg0"
+        assert loaded.socks5_enabled == true
+        assert loaded.socks5_host == "127.0.0.1"
+        assert loaded.socks5_port == 9050u16
+        assert loaded.socks5_username == "proxyuser"
+        assert loaded.socks5_password == "proxypass:123"
+        assert loaded.blocklist_enabled == true
+        assert loaded.blocklist_url == "https://lists.example.org/level1.p2p.gz"
+        assert loaded.multi_user_enabled == true
+        assert loaded.trusted_proxy_auth_enabled == true
+        assert loaded.trusted_proxy_user_header == "X-Forwarded-User"
+
+        // 4. Invalid port & empty trusted-proxy-user-header are safely ignored
+        let guarded = bitblood.config.DaemonConfig.default()
+        bitblood.config.apply_settings_json_str(
+            mut guarded,
+            "{\"socks5-port\":0,\"trusted-proxy-user-header\":\"   \"}",
+        )
+        assert guarded.socks5_port == 1080u16
+        assert guarded.trusted_proxy_user_header == "Remote-User"
+        bitblood.config.apply_settings_json_str(mut guarded, "{\"socks5-port\":70000}")
+        assert guarded.socks5_port == 1080u16
+    }
+}
+
+test "P2 DaemonConfig BITBLOOD_* environment overrides" {
+    let env_vars: Vec<(str, str)> = [
+        ("BITBLOOD_QBIT_API_ENABLED", "false"),
+        ("BITBLOOD_STREAMING_ENABLED", "0"),
+        ("BITBLOOD_BIND_INTERFACE", "  tun0  "),
+        ("BITBLOOD_SOCKS5_ENABLED", "true"),
+        ("BITBLOOD_SOCKS5_HOST", " 10.8.0.1 "),
+        ("BITBLOOD_SOCKS5_PORT", "1088"),
+        ("BITBLOOD_SOCKS5_USERNAME", "vpn_u"),
+        ("BITBLOOD_SOCKS5_PASSWORD", "vpn_p"),
+        ("BITBLOOD_BLOCKLIST_ENABLED", "yes"),
+        ("BITBLOOD_BLOCKLIST_URL", " https://bl.example.org/list.p2p "),
+        ("BITBLOOD_MULTI_USER_ENABLED", "1"),
+        ("BITBLOOD_TRUSTED_PROXY_AUTH_ENABLED", "on"),
+        ("BITBLOOD_TRUSTED_PROXY_USER_HEADER", " X-Auth-User "),
+    ]
+    provide { MockEnv(env_vars) } {
+        let cfg = bitblood.config.DaemonConfig.default()
+        bitblood.config.apply_env_overrides(mut cfg)
+        assert cfg.qbit_api_enabled == false
+        assert cfg.streaming_enabled == false
+        assert cfg.bind_interface == "tun0"
+        assert cfg.socks5_enabled == true
+        assert cfg.socks5_host == "10.8.0.1"
+        assert cfg.socks5_port == 1088u16
+        assert cfg.socks5_username == "vpn_u"
+        assert cfg.socks5_password == "vpn_p"
+        assert cfg.blocklist_enabled == true
+        assert cfg.blocklist_url == "https://bl.example.org/list.p2p"
+        assert cfg.multi_user_enabled == true
+        assert cfg.trusted_proxy_auth_enabled == true
+        assert cfg.trusted_proxy_user_header == "X-Auth-User"
+    }
+
+    // Out-of-range / invalid env values do not overwrite defaults
+    let bad_env: Vec<(str, str)> = [
+        ("BITBLOOD_SOCKS5_PORT", "99999"),
+        ("BITBLOOD_QBIT_API_ENABLED", "maybe"),
+        ("BITBLOOD_TRUSTED_PROXY_USER_HEADER", "   "),
+    ]
+    provide { MockEnv(bad_env) } {
+        let cfg = bitblood.config.DaemonConfig.default()
+        bitblood.config.apply_env_overrides(mut cfg)
+        assert cfg.socks5_port == 1080u16
+        assert cfg.qbit_api_enabled == true
+        assert cfg.trusted_proxy_user_header == "Remote-User"
+    }
+}
+
+test "CLI parser: backwards-compatible daemon invocation and P2 daemon flags" {
+    // 1. Bare invocation (no args) -> Daemon with defaults
+    let empty: Vec<str> = []
+    let c0 = bitblood.parse_cli_args(empty.view_of())?
+    assert c0 == bitblood.CliCommand.Daemon { args: bitblood.DaemonCliArgs {} }
+
+    // 2. Legacy bare flags without `daemon` subcommand
+    let legacy: Vec<str> = [
+        "--config-dir", "/var/lib/bitblood",
+        "--download-dir", "/mnt/done",
+        "--rpc-port", "8080",
+        "--peer-port", "51413",
+        "--no-dht",
+    ]
+    let c1 = bitblood.parse_cli_args(legacy.view_of())?
+    match c1 {
+        bitblood.CliCommand.Daemon { args: d } => {
+            assert d.config_dir == .Some("/var/lib/bitblood")
+            assert d.download_dir == .Some("/mnt/done")
+            assert d.rpc_port == .Some(8080u16)
+            assert d.peer_port == .Some(51413u16)
+            assert d.disable_dht == true
+        }
+        _ => assert false,
+    }
+
+    // 3. Explicit `daemon` subcommand with new P2 flags (--bind-interface, --web-home)
+    let explicit: Vec<str> = [
+        "daemon",
+        "--config-dir", "/cfg",
+        "--incomplete-dir", "/inc",
+        "--watch-dir", "/watch",
+        "--rpc-bind", "127.0.0.1",
+        "--bind-interface", "wg0",
+        "--web-home", "/srv/bitblood-ui",
+    ]
+    let c2 = bitblood.parse_cli_args(explicit.view_of())?
+    match c2 {
+        bitblood.CliCommand.Daemon { args: d } => {
+            assert d.config_dir == .Some("/cfg")
+            assert d.incomplete_dir == .Some("/inc")
+            assert d.watch_dir == .Some("/watch")
+            assert d.rpc_bind == .Some("127.0.0.1")
+            assert d.bind_interface == .Some("wg0")
+            assert d.web_home == .Some("/srv/bitblood-ui")
+
+            let cfg = bitblood.config.DaemonConfig.default()
+            bitblood.apply_daemon_cli_overrides(mut cfg, d)
+            assert cfg.incomplete_dir == "/inc"
+            assert cfg.watch_dir == "/watch"
+            assert cfg.rpc_bind_address == "127.0.0.1"
+            assert cfg.bind_interface == "wg0"
+            assert cfg.web_home == "/srv/bitblood-ui"
+        }
+        _ => assert false,
+    }
+
+    // 4. Help & Version across top-level and subcommands
+    let h1: Vec<str> = ["--help"]
+    let h2: Vec<str> = ["daemon", "-h"]
+    let h3: Vec<str> = ["create", "--help"]
+    let v1: Vec<str> = ["--version"]
+    let v2: Vec<str> = ["daemon", "-V"]
+    assert bitblood.parse_cli_args(h1.view_of())? == bitblood.CliCommand.Help
+    assert bitblood.parse_cli_args(h2.view_of())? == bitblood.CliCommand.Help
+    assert bitblood.parse_cli_args(h3.view_of())? == bitblood.CliCommand.Help
+    assert bitblood.parse_cli_args(v1.view_of())? == bitblood.CliCommand.Version
+    assert bitblood.parse_cli_args(v2.view_of())? == bitblood.CliCommand.Version
+}
+
+test "CLI parser: create subcommand and validation error cases" {
+    // 1. Full `bitblood create` command with repeatable trackers/webseeds and hybrid format
+    let create_full: Vec<str> = [
+        "create",
+        "/data/releases/ubuntu-24.04.iso",
+        "-o", "/tmp/ubuntu.torrent",
+        "--tracker", "https://tracker1.example.org/announce",
+        "--tracker", "udp://tracker2.example.org:6969/announce",
+        "--webseed", "https://mirror1.example.org/iso/",
+        "--webseed", "https://mirror2.example.org/iso/",
+        "--piece-size", "262144",
+        "--comment", "Ubuntu 24.04 LTS",
+        "--private",
+        "--format", "hybrid",
+    ]
+    let cmd = bitblood.parse_cli_args(create_full.view_of())?
+    match cmd {
+        bitblood.CliCommand.Create { args: c } => {
+            assert c.source_path == "/data/releases/ubuntu-24.04.iso"
+            assert c.output_path == "/tmp/ubuntu.torrent"
+            assert c.trackers.len() == 2
+            assert c.trackers[0] == "https://tracker1.example.org/announce"
+            assert c.trackers[1] == "udp://tracker2.example.org:6969/announce"
+            assert c.webseeds.len() == 2
+            assert c.webseeds[0] == "https://mirror1.example.org/iso/"
+            assert c.webseeds[1] == "https://mirror2.example.org/iso/"
+            assert c.piece_size == 262144
+            assert c.comment == "Ubuntu 24.04 LTS"
+            assert c.is_private == true
+            assert c.format == "hybrid"
+        }
+        _ => assert false,
+    }
+
+    // 2. Minimal `create` command (defaults: format=v1, piece_size=0, is_private=false) + uppercase V2
+    let create_v2: Vec<str> = ["create", "/tmp/file.bin", "-o", "/tmp/file.torrent", "-f", "V2"]
+    match bitblood.parse_cli_args(create_v2.view_of())? {
+        bitblood.CliCommand.Create { args: c } => {
+            assert c.source_path == "/tmp/file.bin"
+            assert c.output_path == "/tmp/file.torrent"
+            assert c.format == "v2"
+            assert c.piece_size == 0
+            assert c.is_private == false
+        }
+        _ => assert false,
+    }
+
+    // 3. Validation error cases
+    let bad_cases: Vec<Vec<str>> = [
+        ["unknown-cmd"],
+        ["daemon", "--nonexistent"],
+        ["daemon", "--rpc-port", "70000"],
+        ["daemon", "--peer-port", "notaport"],
+        ["daemon", "--bind-interface"],
+        ["create", "-o", "/tmp/out.torrent"], // missing source_path
+        ["create", "/data/file.bin"], // missing -o output_path
+        ["create", "/data/file.bin", "-o", "/tmp/out.torrent", "--format", "v3"],
+        ["create", "/data/file.bin", "-o", "/tmp/out.torrent", "--piece-size", "100000"], // non-power-of-2
+        ["create", "/data/file.bin", "-o", "/tmp/out.torrent", "--piece-size", "4096"], // below 16 KiB
+        ["create", "/data/file.bin", "-o", "/tmp/out.torrent", "--piece-size", "abc"],
+        ["create", "/data/file.bin", "/extra/pos", "-o", "/tmp/out.torrent"],
+    ]
+    for idx in 0..bad_cases.len() {
+        let res = try bitblood.parse_cli_args(bad_cases[idx].view_of())
+        assert res.is_err()
+    }
+}
+
+test "Web UI v2.5 power features and zero-CDN/XSS checks" {
+    let html = bitblood.webui.index_html()
+
+    // Inline Media Streaming Player (Files tab + video/audio modal + VLC/mpv URL copy)
+    assert html.contains("id=\"streamModal\"")
+    assert html.contains("openStreamPlayer(")
+    assert html.contains("closeStreamPlayer()")
+    assert html.contains("copyStreamUrl()")
+    assert html.contains("mediaKindForName(")
+    assert html.contains("\"stream/\"")
+    assert html.contains("createElement(kind === \"audio\" ? \"audio\" : \"video\")")
+    assert html.contains(".mp4")
+    assert html.contains(".mkv")
+    assert html.contains(".webm")
+    assert html.contains(".mov")
+    assert html.contains(".mp3")
+    assert html.contains(".flac")
+    assert html.contains(".ogg")
+    assert html.contains(".wav")
+    assert html.contains(".m4v")
+    assert html.contains(".avi")
+    assert html.contains("VLC / mpv")
+
+    // Create .torrent Modal
+    assert html.contains("id=\"createBtn\"")
+    assert html.contains("id=\"createModal\"")
+    assert html.contains("id=\"createSource\"")
+    assert html.contains("id=\"createOutput\"")
+    assert html.contains("id=\"createFormat\"")
+    assert html.contains("id=\"createPieceSize\"")
+    assert html.contains("id=\"createTrackers\"")
+    assert html.contains("id=\"createWebseeds\"")
+    assert html.contains("id=\"createComment\"")
+    assert html.contains("id=\"createPrivate\"")
+    assert html.contains("api/torrent/create")
+
+    // Search & RSS Modal
+    assert html.contains("id=\"searchRssBtn\"")
+    assert html.contains("id=\"searchRssModal\"")
+    assert html.contains("id=\"idxSearchQuery\"")
+    assert html.contains("id=\"idxSearchCat\"")
+    assert html.contains("api/search?")
+    assert html.contains("api/indexers")
+    assert html.contains("downloadSearchResult(")
+    assert html.contains("item.magnet_uri")
+    assert html.contains("api/rss")
+    assert html.contains("api/rss/poll")
+    assert html.contains("pollRssNow()")
+
+    // P2 Settings Controls
+    assert html.contains("id=\"setBindInterface\"")
+    assert html.contains("\"bind-interface\"")
+    assert html.contains("id=\"setSocks5En\"")
+    assert html.contains("\"socks5-enabled\"")
+    assert html.contains("\"socks5-host\"")
+    assert html.contains("\"socks5-port\"")
+    assert html.contains("\"socks5-username\"")
+    assert html.contains("\"socks5-password\"")
+    assert html.contains("id=\"setBlocklistEn\"")
+    assert html.contains("\"blocklist-enabled\"")
+    assert html.contains("\"blocklist-url\"")
+    assert html.contains("id=\"setStreamingEn\"")
+    assert html.contains("\"streaming-enabled\"")
+    assert html.contains("id=\"setQbitApiEn\"")
+    assert html.contains("\"qbit-api-enabled\"")
+
+    // Zero external CDN & strict XSS escaping helper preserved
+    assert html.contains("function esc(")
+    assert !html.contains("unpkg.com")
+    assert !html.contains("cdnjs.cloudflare.com")
+    assert !html.contains("fonts.googleapis.com")
+
+    // Custom rpc-url substitution
+    let custom = bitblood.webui.index_html_for("/custom-bt/")
+    assert custom.contains("const DEFAULT_BASE_PATH = \"/custom-bt/\";")
+    assert custom.contains("const DEFAULT_RPC_PATH = \"/custom-bt/rpc\";")
+    assert custom.contains("const DEFAULT_EVENTS_PATH = \"/custom-bt/events\";")
+}

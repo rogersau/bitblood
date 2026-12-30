@@ -52,6 +52,19 @@ pub struct DaemonConfig {
     pub lpd_enabled: bool = false,
     pub port_forwarding_enabled: bool = false,
     pub encryption: str = "preferred",
+    pub qbit_api_enabled: bool = true,
+    pub streaming_enabled: bool = true,
+    pub bind_interface: str = "",
+    pub socks5_enabled: bool = false,
+    pub socks5_host: str = "",
+    pub socks5_port: u16 = 1080u16,
+    pub socks5_username: str = "",
+    pub socks5_password: str = "",
+    pub blocklist_enabled: bool = false,
+    pub blocklist_url: str = "",
+    pub multi_user_enabled: bool = false,
+    pub trusted_proxy_auth_enabled: bool = false,
+    pub trusted_proxy_user_header: str = "Remote-User",
 }
 
 pub fn DaemonConfig.default() -> DaemonConfig {
@@ -182,6 +195,48 @@ pub fn apply_env_overrides(mut cfg: DaemonConfig) needs { std.sys.Env } {
     if std.sys.Env.var("BITBLOOD_ENCRYPTION") is .Some(v) {
         if normalize_encryption(v) is .Some(enc) { cfg.encryption = enc }
     }
+    if std.sys.Env.var("BITBLOOD_QBIT_API_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.qbit_api_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_STREAMING_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.streaming_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_BIND_INTERFACE") is .Some(v) {
+        cfg.bind_interface = std.text.trim(v)
+    }
+    if std.sys.Env.var("BITBLOOD_SOCKS5_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.socks5_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_SOCKS5_HOST") is .Some(v) {
+        cfg.socks5_host = std.text.trim(v)
+    }
+    if std.sys.Env.var("BITBLOOD_SOCKS5_PORT") is .Some(v) {
+        if parse_env_u64(v) is .Some(n) {
+            if n > 0 && n <= 65535 { cfg.socks5_port = n.to_u16() }
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_SOCKS5_USERNAME") is .Some(v) {
+        cfg.socks5_username = v
+    }
+    if std.sys.Env.var("BITBLOOD_SOCKS5_PASSWORD") is .Some(v) {
+        cfg.socks5_password = v
+    }
+    if std.sys.Env.var("BITBLOOD_BLOCKLIST_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.blocklist_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_BLOCKLIST_URL") is .Some(v) {
+        cfg.blocklist_url = std.text.trim(v)
+    }
+    if std.sys.Env.var("BITBLOOD_MULTI_USER_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.multi_user_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_TRUSTED_PROXY_AUTH_ENABLED") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.trusted_proxy_auth_enabled = b }
+    }
+    if std.sys.Env.var("BITBLOOD_TRUSTED_PROXY_USER_HEADER") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() { cfg.trusted_proxy_user_header = trimmed }
+    }
 }
 
 pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
@@ -276,6 +331,24 @@ pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
             cfg.encryption = "required"
         }
     }
+    if json_bool(root, "qbit-api-enabled") is .Some(v) { cfg.qbit_api_enabled = v }
+    if json_bool(root, "streaming-enabled") is .Some(v) { cfg.streaming_enabled = v }
+    if json_str(root, "bind-interface") is .Some(v) { cfg.bind_interface = std.text.trim(v) }
+    if json_bool(root, "socks5-enabled") is .Some(v) { cfg.socks5_enabled = v }
+    if json_str(root, "socks5-host") is .Some(v) { cfg.socks5_host = std.text.trim(v) }
+    if json_u64(root, "socks5-port") is .Some(v) {
+        if v > 0 && v <= 65535 { cfg.socks5_port = v.to_u16() }
+    }
+    if json_str(root, "socks5-username") is .Some(v) { cfg.socks5_username = v }
+    if json_str(root, "socks5-password") is .Some(v) { cfg.socks5_password = v }
+    if json_bool(root, "blocklist-enabled") is .Some(v) { cfg.blocklist_enabled = v }
+    if json_str(root, "blocklist-url") is .Some(v) { cfg.blocklist_url = std.text.trim(v) }
+    if json_bool(root, "multi-user-enabled") is .Some(v) { cfg.multi_user_enabled = v }
+    if json_bool(root, "trusted-proxy-auth-enabled") is .Some(v) { cfg.trusted_proxy_auth_enabled = v }
+    if json_str(root, "trusted-proxy-user-header") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() { cfg.trusted_proxy_user_header = trimmed }
+    }
 }
 
 /// Normalize Transmission encryption mode (`"required"`, `"preferred"`, `"tolerated"`,
@@ -345,7 +418,20 @@ pub fn DaemonConfig.to_settings_json(cfg: DaemonConfig) -> str {
     out.push_str("  \"web-home\": ${std.json.encode(cfg.web_home)},\n")
     out.push_str("  \"lpd-enabled\": ${bool_json(cfg.lpd_enabled)},\n")
     out.push_str("  \"port-forwarding-enabled\": ${bool_json(cfg.port_forwarding_enabled)},\n")
-    out.push_str("  \"encryption\": ${std.json.encode(cfg.encryption)}\n")
+    out.push_str("  \"encryption\": ${std.json.encode(cfg.encryption)},\n")
+    out.push_str("  \"qbit-api-enabled\": ${bool_json(cfg.qbit_api_enabled)},\n")
+    out.push_str("  \"streaming-enabled\": ${bool_json(cfg.streaming_enabled)},\n")
+    out.push_str("  \"bind-interface\": ${std.json.encode(cfg.bind_interface)},\n")
+    out.push_str("  \"socks5-enabled\": ${bool_json(cfg.socks5_enabled)},\n")
+    out.push_str("  \"socks5-host\": ${std.json.encode(cfg.socks5_host)},\n")
+    out.push_str("  \"socks5-port\": ${cfg.socks5_port},\n")
+    out.push_str("  \"socks5-username\": ${std.json.encode(cfg.socks5_username)},\n")
+    out.push_str("  \"socks5-password\": ${std.json.encode(cfg.socks5_password)},\n")
+    out.push_str("  \"blocklist-enabled\": ${bool_json(cfg.blocklist_enabled)},\n")
+    out.push_str("  \"blocklist-url\": ${std.json.encode(cfg.blocklist_url)},\n")
+    out.push_str("  \"multi-user-enabled\": ${bool_json(cfg.multi_user_enabled)},\n")
+    out.push_str("  \"trusted-proxy-auth-enabled\": ${bool_json(cfg.trusted_proxy_auth_enabled)},\n")
+    out.push_str("  \"trusted-proxy-user-header\": ${std.json.encode(cfg.trusted_proxy_user_header)}\n")
     out.push_str("}\n")
     out.to_str() ?? "{}\n"
 }

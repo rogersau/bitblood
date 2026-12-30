@@ -1,0 +1,537 @@
+namespace bitblood.p2_proto_tests
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let v = ((i * 29 + seed.to_u64() * 13 + (i >> 7u64)) & 0xFFu64).to_u8()
+        out.push(v)
+    }
+    out
+}
+
+priv fn write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+// ============================================================================
+// Loopback HTTP Range WebSeed Fixture Server
+// ============================================================================
+
+priv const ROUTE_SINGLE_GOOD: u32 = 1u32
+priv const ROUTE_SINGLE_CORRUPT: u32 = 2u32
+priv const ROUTE_MULTI_A: u32 = 3u32
+priv const ROUTE_MULTI_B: u32 = 4u32
+priv const ROUTE_MULTI_C: u32 = 5u32
+priv const ROUTE_MULTI_CORRUPT_A: u32 = 6u32
+priv const ROUTE_ERR_500: u32 = 7u32
+
+priv struct WebSeedFixture {
+    pub single_bytes: Vec<u8>,
+    pub file_a_bytes: Vec<u8>,
+    pub file_b_bytes: Vec<u8>,
+    pub file_c_bytes: Vec<u8>,
+}
+
+priv fn serve_byte_range(req: http.Request, payload: [u8], corrupt_first_byte: bool) -> http.Response {
+    let range_hdr = req.header("Range") ?? (req.header("range") ?? "")
+    let total = payload.len()
+    if range_hdr.starts_with("bytes=") {
+        let spec = range_hdr[6..range_hdr.len()].clone()
+        let dash_opt: Option<u64> = try {
+            .Some(spec.find("-")?)
+        } catch {
+            NotFound => .None,
+        }
+        if dash_opt is .Some(dash) {
+            let s_str = spec[0..dash].clone()
+            let e_str = spec[(dash + 1)..spec.len()].clone()
+            let start_opt: Option<u64> = try { .Some(std.num.parse_u64(s_str)?) } catch { _ => .None }
+            let end_opt: Option<u64> = try { .Some(std.num.parse_u64(e_str)?) } catch { _ => .None }
+            if start_opt is .Some(start) && end_opt is .Some(end) {
+                if start <= end && end < total {
+                    let slice = payload[start..(end + 1)].to_vec()
+                    if corrupt_first_byte && slice.len() > 0 {
+                        slice[0] = slice[0] ^ 0xFFu8
+                    }
+                    return http.Response.bytes(206u16, move slice)
+                        .with_header("Content-Range", "bytes ${start}-${end}/${total}")
+                        .with_header("Accept-Ranges", "bytes")
+                }
+                return http.Response.text(416u16, "Range Not Satisfiable")
+            }
+        }
+    }
+    let full = payload.to_vec()
+    if corrupt_first_byte && full.len() > 0 {
+        full[0] = full[0] ^ 0xFFu8
+    }
+    http.Response.bytes(200u16, move full)
+}
+
+priv layer WebSeedFixtureApp(
+    fixture: std.sync.Shared<std.sync.Mutex<WebSeedFixture>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/good/movie%20file.bin", ROUTE_SINGLE_GOOD)?
+        b.add(http.Method.Get, "/corrupt/movie%20file.bin", ROUTE_SINGLE_CORRUPT)?
+        b.add(http.Method.Get, "/pub/My%20Pack/alpha.bin", ROUTE_MULTI_A)?
+        b.add(http.Method.Get, "/pub/My%20Pack/sub%20dir/beta%20file.bin", ROUTE_MULTI_B)?
+        b.add(http.Method.Get, "/pub/My%20Pack/zeta.bin", ROUTE_MULTI_C)?
+        b.add(http.Method.Get, "/badpub/My%20Pack/alpha.bin", ROUTE_MULTI_CORRUPT_A)?
+        b.add(http.Method.Get, "/fail/movie%20file.bin", ROUTE_ERR_500)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_ERR_500 {
+            return http.Response.text(500u16, "upstream error")
+        }
+        let data = std.sync.Shared.with_mutex(fixture) { f =>
+            if rid == ROUTE_SINGLE_GOOD || rid == ROUTE_SINGLE_CORRUPT {
+                f.single_bytes.clone()
+            } else if rid == ROUTE_MULTI_A || rid == ROUTE_MULTI_CORRUPT_A {
+                f.file_a_bytes.clone()
+            } else if rid == ROUTE_MULTI_B {
+                f.file_b_bytes.clone()
+            } else if rid == ROUTE_MULTI_C {
+                f.file_c_bytes.clone()
+            } else {
+                []
+            }
+        }
+        if rid == ROUTE_SINGLE_GOOD || rid == ROUTE_MULTI_A || rid == ROUTE_MULTI_B || rid == ROUTE_MULTI_C {
+            return serve_byte_range(req, data, false)
+        }
+        if rid == ROUTE_SINGLE_CORRUPT || rid == ROUTE_MULTI_CORRUPT_A {
+            return serve_byte_range(req, data, true)
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+// ============================================================================
+// 1. Built-in .torrent Creator Tests (V1, V2, Hybrid, Single & Multi-File)
+// ============================================================================
+
+test "creator auto_piece_length produces power-of-two sizes in 16 KiB..16 MiB" {
+    let p_small = bitblood.creator.auto_piece_length(100000)
+    assert p_small == 16384
+    assert bitblood_proto.merkle.is_power_of_two(p_small)
+
+    let p_med = bitblood.creator.auto_piece_length(500000000) // ~500 MB
+    assert bitblood_proto.merkle.is_power_of_two(p_med)
+    assert p_med >= 16384 && p_med <= 16777216
+
+    let p_huge = bitblood.creator.auto_piece_length(100000000000) // 100 GB
+    assert p_huge == 16777216
+}
+
+test "creator builds and round-trips V1, V2, and Hybrid single-file torrents + atomic file output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_creator_single_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let payload = make_pattern(70000, 5u8)
+        let src_file = tmp.join("distro.iso")?
+        write_file_bytes(src_file, payload)?
+
+        // 1. V1 single-file
+        let v1_bytes = bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: src_file.clone(),
+            piece_length: 32768,
+            trackers: ["http://t1.example.org/ann", "udp://t2.example.org:6969"],
+            web_seeds: ["https://cdn1.example.org/distro.iso"],
+            comment: "BitBlood V1 test",
+            created_by: "BitBlood/0.1.0",
+            creation_date: .Some(1735590000),
+            private: true,
+            format: bitblood_proto.metainfo.TorrentFormat.V1,
+        })?
+        let m1 = bitblood_proto.metainfo.parse_metainfo(v1_bytes)?
+        assert m1.format == bitblood_proto.metainfo.TorrentFormat.V1
+        assert !m1.is_multi_file
+        assert m1.name == "distro.iso"
+        assert m1.total_length == 70000
+        assert m1.piece_length == 32768
+        assert m1.piece_count() == 3
+        assert m1.info_hash_v2 == .None
+        assert m1.is_private
+        assert m1.comment == .Some("BitBlood V1 test")
+        assert m1.created_by == .Some("BitBlood/0.1.0")
+        assert m1.creation_date == .Some(1735590000)
+        assert m1.announce == .Some("http://t1.example.org/ann")
+        assert m1.all_trackers().len() == 2
+        assert m1.url_list == ["https://cdn1.example.org/distro.iso"]
+
+        // 2. V2-only single-file written atomically to disk
+        let v2_out = tmp.join("distro_v2.torrent")?
+        bitblood.creator.create_torrent_file(
+            bitblood.creator.CreateTorrentOptions {
+                source_path: src_file.clone(),
+                piece_length: 32768,
+                trackers: ["http://t1.example.org/ann"],
+                web_seeds: ["https://cdn1.example.org/", "https://cdn2.example.org/"],
+                comment: "BitBlood V2 test",
+                format: bitblood_proto.metainfo.TorrentFormat.V2,
+            },
+            v2_out,
+        )?
+        let v2_bytes = std.sys.Fs.read(v2_out)?
+        let m2 = bitblood_proto.metainfo.parse_metainfo(v2_bytes)?
+        assert m2.format == bitblood_proto.metainfo.TorrentFormat.V2
+        assert m2.pieces.len() == 0
+        assert m2.piece_count() == 3
+        assert m2.piece_layers.len() == 1
+        assert m2.url_list.len() == 2
+        let .Some(ih2) = m2.info_hash_v2 else {
+            assert false
+            return
+        }
+        assert m2.info_hash == bitblood_proto.metainfo.truncate_v2_hash(ih2)
+        for p in 0..3 {
+            let .Some((ph, flen)) = m2.v2_piece_hash(p) else {
+                assert false
+                return
+            }
+            let s = p * 32768
+            let e = std.num.min(s + 32768, payload.len())
+            assert bitblood_proto.merkle.verify_piece_data(payload[s..e], ph, 32768, flen)
+        }
+
+        // 3. Hybrid single-file
+        let hyb_bytes = bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: src_file.clone(),
+            piece_length: 32768,
+            format: bitblood_proto.metainfo.TorrentFormat.Hybrid,
+        })?
+        let mh = bitblood_proto.metainfo.parse_metainfo(hyb_bytes)?
+        assert mh.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
+        assert mh.pieces.len() == 3
+        assert mh.info_hash == std.crypto.sha1(mh.raw_info)
+        assert mh.info_hash_v2 == .Some(std.crypto.sha256(mh.raw_info))
+        assert mh.piece_layers.len() == 1
+        assert mh.files[0].pieces_root == .Some(bitblood_proto.merkle.merkle_root(payload))
+
+        // Magnet round-trip from Hybrid metainfo preserves both v1 and v2 hashes!
+        let mag = bitblood_proto.magnet.from_metainfo(mh)
+        let mag_uri = mag.to_magnet_uri()
+        let mag_rt = bitblood_proto.magnet.parse_magnet(mag_uri)?
+        assert mag_rt.is_hybrid()
+        assert mag_rt.info_hash == mh.info_hash
+        assert mag_rt.info_hash_v2 == mh.info_hash_v2
+    }
+}
+
+test "creator multi-file V1, V2, and Hybrid (with BEP 47 padding alignment) + symlink rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_creator_multi_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let pack_dir = tmp.join("release_pack")?
+        let sub_dir = std.path.join(pack_dir, "docs")
+        std.sys.Fs.make_dir_all(sub_dir)?
+
+        let data_a = make_pattern(20000, 1u8) // > 16 KiB (2 pieces at 16 KiB)
+        let data_b = make_pattern(5000, 2u8)  // < 16 KiB (1 piece at 16 KiB)
+        let data_c = make_pattern(36000, 3u8) // > 32 KiB (3 pieces at 16 KiB)
+        write_file_bytes(std.path.join(pack_dir, "a.bin"), data_a)?
+        write_file_bytes(std.path.join(sub_dir, "empty.txt"), [])?
+        write_file_bytes(std.path.join(sub_dir, "note.bin"), data_b)?
+        write_file_bytes(std.path.join(pack_dir, "z.bin"), data_c)?
+
+        // 1. Hybrid multi-file: check deterministic order and BEP 47 piece-boundary padding.
+        let hyb_raw = bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: pack_dir.clone(),
+            piece_length: 16384,
+            format: bitblood_proto.metainfo.TorrentFormat.Hybrid,
+        })?
+        let mh = bitblood_proto.metainfo.parse_metainfo(hyb_raw)?
+        assert mh.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
+        assert mh.is_multi_file
+        assert mh.name == "release_pack"
+        assert mh.content_length() == 20000 + 5000 + 36000
+
+        // Every non-padding non-empty file starts on a 16384-byte piece boundary and has a pieces_root.
+        let pad_count: u64 = 0
+        let real_count: u64 = 0
+        for i in 0..mh.files.len() {
+            let f = mh.files[i]
+            if f.is_padding {
+                pad_count += 1
+                assert f.path[0] == ".pad"
+            } else {
+                real_count += 1
+                if f.length > 0 {
+                    assert (f.offset % 16384) == 0
+                    assert f.pieces_root is .Some(_)
+                } else {
+                    assert f.pieces_root == .None
+                }
+            }
+        }
+        assert real_count == 4
+        assert pad_count == 2 // after a.bin (20000 % 16384 != 0) and docs/note.bin (5000 % 16384 != 0)
+        // Two files > 16384 (a.bin and z.bin) -> 2 piece_layers entries.
+        assert mh.piece_layers.len() == 2
+
+        // 2. V2-only multi-file: no padding files, aligned offsets, 6 pieces total (2 + 1 + 3).
+        let v2_raw = bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: pack_dir.clone(),
+            piece_length: 16384,
+            format: bitblood_proto.metainfo.TorrentFormat.V2,
+        })?
+        let m2 = bitblood_proto.metainfo.parse_metainfo(v2_raw)?
+        assert m2.format == bitblood_proto.metainfo.TorrentFormat.V2
+        assert m2.is_multi_file
+        assert m2.files.len() == 4
+        assert m2.total_length == 20000 + 5000 + 36000
+        assert m2.piece_count() == 6
+        assert m2.piece_size(0) == 16384
+        assert m2.piece_size(1) == 3616  // tail of a.bin
+        assert m2.piece_size(2) == 5000  // docs/note.bin
+        assert m2.piece_size(3) == 16384 // z.bin piece 0
+        assert m2.piece_size(4) == 16384 // z.bin piece 1
+        assert m2.piece_size(5) == 3232  // z.bin piece 2
+
+        // 3. Invalid piece_length for V2 rejected.
+        let bad_pl = try bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: pack_dir.clone(),
+            piece_length: 20000,
+            format: bitblood_proto.metainfo.TorrentFormat.V2,
+        })
+        assert bad_pl is .Err(.InvalidOption { .. })
+
+        // 4. Symlink inside directory rejected!
+        let outside = tmp.join("secret.txt")?
+        write_file_bytes(outside, std.bytes.of_str("top-secret"))?
+        let link_inside = std.path.join(pack_dir, "evil_link")
+        std.sys.Fs.symlink(outside, link_inside)?
+        let sym_res = try bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+            source_path: pack_dir.clone(),
+            piece_length: 16384,
+            format: bitblood_proto.metainfo.TorrentFormat.V1,
+        })
+        assert sym_res is .Err(.SymlinkRejected { .. })
+
+        // 5. Symlink at output_path rejected by create_torrent_file!
+        let clean_file = tmp.join("clean.bin")?
+        write_file_bytes(clean_file, make_pattern(1024, 9u8))?
+        let bad_out = tmp.join("out_link.torrent")?
+        std.sys.Fs.symlink(outside, bad_out)?
+        let out_res = try bitblood.creator.create_torrent_file(
+            bitblood.creator.CreateTorrentOptions {
+                source_path: clean_file,
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.V1,
+            },
+            bad_out,
+        )
+        assert out_res is .Err(.SymlinkRejected { .. })
+    }
+}
+
+// ============================================================================
+// 2. BEP 19 WebSeed URL Construction & Live Loopback HTTP Range Tests
+// ============================================================================
+
+test "webseed build_webseed_urls handles single-file, trailing slash, multi-file, and percent-encoding" {
+    let single_raw = bitblood_proto.metainfo.build_single_file_torrent(
+        "movie file.bin",
+        make_pattern(1024, 1u8),
+        16384,
+        .None,
+    )
+    let single_meta = bitblood_proto.metainfo.parse_torrent(single_raw)?
+    let s_urls = bitblood.webseed.build_webseed_urls(
+        [
+            "http://cdn.example.org/exact/file.bin",
+            "https://cdn.example.org/dir/",
+            "ftp://ignored.example.org/file.bin",
+        ],
+        single_meta,
+        0,
+    )
+    assert s_urls.len() == 2
+    assert s_urls[0] == "http://cdn.example.org/exact/file.bin"
+    assert s_urls[1] == "https://cdn.example.org/dir/movie%20file.bin"
+}
+
+test "live loopback HTTP Range WebSeed download: single-file V1/V2, multi-file V1/V2/Hybrid, corrupt rejection & mirror failover" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_webseed_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Prepare source files on disk to create authentic V1, V2, and Hybrid torrents.
+        let single_data = make_pattern(40000, 41u8) // 3 pieces at 16 KiB
+        let single_path = tmp.join("movie file.bin")?
+        write_file_bytes(single_path, single_data)?
+
+        let multi_dir = tmp.join("My Pack")?
+        let sub_dir = std.path.join(multi_dir, "sub dir")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let file_a = make_pattern(20000, 51u8) // crosses 16 KiB boundary
+        let file_b = make_pattern(10000, 52u8) // crosses boundary with file_a in V1
+        let file_c = make_pattern(22000, 53u8) // spans 2 pieces
+        write_file_bytes(std.path.join(multi_dir, "alpha.bin"), file_a)?
+        write_file_bytes(std.path.join(sub_dir, "beta file.bin"), file_b)?
+        write_file_bytes(std.path.join(multi_dir, "zeta.bin"), file_c)?
+
+        let single_v1_meta = bitblood_proto.metainfo.parse_metainfo(
+            bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+                source_path: single_path.clone(),
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.V1,
+            })?,
+        )?
+        let single_v2_meta = bitblood_proto.metainfo.parse_metainfo(
+            bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+                source_path: single_path.clone(),
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.V2,
+            })?,
+        )?
+        let multi_v1_meta = bitblood_proto.metainfo.parse_metainfo(
+            bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+                source_path: multi_dir.clone(),
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.V1,
+            })?,
+        )?
+        let multi_v2_meta = bitblood_proto.metainfo.parse_metainfo(
+            bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+                source_path: multi_dir.clone(),
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.V2,
+            })?,
+        )?
+        let multi_hyb_meta = bitblood_proto.metainfo.parse_metainfo(
+            bitblood.creator.create_torrent_bytes(bitblood.creator.CreateTorrentOptions {
+                source_path: multi_dir.clone(),
+                piece_length: 16384,
+                format: bitblood_proto.metainfo.TorrentFormat.Hybrid,
+            })?,
+        )?
+
+        let fixture = std.sync.Shared.new_mutex(WebSeedFixture {
+            single_bytes: single_data.clone(),
+            file_a_bytes: file_a.clone(),
+            file_b_bytes: file_b.clone(),
+            file_c_bytes: file_c.clone(),
+        })
+        defer std.sync.Shared.release_mutex(move fixture)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let fx = fixture.share()
+                defer std.sync.Shared.release_mutex(move fx)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+
+                let opts = http.ServeOptions { tick_ms: .Some(30), drain_ms: 200 }
+                provide { WebSeedFixtureApp(fx) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let good_single_dir = "http://127.0.0.1:${port}/good/"
+            let good_single_exact = "http://127.0.0.1:${port}/good/movie%20file.bin"
+            let corrupt_single_dir = "http://127.0.0.1:${port}/corrupt/"
+            let err_single_dir = "http://127.0.0.1:${port}/fail/"
+            let good_multi = "http://127.0.0.1:${port}/pub/"
+            let corrupt_multi = "http://127.0.0.1:${port}/badpub/"
+
+            // 1. Single-file V1 torrent via trailing-slash directory URL.
+            let got_s1 = std.bytes.Bytes.new()
+            for p in 0..single_v1_meta.piece_count() {
+                let piece = bitblood.webseed.fetch_piece_from_webseed([good_single_dir.clone()], single_v1_meta, p, 5000)?
+                got_s1.push_bytes(piece)
+            }
+            assert got_s1.into_vec() == single_data
+
+            // 2. Single-file V2-only torrent via exact file URL (verified by SHA-256 piece layer).
+            let got_s2 = std.bytes.Bytes.new()
+            for p in 0..single_v2_meta.piece_count() {
+                let piece = bitblood.webseed.fetch_piece_from_webseed([good_single_exact.clone()], single_v2_meta, p, 5000)?
+                got_s2.push_bytes(piece)
+            }
+            assert got_s2.into_vec() == single_data
+
+            // 3. Multi-file V1 torrent (pieces span across alpha.bin, sub dir/beta file.bin, zeta.bin).
+            let got_m1 = std.bytes.Bytes.new()
+            for p in 0..multi_v1_meta.piece_count() {
+                let piece = bitblood.webseed.fetch_piece_from_webseed([good_multi.clone()], multi_v1_meta, p, 5000)?
+                got_m1.push_bytes(piece)
+            }
+            let expected_m1 = std.bytes.Bytes.new()
+            expected_m1.push_bytes(file_a)
+            expected_m1.push_bytes(file_b)
+            expected_m1.push_bytes(file_c)
+            let expected_multi_bytes = expected_m1.into_vec()
+            assert got_m1.into_vec() == expected_multi_bytes
+
+            // 4. Multi-file V2-only torrent (SHA-256 Merkle root for single-piece beta file + piece layers for alpha/zeta).
+            let got_m2 = std.bytes.Bytes.new()
+            for p in 0..multi_v2_meta.piece_count() {
+                let piece = bitblood.webseed.fetch_piece_from_webseed([good_multi.clone()], multi_v2_meta, p, 5000)?
+                got_m2.push_bytes(piece)
+            }
+            assert got_m2.into_vec() == expected_multi_bytes
+
+            // 5. Multi-file Hybrid torrent (padding files synthesized as zeros without HTTP requests;
+            //    verified by BOTH SHA-1 and SHA-256!).
+            for p in 0..multi_hyb_meta.piece_count() {
+                let piece = bitblood.webseed.fetch_piece_from_webseed([good_multi.clone()], multi_hyb_meta, p, 5000)?
+                assert piece.len() == multi_hyb_meta.piece_size(p)
+            }
+
+            // 6. Corrupt data rejection for both V1 and V2 torrents.
+            let corrupt_v1 = try bitblood.webseed.fetch_piece_from_webseed([corrupt_single_dir.clone()], single_v1_meta, 0, 5000)
+            assert corrupt_v1 is .Err(.HashMismatch { piece_index: 0 })
+
+            let corrupt_v2 = try bitblood.webseed.fetch_piece_from_webseed([corrupt_single_dir.clone()], single_v2_meta, 0, 5000)
+            assert corrupt_v2 is .Err(.HashMismatch { piece_index: 0 })
+
+            let corrupt_m = try bitblood.webseed.fetch_piece_from_webseed([corrupt_multi.clone()], multi_v1_meta, 0, 5000)
+            assert corrupt_m is .Err(.HashMismatch { piece_index: 0 })
+
+            // 7. Automatic failover across HTTP 500 + corrupt mirror to healthy mirror!
+            let failover_piece = bitblood.webseed.fetch_piece_from_webseed(
+                [err_single_dir.clone(), corrupt_single_dir.clone(), good_single_dir.clone()],
+                single_v2_meta,
+                1,
+                5000,
+            )?
+            assert failover_piece == single_data[16384..32768].to_vec()
+        }
+    }
+}

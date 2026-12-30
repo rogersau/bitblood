@@ -1,0 +1,3048 @@
+namespace bitblood.qbit_api
+
+/// Reported qBittorrent application version (compatible with Sonarr/Radarr/Prowlarr/VueTorrent/qui/cross-seed).
+pub const QBIT_APP_VERSION: str = "v4.6.5"
+
+/// Reported qBittorrent Web API v2 version.
+pub const QBIT_WEBAPI_VERSION: str = "2.9.3"
+
+/// Session cookie lifetime in seconds (24 hours).
+pub const SESSION_TTL_SECS: i64 = 86400
+
+/// Upper bound on concurrently retained SID sessions.
+pub const MAX_SESSIONS: u64 = 1024
+
+/// Allowed multipart form framing overhead on top of `bitblood.rpc.MAX_TORRENT_BYTES`.
+pub const MAX_MULTIPART_OVERHEAD: u64 = 1048576
+
+/// Route IDs for standalone `QbitApp`.
+pub const ROUTE_QBIT_GET: u32 = 101u32
+pub const ROUTE_QBIT_POST: u32 = 102u32
+
+/// Active authenticated qBittorrent Web API session.
+pub struct QbitSession {
+    pub sid: str,
+    pub username: str,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Configured qBittorrent category metadata.
+pub struct QbitCategory {
+    pub name: str,
+    pub save_path: str,
+}
+
+/// Parsed multipart/form-data part preserving raw binary `.torrent` payloads.
+pub struct MultipartPart {
+    pub name: str,
+    pub filename: Option<str>,
+    pub data: Vec<u8>,
+}
+
+/// Shared session cookie, category, tag, and sync `rid` store for the qBittorrent Web API v2 shim.
+pub struct QbitSessionStore {
+    pub sessions: Vec<QbitSession>,
+    pub categories: Vec<QbitCategory>,
+    pub tags: Vec<str>,
+    pub torrent_categories: Map<str, str>,
+    pub rid_counter: i64,
+    pub loaded_from_disk: bool,
+}
+
+pub fn QbitSessionStore.new() -> QbitSessionStore {
+    QbitSessionStore {
+        sessions: [],
+        categories: [],
+        tags: [],
+        torrent_categories: Map.new(),
+        rid_counter: 0,
+        loaded_from_disk: false,
+    }
+}
+
+/// Prune all expired SID sessions as of `now_s`.
+pub fn QbitSessionStore.prune_expired(mut store: QbitSessionStore, now_s: i64) {
+    let i: u64 = 0
+    while i < store.sessions.len() {
+        if store.sessions[i].expires_at <= now_s {
+            let _ = try store.sessions.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Mint a new cryptographically random 24-hour SID session for `username`.
+/// Fails closed (returns `.None`) if the host CSPRNG fails.
+pub fn QbitSessionStore.create_session(
+    mut store: QbitSessionStore,
+    username: str,
+    now_s: i64,
+) -> Option<str> needs { std.sys.Random } {
+    store.prune_expired(now_s)
+    if store.sessions.len() >= MAX_SESSIONS {
+        let _ = try store.sessions.remove(0)
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(24)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let sid = std.enc.hex_str(raw)
+    store.sessions.push(QbitSession {
+        sid: sid.clone(),
+        username: username.clone(),
+        created_at: now_s,
+        expires_at: now_s + SESSION_TTL_SECS,
+    })
+    .Some(sid)
+}
+
+/// Validate a SID cookie in constant time, pruning expired sessions.
+pub fn QbitSessionStore.validate_session(
+    mut store: QbitSessionStore,
+    sid: str,
+    now_s: i64,
+) -> bool {
+    store.prune_expired(now_s)
+    if sid.is_empty() {
+        return false
+    }
+    let sid_bytes = std.bytes.of_str(sid)
+    let matched = false
+    for i in 0..store.sessions.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(store.sessions[i].sid), sid_bytes) {
+            if store.sessions[i].expires_at > now_s {
+                matched = true
+            }
+        }
+    }
+    matched
+}
+
+/// Invalidate a SID session (used by `POST /api/v2/auth/logout`).
+pub fn QbitSessionStore.invalidate_session(mut store: QbitSessionStore, sid: str) {
+    if sid.is_empty() {
+        return
+    }
+    let sid_bytes = std.bytes.of_str(sid)
+    let i: u64 = 0
+    while i < store.sessions.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(store.sessions[i].sid), sid_bytes) {
+            let _ = try store.sessions.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Standalone `http.App` layer exposing `/api/v2/*path` for testing or dedicated mounting.
+pub layer QbitApp(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+): http.App
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/v2/*path", ROUTE_QBIT_GET)?
+        b.add(http.Method.Post, "/api/v2/*path", ROUTE_QBIT_POST)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_qbit_http(engine, sessions, req)
+    }
+}
+
+/// Convenience wrapper extracting `method`, `path`, and `query` directly from `http.Request`.
+pub fn handle_qbit_http(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let path_str = try {
+        std.text.from_utf8_slice(req.path())?
+    } catch {
+        _ => "",
+    }
+    let query_str = try {
+        std.text.from_utf8_slice(req.query())?
+    } catch {
+        _ => "",
+    }
+    handle_qbit_request(engine, sessions, req.method(), path_str, query_str, req)
+}
+
+/// Main qBittorrent Web API v2 dispatcher (`POST`/`GET /api/v2/...`).
+pub fn handle_qbit_request(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    method: http.Method,
+    path: str,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    ensure_meta_loaded(sessions, cfg.config_dir)
+
+    // DNS-rebinding Host header protection (honors daemon config).
+    if cfg.rpc_host_whitelist_enabled {
+        let host_hdr = req.header("host") ?? (req.header("Host") ?? "")
+        if !host_hdr.is_empty() && !bitblood.rpc.is_host_allowed(host_hdr, cfg) {
+            return http.Response.text(421u16, "Misdirected Request")
+                .with_header("Content-Type", "text/plain; charset=utf-8")
+        }
+    }
+
+    let endpoint = normalize_qbit_endpoint(path)
+
+    // Auth endpoints
+    if endpoint == "auth/login" {
+        return handle_auth_login(cfg, sessions, query, req)
+    }
+    if endpoint == "auth/logout" {
+        return handle_auth_logout(sessions, req)
+    }
+
+    // Enforce SID cookie on all other /api/v2/* endpoints when authentication is required.
+    if cfg.rpc_authentication_required {
+        let cookie_hdr = req.header("cookie") ?? (req.header("Cookie") ?? "")
+        let sid_opt = extract_sid_cookie(cookie_hdr)
+        let now_s = bitblood.engine.now_unix_secs()
+        let authed = if sid_opt is .Some(sid) {
+            std.sync.Shared.with_mutex(sessions) { mut st =>
+                st.validate_session(sid, now_s)
+            }
+        } else {
+            false
+        }
+        if !authed {
+            return http.Response.text(403u16, "Forbidden")
+                .with_header("Content-Type", "text/plain; charset=utf-8")
+        }
+    }
+
+    // App endpoints
+    if endpoint == "app/version" {
+        return text_ok(QBIT_APP_VERSION)
+    }
+    if endpoint == "app/webapiVersion" {
+        return text_ok(QBIT_WEBAPI_VERSION)
+    }
+    if endpoint == "app/buildInfo" {
+        return json_ok("{\"qt\":\"6.6.0\",\"libtorrent\":\"2.0.10.0\",\"boost\":\"1.84.0\",\"openssl\":\"3.2.0\",\"zlib\":\"1.3.1\",\"bitness\":64,\"platform\":\"linux\"}")
+    }
+    if endpoint == "app/defaultSavePath" {
+        return text_ok(cfg.download_dir)
+    }
+    if endpoint == "app/preferences" {
+        return handle_app_preferences(engine)
+    }
+    if endpoint == "app/setPreferences" {
+        return handle_app_set_preferences(engine, query, req)
+    }
+
+    // Transfer endpoints
+    if endpoint == "transfer/info" {
+        return handle_transfer_info(engine)
+    }
+    if endpoint == "transfer/speedLimitsMode" {
+        let alt = std.sync.Shared.with_mutex(engine) { eng => eng.alt_speed_active }
+        return text_ok(if alt { "1" } else { "0" })
+    }
+    if endpoint == "transfer/toggleSpeedLimitsMode" {
+        return handle_toggle_speed_limits_mode(engine)
+    }
+    if endpoint == "transfer/downloadLimit" {
+        let lim = effective_dl_limit_bps(engine)
+        return text_ok("${lim}")
+    }
+    if endpoint == "transfer/uploadLimit" {
+        let lim = effective_ul_limit_bps(engine)
+        return text_ok("${lim}")
+    }
+    if endpoint == "transfer/setDownloadLimit" {
+        return handle_set_transfer_limit(engine, query, req, true)
+    }
+    if endpoint == "transfer/setUploadLimit" {
+        return handle_set_transfer_limit(engine, query, req, false)
+    }
+
+    // Sync endpoints
+    if endpoint == "sync/maindata" {
+        return handle_sync_maindata(engine, sessions)
+    }
+    if endpoint == "sync/torrentPeers" {
+        return handle_torrent_peers(engine, sessions, query, req)
+    }
+
+    // Torrents query endpoints
+    if endpoint == "torrents/info" {
+        return handle_torrents_info(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/properties" {
+        return handle_torrent_properties(engine, query, req)
+    }
+    if endpoint == "torrents/files" {
+        return handle_torrent_files(engine, query, req)
+    }
+    if endpoint == "torrents/trackers" {
+        return handle_torrent_trackers(engine, query, req)
+    }
+    if endpoint == "torrents/peers" {
+        return handle_torrent_peers(engine, sessions, query, req)
+    }
+
+    // Torrents add & action endpoints
+    if endpoint == "torrents/add" {
+        if method != http.Method.Post {
+            return http.Response.text(405u16, "Method Not Allowed")
+        }
+        return handle_torrents_add(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/pause" || endpoint == "torrents/stop" {
+        return handle_torrents_start_stop(engine, query, req, false)
+    }
+    if endpoint == "torrents/resume" || endpoint == "torrents/start" {
+        return handle_torrents_start_stop(engine, query, req, true)
+    }
+    if endpoint == "torrents/delete" {
+        return handle_torrents_delete(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/recheck" {
+        return handle_torrents_recheck(engine, query, req)
+    }
+    if endpoint == "torrents/reannounce" {
+        return handle_torrents_reannounce(engine, query, req)
+    }
+    if endpoint == "torrents/setLocation" {
+        return handle_torrents_set_location(engine, query, req)
+    }
+    if endpoint == "torrents/addTags" {
+        return handle_torrents_add_tags(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/removeTags" {
+        return handle_torrents_remove_tags(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/setCategory" {
+        return handle_torrents_set_category(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/toggleSequentialDownload" {
+        return handle_torrents_toggle_seq_or_fl(engine, query, req, true)
+    }
+    if endpoint == "torrents/toggleFirstLastPiecePrio" {
+        return handle_torrents_toggle_seq_or_fl(engine, query, req, false)
+    }
+    if endpoint == "torrents/filePrio" {
+        return handle_torrents_file_prio(engine, query, req)
+    }
+    if endpoint == "torrents/topPrio" {
+        return handle_torrents_queue_prio(engine, query, req, 0)
+    }
+    if endpoint == "torrents/increasePrio" {
+        return handle_torrents_queue_prio(engine, query, req, 1)
+    }
+    if endpoint == "torrents/decreasePrio" {
+        return handle_torrents_queue_prio(engine, query, req, 2)
+    }
+    if endpoint == "torrents/bottomPrio" {
+        return handle_torrents_queue_prio(engine, query, req, 3)
+    }
+
+    // Categories & Tags endpoints
+    if endpoint == "torrents/categories" {
+        return handle_get_categories(sessions)
+    }
+    if endpoint == "torrents/createCategory" {
+        return handle_create_or_edit_category(engine, sessions, query, req, false)
+    }
+    if endpoint == "torrents/editCategory" {
+        return handle_create_or_edit_category(engine, sessions, query, req, true)
+    }
+    if endpoint == "torrents/removeCategories" {
+        return handle_remove_categories(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/tags" {
+        return handle_get_tags(engine, sessions)
+    }
+    if endpoint == "torrents/createTags" {
+        return handle_create_tags(engine, sessions, query, req)
+    }
+    if endpoint == "torrents/deleteTags" {
+        return handle_delete_tags(engine, sessions, query, req)
+    }
+
+    http.Response.text(404u16, "Not Found")
+        .with_header("Content-Type", "text/plain; charset=utf-8")
+}
+
+// --- Auth Handlers ---
+
+priv fn handle_auth_login(
+    cfg: bitblood.config.DaemonConfig,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let params = extract_request_params(query, req)
+    let username = param_get(params, "username") ?? ""
+    let password = param_get(params, "password") ?? ""
+
+    let authed = if !cfg.rpc_authentication_required {
+        true
+    } else {
+        let user_ok = std.crypto.ct_eq(std.bytes.of_str(username), std.bytes.of_str(cfg.rpc_username))
+        let pass_ok = bitblood.config.verify_rpc_password(cfg.rpc_password, password)
+        user_ok && pass_ok
+    }
+
+    if !authed {
+        return text_ok("Fails.")
+    }
+
+    let now_s = bitblood.engine.now_unix_secs()
+    let sid_opt = std.sync.Shared.with_mutex(sessions) { mut st =>
+        st.create_session(username, now_s)
+    }
+    let .Some(sid) = sid_opt else {
+        return http.Response.text(500u16, "Internal Server Error")
+            .with_header("Content-Type", "text/plain; charset=utf-8")
+    }
+    let cookie = "SID=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECS}"
+    text_ok("Ok.")
+        .with_header("Set-Cookie", cookie)
+}
+
+priv fn handle_auth_logout(
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    req: http.Request,
+) -> http.Response {
+    let cookie_hdr = req.header("cookie") ?? (req.header("Cookie") ?? "")
+    if extract_sid_cookie(cookie_hdr) is .Some(sid) {
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            st.invalidate_session(sid)
+        }
+    }
+    text_ok("Ok.")
+        .with_header("Set-Cookie", "SID=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+// --- App Handlers ---
+
+priv fn handle_app_preferences(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) -> http.Response {
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let dl_lim: u64 = if cfg.speed_limit_down_enabled { cfg.speed_limit_down_kbps * 1000 } else { 0 }
+    let up_lim: u64 = if cfg.speed_limit_up_enabled { cfg.speed_limit_up_kbps * 1000 } else { 0 }
+    let alt_dl: u64 = cfg.alt_speed_down * 1000
+    let alt_up: u64 = cfg.alt_speed_up * 1000
+    let enc_num: i64 = if cfg.encryption == "required" {
+        1
+    } else if cfg.encryption == "tolerated" {
+        2
+    } else {
+        0
+    }
+    let ratio = cfg.seed_ratio_limit_x100.to_f64() / 100.0
+    let max_active = cfg.download_queue_size * 2
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"save_path\":${json_quote(cfg.download_dir)},")
+    out.push_str("\"temp_path\":${json_quote(cfg.incomplete_dir)},")
+    out.push_str("\"temp_path_enabled\":${json_bool(cfg.incomplete_dir_enabled)},")
+    out.push_str("\"incomplete_files_ext\":${json_bool(cfg.rename_partial_files)},")
+    out.push_str("\"listen_port\":${cfg.peer_port},")
+    out.push_str("\"web_ui_port\":${cfg.rpc_port},")
+    out.push_str("\"web_ui_address\":${json_quote(cfg.rpc_bind_address)},")
+    out.push_str("\"web_ui_username\":${json_quote(cfg.rpc_username)},")
+    out.push_str("\"dht\":${json_bool(cfg.dht_enabled)},")
+    out.push_str("\"pex\":${json_bool(cfg.pex_enabled)},")
+    out.push_str("\"lsd\":${json_bool(cfg.lpd_enabled)},")
+    out.push_str("\"upnp\":${json_bool(cfg.port_forwarding_enabled)},")
+    out.push_str("\"encryption\":${enc_num},")
+    out.push_str("\"max_connec\":${cfg.peer_limit_global},")
+    out.push_str("\"max_connec_per_torrent\":${cfg.peer_limit_per_torrent},")
+    out.push_str("\"max_uploads_per_torrent\":${cfg.upload_slots_per_torrent},")
+    out.push_str("\"dl_limit\":${dl_lim},")
+    out.push_str("\"up_limit\":${up_lim},")
+    out.push_str("\"alt_dl_limit\":${alt_dl},")
+    out.push_str("\"alt_up_limit\":${alt_up},")
+    out.push_str("\"scheduler_enabled\":${json_bool(cfg.alt_speed_time_enabled)},")
+    out.push_str("\"queueing_enabled\":${json_bool(cfg.download_queue_enabled)},")
+    out.push_str("\"max_active_downloads\":${cfg.download_queue_size},")
+    out.push_str("\"max_active_uploads\":${cfg.download_queue_size},")
+    out.push_str("\"max_active_torrents\":${max_active},")
+    out.push_str("\"start_paused_enabled\":${json_bool(!cfg.start_added_torrents)},")
+    out.push_str("\"max_ratio_enabled\":${json_bool(cfg.seed_ratio_limited)},")
+    out.push_str("\"max_ratio\":${ratio},")
+    out.push_str("\"max_seeding_time_enabled\":${json_bool(cfg.seed_idle_limited)},")
+    out.push_str("\"max_inactive_seeding_time_enabled\":${json_bool(cfg.seed_idle_limited)},")
+    out.push_str("\"max_inactive_seeding_time\":${cfg.seed_idle_limit},")
+    out.push_str("\"auto_tmm_enabled\":false,")
+    out.push_str("\"locale\":\"en\"")
+    out.push_str("}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_app_set_preferences(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let params = extract_request_params(query, req)
+    let json_raw_opt = param_get(params, "json")
+    let raw_str = if json_raw_opt is .Some(s) {
+        s
+    } else {
+        try {
+            std.text.from_utf8_slice(req.body_bytes())?
+        } catch {
+            _ => "",
+        }
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(raw_str)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = root_opt else {
+        return http.Response.text(400u16, "Invalid JSON")
+    }
+    if !root.is_object() {
+        return http.Response.text(400u16, "Invalid JSON object")
+    }
+
+    let cur_cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let allowed: Vec<str> = [cur_cfg.download_dir.clone(), cur_cfg.incomplete_dir.clone()]
+
+    let save_path_opt: Option<str> = .None
+    if j_str(root, "save_path") is .Some(sp) {
+        let .Some(confined) = bitblood.rpc.validate_confined_path(sp, allowed.clone()) else {
+            return http.Response.text(400u16, "Invalid save_path")
+        }
+        save_path_opt = .Some(confined)
+    }
+    let temp_path_opt: Option<str> = .None
+    if j_str(root, "temp_path") is .Some(tp) {
+        let .Some(confined) = bitblood.rpc.validate_confined_path(tp, allowed) else {
+            return http.Response.text(400u16, "Invalid temp_path")
+        }
+        temp_path_opt = .Some(confined)
+    }
+
+    let now_s = bitblood.engine.now_unix_secs()
+    let now_ns = std.sys.Clock.now()
+    let (updated_cfg, db_path, q_rows) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        if save_path_opt is .Some(sp) { eng.config.download_dir = sp }
+        if temp_path_opt is .Some(tp) { eng.config.incomplete_dir = tp }
+        if j_bool(root, "temp_path_enabled") is .Some(v) { eng.config.incomplete_dir_enabled = v }
+        if j_bool(root, "incomplete_files_ext") is .Some(v) { eng.config.rename_partial_files = v }
+        if j_u64(root, "listen_port") is .Some(v) {
+            if v <= 65535 { eng.config.peer_port = v.to_u16() }
+        }
+        if j_bool(root, "dht") is .Some(v) { eng.config.dht_enabled = v }
+        if j_bool(root, "pex") is .Some(v) { eng.config.pex_enabled = v }
+        if j_bool(root, "lsd") is .Some(v) { eng.config.lpd_enabled = v }
+        if j_bool(root, "upnp") is .Some(v) { eng.config.port_forwarding_enabled = v }
+        if j_i64(root, "encryption") is .Some(v) {
+            if v == 1 {
+                eng.config.encryption = "required"
+            } else if v == 2 {
+                eng.config.encryption = "tolerated"
+            } else {
+                eng.config.encryption = "preferred"
+            }
+        }
+        if j_u64(root, "max_connec") is .Some(v) { eng.config.peer_limit_global = v }
+        if j_u64(root, "max_connec_per_torrent") is .Some(v) { eng.config.peer_limit_per_torrent = v }
+        if j_u64(root, "max_uploads_per_torrent") is .Some(v) { eng.config.upload_slots_per_torrent = v }
+        if j_i64(root, "dl_limit") is .Some(v) {
+            if v <= 0 {
+                eng.config.speed_limit_down_enabled = false
+                eng.config.speed_limit_down_kbps = 0
+            } else {
+                eng.config.speed_limit_down_enabled = true
+                eng.config.speed_limit_down_kbps = (v.to_u64() + 999) / 1000
+            }
+        }
+        if j_i64(root, "up_limit") is .Some(v) {
+            if v <= 0 {
+                eng.config.speed_limit_up_enabled = false
+                eng.config.speed_limit_up_kbps = 0
+            } else {
+                eng.config.speed_limit_up_enabled = true
+                eng.config.speed_limit_up_kbps = (v.to_u64() + 999) / 1000
+            }
+        }
+        if j_u64(root, "alt_dl_limit") is .Some(v) { eng.config.alt_speed_down = (v + 999) / 1000 }
+        if j_u64(root, "alt_up_limit") is .Some(v) { eng.config.alt_speed_up = (v + 999) / 1000 }
+        if j_bool(root, "scheduler_enabled") is .Some(v) { eng.config.alt_speed_time_enabled = v }
+        if j_bool(root, "queueing_enabled") is .Some(v) { eng.config.download_queue_enabled = v }
+        if j_u64(root, "max_active_downloads") is .Some(v) { eng.config.download_queue_size = v }
+        if j_bool(root, "start_paused_enabled") is .Some(v) { eng.config.start_added_torrents = !v }
+        if j_bool(root, "max_ratio_enabled") is .Some(v) { eng.config.seed_ratio_limited = v }
+        if j_f64(root, "max_ratio") is .Some(v) {
+            if v >= 0.0 { eng.config.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
+        }
+        if j_bool(root, "max_inactive_seeding_time_enabled") is .Some(v) { eng.config.seed_idle_limited = v }
+        if j_u64(root, "max_inactive_seeding_time") is .Some(v) { eng.config.seed_idle_limit = v }
+
+        eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
+        eng.set_global_seed_idle(eng.config.seed_idle_limited, eng.config.seed_idle_limit)
+        let _ = eng.update_alt_speed_state(now_s, now_ns)
+        eng.sync_rate_limiters(now_ns)
+        let q_changed = eng.enforce_download_queue()
+        let rows: Vec<bitblood.state.SavedTorrent> = []
+        for qi in 0..q_changed.len() {
+            if eng.find_by_id(q_changed[qi]) is .Some(qidx) {
+                rows.push(eng.torrents[qidx].to_saved())
+            }
+        }
+        (eng.config.clone(), eng.db_path.clone(), move rows)
+    }
+
+    bitblood.engine.persist_saved_batch(db_path, q_rows)
+    if !updated_cfg.config_dir.is_empty() {
+        try {
+            bitblood.config.save_settings(updated_cfg)?
+        } catch {
+            _ => (),
+        }
+    }
+    text_ok("")
+}
+
+// --- Transfer Handlers ---
+
+priv fn effective_dl_limit_bps(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) -> u64 needs { std.sys.Clock } {
+    let now_s = bitblood.engine.now_unix_secs()
+    std.sync.Shared.with_mutex(engine) { eng =>
+        let (dl_en, dl_kbps, _, _) = eng.effective_speed_limits(now_s)
+        if dl_en { dl_kbps * 1000 } else { 0 }
+    }
+}
+
+priv fn effective_ul_limit_bps(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) -> u64 needs { std.sys.Clock } {
+    let now_s = bitblood.engine.now_unix_secs()
+    std.sync.Shared.with_mutex(engine) { eng =>
+        let (_, _, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
+        if ul_en { ul_kbps * 1000 } else { 0 }
+    }
+}
+
+priv fn handle_transfer_info(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) -> http.Response needs { std.sys.Clock } {
+    let now_s = bitblood.engine.now_unix_secs()
+    let (dl_speed, up_speed, dl_data, up_data, dl_lim, up_lim) = std.sync.Shared.with_mutex(engine) { eng =>
+        let dls: u64 = 0
+        let ups: u64 = 0
+        for i in 0..eng.torrents.len() {
+            dls += eng.torrents[i].rate_download
+            ups += eng.torrents[i].rate_upload
+        }
+        let (cur, _) = eng.current_and_cumulative_stats(now_s)
+        let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
+        let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
+        let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
+        (dls, ups, cur.downloaded_bytes, cur.uploaded_bytes, eff_dl, eff_ul)
+    }
+    let body = "{\"dl_info_speed\":${dl_speed},\"dl_info_data\":${dl_data},\"up_info_speed\":${up_speed},\"up_info_data\":${up_data},\"dl_rate_limit\":${dl_lim},\"up_rate_limit\":${up_lim},\"dht_nodes\":0,\"connection_status\":\"connected\"}"
+    json_ok(body)
+}
+
+priv fn handle_toggle_speed_limits_mode(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_s = bitblood.engine.now_unix_secs()
+    let now_ns = std.sys.Clock.now()
+    let updated_cfg = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let next = !eng.alt_speed_active
+        eng.config.alt_speed_enabled = next
+        if !next {
+            eng.config.alt_speed_time_enabled = false
+        }
+        eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
+        let _ = eng.update_alt_speed_state(now_s, now_ns)
+        eng.sync_rate_limiters(now_ns)
+        eng.config.clone()
+    }
+    if !updated_cfg.config_dir.is_empty() {
+        try {
+            bitblood.config.save_settings(updated_cfg)?
+        } catch {
+            _ => (),
+        }
+    }
+    text_ok("")
+}
+
+priv fn handle_set_transfer_limit(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+    is_download: bool,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let params = extract_request_params(query, req)
+    let .Some(lim_str) = param_get(params, "limit") else {
+        return http.Response.text(400u16, "Missing limit")
+    }
+    let lim_opt: Option<i64> = try { .Some(std.num.parse_i64(std.text.trim(lim_str))?) } catch { _ => .None }
+    let .Some(lim_val) = lim_opt else {
+        return http.Response.text(400u16, "Invalid limit")
+    }
+
+    let now_s = bitblood.engine.now_unix_secs()
+    let now_ns = std.sys.Clock.now()
+    let updated_cfg = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let enabled = lim_val > 0
+        let kbps: u64 = if lim_val > 0 { (lim_val.to_u64() + 999) / 1000 } else { 0 }
+        if is_download {
+            if eng.alt_speed_active {
+                eng.config.alt_speed_down = kbps
+                eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
+            } else {
+                eng.config.speed_limit_down_enabled = enabled
+                eng.config.speed_limit_down_kbps = kbps
+            }
+        } else {
+            if eng.alt_speed_active {
+                eng.config.alt_speed_up = kbps
+                eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
+            } else {
+                eng.config.speed_limit_up_enabled = enabled
+                eng.config.speed_limit_up_kbps = kbps
+            }
+        }
+        let _ = eng.update_alt_speed_state(now_s, now_ns)
+        eng.sync_rate_limiters(now_ns)
+        eng.config.clone()
+    }
+    if !updated_cfg.config_dir.is_empty() {
+        try {
+            bitblood.config.save_settings(updated_cfg)?
+        } catch {
+            _ => (),
+        }
+    }
+    text_ok("")
+}
+
+// --- Sync Maindata Handler ---
+
+priv struct QbitTorrentItem {
+    pub snap: bitblood.engine.TorrentSnapshot,
+    pub category: str,
+    pub is_multi_file: bool,
+    pub state: str,
+    pub ratio: f64,
+    pub tracker_seeders: u64,
+    pub tracker_leechers: u64,
+}
+
+priv fn handle_sync_maindata(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now_s = bitblood.engine.now_unix_secs()
+    let (
+        dl_speed,
+        up_speed,
+        dl_data,
+        up_data,
+        alltime_dl,
+        alltime_ul,
+        dl_lim,
+        up_lim,
+        alt_active,
+        queueing,
+        total_peers,
+        dl_dir,
+        items,
+    ) = collect_engine_state_for_qbit(engine, sessions, now_s)
+
+    let free_bytes: u64 = try {
+        let fs = bitblood.storage.free_space(dl_dir)?
+        fs.free_bytes
+    } catch {
+        _ => 0,
+    }
+
+    let (rid, cats, tags) = std.sync.Shared.with_mutex(sessions) { mut st =>
+        st.rid_counter += 1
+        let c_copy: Vec<QbitCategory> = []
+        for i in 0..st.categories.len() {
+            c_copy.push(QbitCategory {
+                name: st.categories[i].name.clone(),
+                save_path: st.categories[i].save_path.clone(),
+            })
+        }
+        let t_copy = st.tags.clone()
+        (st.rid_counter, move c_copy, move t_copy)
+    }
+
+    // Merge any torrent labels into the tag list.
+    for i in 0..items.len() {
+        for li in 0..items[i].snap.labels.len() {
+            let lbl = items[i].snap.labels[li]
+            if !lbl.is_empty() && !tags.contains(lbl) {
+                tags.push(lbl.clone())
+            }
+        }
+    }
+    sort_strings(mut tags)
+
+    let global_ratio_str = if alltime_dl > 0 {
+        let r_x100 = (alltime_ul * 100) / alltime_dl
+        format_fixed_2(r_x100)
+    } else {
+        "0.00"
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"rid\":${rid},")
+    out.push_str("\"full_update\":true,")
+    out.push_str("\"server_state\":{")
+    out.push_str("\"alltime_dl\":${alltime_dl},")
+    out.push_str("\"alltime_ul\":${alltime_ul},")
+    out.push_str("\"dl_info_data\":${dl_data},")
+    out.push_str("\"dl_info_speed\":${dl_speed},")
+    out.push_str("\"up_info_data\":${up_data},")
+    out.push_str("\"up_info_speed\":${up_speed},")
+    out.push_str("\"dl_rate_limit\":${dl_lim},")
+    out.push_str("\"up_rate_limit\":${up_lim},")
+    out.push_str("\"use_alt_speed_limits\":${json_bool(alt_active)},")
+    out.push_str("\"free_space_on_disk\":${free_bytes},")
+    out.push_str("\"global_ratio\":${json_quote(global_ratio_str)},")
+    out.push_str("\"dht_nodes\":0,")
+    out.push_str("\"connection_status\":\"connected\",")
+    out.push_str("\"queueing\":${json_bool(queueing)},")
+    out.push_str("\"refresh_interval\":1500,")
+    out.push_str("\"total_buffers_size\":0,")
+    out.push_str("\"total_peer_connections\":${total_peers},")
+    out.push_str("\"total_queued_size\":0,")
+    out.push_str("\"total_wasted_session\":0")
+    out.push_str("},")
+
+    out.push_str("\"torrents\":{")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let h_lower = std.text.ascii_lower_str(items[i].snap.info_hash_hex)
+        out.push_str("${json_quote(h_lower)}:")
+        encode_qbit_torrent(items[i], now_s, mut out)
+    }
+    out.push_str("},")
+
+    out.push_str("\"categories\":")
+    encode_categories_json(cats, mut out)
+    out.push_str(",\"tags\":${std.json.encode(tags)}")
+    out.push_str("}")
+
+    json_ok(out.to_str() ?? "{}")
+}
+
+// --- Torrents Query Handlers ---
+
+priv fn handle_torrents_info(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let params = extract_request_params(query, req)
+    let filter = std.text.ascii_lower_str(param_get(params, "filter") ?? "all")
+    let has_cat_param = param_has(params, "category")
+    let cat_filter = param_get(params, "category") ?? ""
+    let has_tag_param = param_has(params, "tag")
+    let tag_filter = param_get(params, "tag") ?? ""
+    let hashes_opt = param_get(params, "hashes")
+    let sort_field = param_get(params, "sort") ?? ""
+    let reverse = (param_get(params, "reverse") ?? "false") == "true"
+    let limit_opt: Option<i64> = if param_get(params, "limit") is .Some(s) {
+        try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let offset_opt: Option<i64> = if param_get(params, "offset") is .Some(s) {
+        try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    let hash_filter_list: Option<Vec<str>> = if hashes_opt is .Some(hs) {
+        if hs.is_empty() || hs == "all" {
+            .None
+        } else {
+            let parts = std.text.split(hs, "|")
+            let list: Vec<str> = []
+            for i in 0..parts.len() {
+                let h = std.text.ascii_lower_str(std.text.trim(parts[i]))
+                if !h.is_empty() {
+                    list.push(h)
+                }
+            }
+            .Some(move list)
+        }
+    } else {
+        .None
+    }
+
+    let now_s = bitblood.engine.now_unix_secs()
+    let (_, _, _, _, _, _, _, _, _, _, _, _, all_items) = collect_engine_state_for_qbit(engine, sessions, now_s)
+
+    let filtered_idx: Vec<u64> = []
+    for i in 0..all_items.len() {
+        let item = all_items[i]
+        if !matches_qbit_filter(item, filter) {
+            continue
+        }
+        if has_cat_param && item.category != cat_filter {
+            continue
+        }
+        if has_tag_param {
+            if tag_filter.is_empty() {
+                if item.snap.labels.len() > 0 {
+                    continue
+                }
+            } else if !item.snap.labels.contains(tag_filter) {
+                continue
+            }
+        }
+        if hash_filter_list is .Some(hl) {
+            let h_low = std.text.ascii_lower_str(item.snap.info_hash_hex)
+            if !hl.contains(h_low) {
+                continue
+            }
+        }
+        filtered_idx.push(i)
+    }
+
+    if !sort_field.is_empty() {
+        sort_qbit_indices(all_items, mut filtered_idx, sort_field, reverse)
+    } else if reverse {
+        reverse_u64_vec(mut filtered_idx)
+    }
+
+    let total = filtered_idx.len()
+    let start_idx: u64 = if offset_opt is .Some(off) {
+        if off < 0 {
+            let abs_off = (0 - off).to_u64()
+            if abs_off >= total { 0 } else { total - abs_off }
+        } else {
+            let uoff = off.to_u64()
+            if uoff >= total { total } else { uoff }
+        }
+    } else {
+        0
+    }
+    let end_idx: u64 = if limit_opt is .Some(lim) {
+        if lim <= 0 {
+            start_idx
+        } else {
+            let cand = start_idx + lim.to_u64()
+            if cand > total { total } else { cand }
+        }
+    } else {
+        total
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in start_idx..end_idx {
+        if emitted > 0 { out.push_byte(',') }
+        encode_qbit_torrent(all_items[filtered_idx[i]], now_s, mut out)
+        emitted += 1
+    }
+    out.push_byte(']')
+    json_ok(out.to_str() ?? "[]")
+}
+
+priv fn handle_torrent_properties(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let params = extract_request_params(query, req)
+    let .Some(hash_raw) = param_get(params, "hash") else {
+        return http.Response.text(400u16, "Missing hash")
+    }
+    let hash_lower = std.text.ascii_lower_str(std.text.trim(hash_raw))
+    let now_s = bitblood.engine.now_unix_secs()
+
+    let found_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+        let .Some(idx) = eng.find_by_hash(hash_lower) else {
+            return .None
+        }
+        let t = eng.torrents[idx]
+        let s = t.snapshot()
+        let pieces_have: u64 = if t.picker is .Some(p) {
+            p.have.have_count
+        } else {
+            0
+        }
+        let elapsed: i64 = if now_s > s.added_at { now_s - s.added_at } else { 0 }
+        let seed_time: i64 = if s.done_at > 0 && now_s > s.done_at { now_s - s.done_at } else { 0 }
+        let ratio = compute_ratio(s)
+        let eta_val: i64 = if s.eta < 0 { 8640000 } else { s.eta }
+        let last_seen: i64 = if s.last_activity_ms > 0 { s.last_activity_ms / 1000 } else { s.added_at }
+        let next_reann: i64 = if t.tracker_entries.len() > 0 && t.tracker_entries[0].next_announce_at > now_s {
+            t.tracker_entries[0].next_announce_at - now_s
+        } else {
+            0
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{")
+        out.push_str("\"save_path\":${json_quote(s.download_dir)},")
+        out.push_str("\"creation_date\":${s.added_at},")
+        out.push_str("\"piece_size\":${s.piece_size},")
+        out.push_str("\"comment\":\"\",")
+        out.push_str("\"total_wasted\":${t.corrupt_bytes},")
+        out.push_str("\"total_uploaded\":${s.uploaded},")
+        out.push_str("\"total_uploaded_session\":${s.uploaded},")
+        out.push_str("\"total_downloaded\":${s.downloaded},")
+        out.push_str("\"total_downloaded_session\":${s.downloaded},")
+        out.push_str("\"up_limit\":-1,")
+        out.push_str("\"dl_limit\":-1,")
+        out.push_str("\"time_elapsed\":${elapsed},")
+        out.push_str("\"seeding_time\":${seed_time},")
+        out.push_str("\"nb_connections\":${s.peers_connected},")
+        out.push_str("\"nb_connections_limit\":${eng.config.peer_limit_per_torrent},")
+        out.push_str("\"share_ratio\":${ratio},")
+        out.push_str("\"addition_date\":${s.added_at},")
+        out.push_str("\"completion_date\":${if s.done_at > 0 { s.done_at } else { -1 }},")
+        out.push_str("\"created_by\":\"\",")
+        out.push_str("\"dl_speed_avg\":${s.rate_download},")
+        out.push_str("\"dl_speed\":${s.rate_download},")
+        out.push_str("\"eta\":${eta_val},")
+        out.push_str("\"last_seen\":${last_seen},")
+        out.push_str("\"peers\":${s.peers_getting_from_us},")
+        out.push_str("\"peers_total\":${s.peers_known},")
+        out.push_str("\"pieces_have\":${pieces_have},")
+        out.push_str("\"pieces_num\":${s.piece_count},")
+        out.push_str("\"reannounce\":${next_reann},")
+        out.push_str("\"seeds\":${s.peers_sending_to_us},")
+        out.push_str("\"seeds_total\":${s.peers_known},")
+        out.push_str("\"total_size\":${s.total_size},")
+        out.push_str("\"up_speed_avg\":${s.rate_upload},")
+        out.push_str("\"up_speed\":${s.rate_upload},")
+        out.push_str("\"is_private\":${json_bool(s.is_private)}")
+        out.push_str("}")
+        .Some(out.to_str() ?? "{}")
+    }
+
+    let .Some(body) = found_opt else {
+        return http.Response.text(404u16, "Not Found")
+    }
+    json_ok(body)
+}
+
+priv fn handle_torrent_files(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response {
+    let params = extract_request_params(query, req)
+    let .Some(hash_raw) = param_get(params, "hash") else {
+        return http.Response.text(400u16, "Missing hash")
+    }
+    let hash_lower = std.text.ascii_lower_str(std.text.trim(hash_raw))
+    let indexes_filter: Option<Vec<u64>> = if param_get(params, "indexes") is .Some(idxs_s) {
+        if idxs_s.is_empty() {
+            .None
+        } else {
+            let parts = std.text.split(idxs_s, "|")
+            let out_i: Vec<u64> = []
+            for i in 0..parts.len() {
+                let parsed_idx: Option<u64> = try { .Some(std.num.parse_u64(std.text.trim(parts[i]))?) } catch { _ => .None }
+                if parsed_idx is .Some(n) {
+                    out_i.push(n)
+                }
+            }
+            .Some(move out_i)
+        }
+    } else {
+        .None
+    }
+
+    let found_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+        let .Some(idx) = eng.find_by_hash(hash_lower) else {
+            return .None
+        }
+        let t = eng.torrents[idx]
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        let emitted: u64 = 0
+        if t.meta is .Some(m) {
+            for fi in 0..m.files.len() {
+                if indexes_filter is .Some(flist) {
+                    if !flist.contains(fi) {
+                        continue
+                    }
+                }
+                if emitted > 0 { out.push_byte(',') }
+                let f = m.files[fi]
+                let rel_name = if m.is_multi_file {
+                    let cur = m.name.clone()
+                    for pi in 0..f.path.len() {
+                        cur = "${cur}/${f.path[pi]}"
+                    }
+                    cur
+                } else {
+                    m.name.clone()
+                }
+                let done_bytes = if t.picker is .Some(p) {
+                    compute_file_bytes_completed(f.offset, f.length, m.piece_length, p.have)
+                } else {
+                    0
+                }
+                let progress: f64 = if f.length == 0 {
+                    1.0
+                } else {
+                    done_bytes.to_f64() / f.length.to_f64()
+                }
+                let wanted = if fi < t.file_wanted.len() { t.file_wanted[fi] } else { true }
+                let raw_prio = if fi < t.file_priorities.len() { t.file_priorities[fi] } else { 0i8 }
+                let qbit_prio: i64 = if !wanted {
+                    0
+                } else if raw_prio > 0i8 {
+                    6
+                } else {
+                    1
+                }
+                let first_piece: u64 = if m.piece_length > 0 { f.offset / m.piece_length } else { 0 }
+                let last_piece: u64 = if m.piece_length > 0 && f.length > 0 {
+                    (f.offset + f.length - 1) / m.piece_length
+                } else {
+                    first_piece
+                }
+                let avail: f64 = if t.finalized || progress >= 1.0 { 1.0 } else { progress }
+                out.push_str("{")
+                out.push_str("\"index\":${fi},")
+                out.push_str("\"name\":${json_quote(rel_name)},")
+                out.push_str("\"size\":${f.length},")
+                out.push_str("\"progress\":${progress},")
+                out.push_str("\"priority\":${qbit_prio},")
+                out.push_str("\"is_seed\":${json_bool(t.finalized)},")
+                out.push_str("\"piece_range\":[${first_piece},${last_piece}],")
+                out.push_str("\"availability\":${avail}")
+                out.push_str("}")
+                emitted += 1
+            }
+        }
+        out.push_byte(']')
+        .Some(out.to_str() ?? "[]")
+    }
+
+    let .Some(body) = found_opt else {
+        return http.Response.text(404u16, "Not Found")
+    }
+    json_ok(body)
+}
+
+priv fn handle_torrent_trackers(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response {
+    let params = extract_request_params(query, req)
+    let .Some(hash_raw) = param_get(params, "hash") else {
+        return http.Response.text(400u16, "Missing hash")
+    }
+    let hash_lower = std.text.ascii_lower_str(std.text.trim(hash_raw))
+
+    let found_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+        let .Some(idx) = eng.find_by_hash(hash_lower) else {
+            return .None
+        }
+        let t = eng.torrents[idx]
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        if t.tracker_entries.len() > 0 {
+            for ti in 0..t.tracker_entries.len() {
+                if ti > 0 { out.push_byte(',') }
+                let te = t.tracker_entries[ti]
+                let has_ann = te.last_announce_at > 0
+                let ok = has_ann && te.failures == 0u32 && te.last_error.is_empty()
+                let status: i64 = if t.status == bitblood.engine.STATUS_STOPPED {
+                    0
+                } else if !has_ann {
+                    1
+                } else if ok {
+                    2
+                } else {
+                    4
+                }
+                let seeds: i64 = if ok { te.seeders.to_i64() } else { -1 }
+                let leeches: i64 = if ok { te.leechers.to_i64() } else { -1 }
+                out.push_str("{")
+                out.push_str("\"url\":${json_quote(te.url)},")
+                out.push_str("\"status\":${status},")
+                out.push_str("\"tier\":${te.tier},")
+                out.push_str("\"num_peers\":${te.last_peer_count},")
+                out.push_str("\"num_seeds\":${seeds},")
+                out.push_str("\"num_leeches\":${leeches},")
+                out.push_str("\"num_downloaded\":-1,")
+                out.push_str("\"msg\":${json_quote(te.last_error)}")
+                out.push_str("}")
+            }
+        } else {
+            for ti in 0..t.trackers.len() {
+                if ti > 0 { out.push_byte(',') }
+                let status: i64 = if t.status == bitblood.engine.STATUS_STOPPED { 0 } else { 1 }
+                out.push_str("{")
+                out.push_str("\"url\":${json_quote(t.trackers[ti])},")
+                out.push_str("\"status\":${status},")
+                out.push_str("\"tier\":${ti},")
+                out.push_str("\"num_peers\":0,")
+                out.push_str("\"num_seeds\":-1,")
+                out.push_str("\"num_leeches\":-1,")
+                out.push_str("\"num_downloaded\":-1,")
+                out.push_str("\"msg\":\"\"")
+                out.push_str("}")
+            }
+        }
+        out.push_byte(']')
+        .Some(out.to_str() ?? "[]")
+    }
+
+    let .Some(body) = found_opt else {
+        return http.Response.text(404u16, "Not Found")
+    }
+    json_ok(body)
+}
+
+priv fn handle_torrent_peers(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let params = extract_request_params(query, req)
+    let .Some(hash_raw) = param_get(params, "hash") else {
+        return http.Response.text(400u16, "Missing hash")
+    }
+    let hash_lower = std.text.ascii_lower_str(std.text.trim(hash_raw))
+    let now_s = bitblood.engine.now_unix_secs()
+
+    let rid = std.sync.Shared.with_mutex(sessions) { mut st =>
+        st.rid_counter += 1
+        st.rid_counter
+    }
+
+    let found_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+        let .Some(idx) = eng.find_by_hash(hash_lower) else {
+            return .None
+        }
+        let t = eng.torrents[idx]
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"full_update\":true,\"rid\":${rid},\"show_flags\":false,\"peers\":{")
+        for pi in 0..t.peer_sessions.len() {
+            if pi > 0 { out.push_byte(',') }
+            let ps = t.peer_sessions[pi]
+            let ip = ps.addr.to_ip_string()
+            let key = "${ip}:${ps.addr.port}"
+            let dl_bps = ps.dl_window.rate_bps(now_s)
+            let ul_bps = ps.ul_window.rate_bps(now_s)
+            let flags = std.bytes.Bytes.new()
+            if !ps.peer_choking && ps.am_interested {
+                flags.push_byte('D')
+            } else if ps.am_interested {
+                flags.push_byte('d')
+            }
+            if !ps.am_choking && ps.peer_interested {
+                flags.push_byte('U')
+            } else if ps.peer_interested {
+                flags.push_byte('u')
+            }
+            if ps.is_inbound {
+                flags.push_byte('I')
+            }
+            let flag_str = flags.to_str() ?? ""
+            out.push_str("${json_quote(key)}:{")
+            out.push_str("\"ip\":${json_quote(ip)},")
+            out.push_str("\"port\":${ps.addr.port},")
+            out.push_str("\"client\":\"\",")
+            out.push_str("\"connection\":\"BT\",")
+            out.push_str("\"flags\":${json_quote(flag_str)},")
+            out.push_str("\"flags_desc\":\"\",")
+            out.push_str("\"dl_speed\":${dl_bps},")
+            out.push_str("\"up_speed\":${ul_bps},")
+            out.push_str("\"downloaded\":0,")
+            out.push_str("\"uploaded\":0,")
+            out.push_str("\"progress\":0.0,")
+            out.push_str("\"relevance\":1.0")
+            out.push_str("}")
+        }
+        out.push_str("}}")
+        .Some(out.to_str() ?? "{\"full_update\":true,\"peers\":{}}")
+    }
+
+    let .Some(body) = found_opt else {
+        return http.Response.text(404u16, "Not Found")
+    }
+    json_ok(body)
+}
+
+// --- Torrents Add & Mutation Handlers ---
+
+priv fn handle_torrents_add(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let raw_body = req.body_bytes()
+    if raw_body.len() > bitblood.rpc.MAX_TORRENT_BYTES + MAX_MULTIPART_OVERHEAD {
+        return http.Response.text(413u16, "Payload Too Large")
+    }
+
+    let ct = req.header("content-type") ?? (req.header("Content-Type") ?? "")
+    let fields: Vec<(str, str)> = parse_form_urlencoded(query)
+    let uploaded_torrents: Vec<Vec<u8>> = []
+
+    if extract_multipart_boundary(ct) is .Some(boundary) {
+        let parts = parse_multipart_form(raw_body, boundary)
+        for i in 0..parts.len() {
+            let p = parts[i]
+            if p.name == "torrents" || p.filename.is_some() {
+                if p.data.len() > bitblood.rpc.MAX_TORRENT_BYTES {
+                    return http.Response.text(413u16, "Payload Too Large")
+                }
+                if p.data.len() > 0 {
+                    uploaded_torrents.push(p.data.clone())
+                }
+            } else {
+                let val_str = try {
+                    std.text.from_utf8_slice(p.data)?
+                } catch {
+                    _ => "",
+                }
+                fields.push((p.name.clone(), val_str))
+            }
+        }
+    } else {
+        let body_str = try {
+            std.text.from_utf8_slice(raw_body)?
+        } catch {
+            _ => "",
+        }
+        let body_pairs = parse_form_urlencoded(body_str)
+        for i in 0..body_pairs.len() {
+            fields.push((body_pairs[i].0.clone(), body_pairs[i].1.clone()))
+        }
+    }
+
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+
+    let category = std.text.trim(param_get(fields, "category") ?? "")
+    let savepath_raw = std.text.trim(param_get(fields, "savepath") ?? "")
+    let dl_dir: Option<str> = if !savepath_raw.is_empty() {
+        let .Some(confined) = bitblood.rpc.validate_confined_path(savepath_raw, allowed) else {
+            return http.Response.text(400u16, "Fails.")
+        }
+        .Some(confined)
+    } else if !category.is_empty() {
+        let cat_path_opt = std.sync.Shared.with_mutex(sessions) { st =>
+            find_category_save_path(st.categories, category)
+        }
+        if cat_path_opt is .Some(cp) {
+            if !cp.is_empty() {
+                if bitblood.rpc.validate_confined_path(cp, allowed) is .Some(confined) {
+                    .Some(confined)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let paused = if param_get(fields, "paused") is .Some(p) {
+        std.text.ascii_lower_str(std.text.trim(p)) == "true"
+    } else if param_get(fields, "stopped") is .Some(s) {
+        std.text.ascii_lower_str(std.text.trim(s)) == "true"
+    } else {
+        !cfg.start_added_torrents
+    }
+
+    let seq_dl = if param_get(fields, "sequentialDownload") is .Some(s) {
+        std.text.ascii_lower_str(std.text.trim(s)) == "true"
+    } else {
+        false
+    }
+    let fl_prio = if param_get(fields, "firstLastPiecePrio") is .Some(s) {
+        std.text.ascii_lower_str(std.text.trim(s)) == "true"
+    } else {
+        false
+    }
+
+    let tags_raw = param_get(fields, "tags") ?? ""
+    let labels = split_csv_trimmed(tags_raw)
+
+    let added_count: u64 = 0
+    let added_hashes: Vec<str> = []
+
+    // 1. Add uploaded binary `.torrent` payloads
+    for i in 0..uploaded_torrents.len() {
+        let raw_t = uploaded_torrents[i]
+        let add_res: Result<bitblood.engine.AddResult, bitblood_proto.metainfo.MetainfoError> =
+            std.sync.Shared.with_mutex(engine) { mut eng =>
+                try eng.add_torrent_bytes(raw_t, dl_dir.clone(), paused, labels.clone())
+            }
+        if add_res is .Ok(r) {
+            added_count += 1
+            added_hashes.push(std.text.ascii_lower_str(r.hash_string))
+            if seq_dl || fl_prio {
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    eng.set_sequential(r.id, seq_dl, fl_prio)
+                }
+            }
+        }
+    }
+
+    // 2. Add `urls` (newline-separated magnet:? and http(s):// links)
+    let urls_raw = param_get(fields, "urls") ?? ""
+    if !urls_raw.is_empty() {
+        let lines = split_lines_trimmed(urls_raw)
+        for i in 0..lines.len() {
+            let u = lines[i]
+            let low = std.text.ascii_lower_str(u)
+            if low.starts_with("magnet:?") {
+                let add_res: Result<bitblood.engine.AddResult, bitblood_proto.magnet.MagnetError> =
+                    std.sync.Shared.with_mutex(engine) { mut eng =>
+                        try eng.add_magnet(u, dl_dir.clone(), paused, labels.clone())
+                    }
+                if add_res is .Ok(r) {
+                    added_count += 1
+                    added_hashes.push(std.text.ascii_lower_str(r.hash_string))
+                    if seq_dl || fl_prio {
+                        std.sync.Shared.with_mutex(engine) { mut eng =>
+                            eng.set_sequential(r.id, seq_dl, fl_prio)
+                        }
+                    }
+                }
+            } else if low.starts_with("http://") || low.starts_with("https://") {
+                if bitblood.rpc.fetch_torrent_url(u) is .Ok(raw_t) {
+                    let add_res: Result<bitblood.engine.AddResult, bitblood_proto.metainfo.MetainfoError> =
+                        std.sync.Shared.with_mutex(engine) { mut eng =>
+                            try eng.add_torrent_bytes(raw_t, dl_dir.clone(), paused, labels.clone())
+                        }
+                    if add_res is .Ok(r) {
+                        added_count += 1
+                        added_hashes.push(std.text.ascii_lower_str(r.hash_string))
+                        if seq_dl || fl_prio {
+                            std.sync.Shared.with_mutex(engine) { mut eng =>
+                                eng.set_sequential(r.id, seq_dl, fl_prio)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if added_count == 0 {
+        return http.Response.text(415u16, "Fails.")
+            .with_header("Content-Type", "text/plain; charset=utf-8")
+    }
+
+    // Record category & tags in session store and persist metadata.
+    if !category.is_empty() || labels.len() > 0 {
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            if !category.is_empty() {
+                if find_category_idx(st.categories, category).is_none() {
+                    st.categories.push(QbitCategory { name: category.clone(), save_path: "" })
+                }
+                for hi in 0..added_hashes.len() {
+                    st.torrent_categories.insert(added_hashes[hi].clone(), category.clone())
+                }
+            }
+            for li in 0..labels.len() {
+                if !st.tags.contains(labels[li]) {
+                    st.tags.push(labels[li].clone())
+                }
+            }
+        }
+        persist_meta(sessions, cfg.config_dir)
+    }
+
+    text_ok("Ok.")
+}
+
+priv fn handle_torrents_start_stop(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+    start: bool,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let ids = resolve_qbit_hashes(engine, hashes)
+    if ids.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.set_status_for_ids(.Some(ids), start)
+        }
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_delete(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let del_files = std.text.ascii_lower_str(std.text.trim(param_get(params, "deleteFiles") ?? "false")) == "true"
+    let (ids, removed_hashes, cfg_dir) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let matched_ids = resolve_hashes_locked(eng, hashes)
+        let rm_hashes: Vec<str> = []
+        for i in 0..eng.torrents.len() {
+            if matched_ids.contains(eng.torrents[i].id) {
+                rm_hashes.push(std.text.ascii_lower_str(eng.torrents[i].info_hash_hex))
+            }
+        }
+        if matched_ids.len() > 0 {
+            eng.remove_torrents(matched_ids, del_files)
+        }
+        (move matched_ids, move rm_hashes, eng.config.config_dir.clone())
+    }
+    if ids.len() > 0 && removed_hashes.len() > 0 {
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            for i in 0..removed_hashes.len() {
+                let _ = st.torrent_categories.remove(removed_hashes[i])
+            }
+        }
+        persist_meta(sessions, cfg_dir)
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_recheck(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let ids = resolve_qbit_hashes(engine, hashes)
+    if ids.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.verify_torrents(.Some(ids))
+        }
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_reannounce(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let ids = resolve_qbit_hashes(engine, hashes)
+    if ids.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            for i in 0..eng.torrents.len() {
+                if ids.contains(eng.torrents[i].id) {
+                    eng.torrents[i].last_announce_s = 0
+                    for ti in 0..eng.torrents[i].tracker_entries.len() {
+                        eng.torrents[i].tracker_entries[ti].next_announce_at = 0
+                    }
+                }
+            }
+        }
+    }
+    text_ok("")
+}
+
+priv struct QbitMoveJob {
+    pub id: i64,
+    pub meta_opt: Option<bitblood_proto.metainfo.Metainfo>,
+    pub src_base: str,
+    pub use_part: bool,
+    pub needs_move: bool,
+}
+
+priv fn handle_torrents_set_location(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let loc_raw = std.text.trim(param_get(params, "location") ?? "")
+    if loc_raw.is_empty() {
+        return http.Response.text(400u16, "Empty location")
+    }
+
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let .Some(confined_loc) = bitblood.rpc.validate_confined_path(loc_raw, allowed) else {
+        return http.Response.text(403u16, "Location outside allowed directories")
+    }
+
+    let jobs: Vec<QbitMoveJob> = std.sync.Shared.with_mutex(engine) { eng =>
+        let ids = resolve_hashes_locked(eng, hashes)
+        let out: Vec<QbitMoveJob> = []
+        for i in 0..eng.torrents.len() {
+            let tid = eng.torrents[i].id
+            if !ids.contains(tid) { continue }
+            let old_dir = eng.torrents[i].download_dir.clone()
+            let (src_base, use_part) = eng.torrents[i].active_dir(eng.config)
+            let files_in_dl = eng.torrents[i].finalized || !eng.config.incomplete_dir_enabled
+            let should_move = old_dir != confined_loc && files_in_dl
+            let meta_copy: Option<bitblood_proto.metainfo.Metainfo> = if should_move {
+                if eng.torrents[i].meta is .Some(m) { .Some(m.clone()) } else { .None }
+            } else {
+                .None
+            }
+            out.push(QbitMoveJob {
+                id: tid,
+                meta_opt: move meta_copy,
+                src_base: src_base,
+                use_part: use_part,
+                needs_move: should_move,
+            })
+        }
+        move out
+    }
+
+    let moved_ids: Vec<i64> = []
+    let move_err: Option<str> = .None
+    for ji in 0..jobs.len() {
+        let job = jobs[ji]
+        if job.needs_move {
+            if job.meta_opt is .Some(meta) {
+                let res = try bitblood.storage.move_torrent_data(meta, job.src_base, confined_loc, job.use_part)
+                if res is .Err(e) {
+                    move_err = .Some("failed to move torrent data: ${e}")
+                    break
+                }
+            }
+        }
+        moved_ids.push(job.id)
+    }
+
+    if moved_ids.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            for mi in 0..moved_ids.len() {
+                if eng.find_by_id(moved_ids[mi]) is .Some(idx) {
+                    eng.torrents[idx].download_dir = confined_loc.clone()
+                    eng.persist_by_index(idx)
+                }
+            }
+        }
+    }
+
+    if move_err is .Some(msg) {
+        return http.Response.text(500u16, msg)
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_add_tags(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let add_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    if add_tags.len() == 0 {
+        return text_ok("")
+    }
+
+    let cfg_dir = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let ids = resolve_hashes_locked(eng, hashes)
+        for i in 0..eng.torrents.len() {
+            if !ids.contains(eng.torrents[i].id) { continue }
+            let changed = false
+            for ti in 0..add_tags.len() {
+                if !eng.torrents[i].labels.contains(add_tags[ti]) {
+                    eng.torrents[i].labels.push(add_tags[ti].clone())
+                    changed = true
+                }
+            }
+            if changed {
+                eng.persist_by_index(i)
+            }
+        }
+        eng.config.config_dir.clone()
+    }
+
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        for ti in 0..add_tags.len() {
+            if !st.tags.contains(add_tags[ti]) {
+                st.tags.push(add_tags[ti].clone())
+            }
+        }
+    }
+    persist_meta(sessions, cfg_dir)
+    text_ok("")
+}
+
+priv fn handle_torrents_remove_tags(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    _sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let rem_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        let ids = resolve_hashes_locked(eng, hashes)
+        for i in 0..eng.torrents.len() {
+            if !ids.contains(eng.torrents[i].id) { continue }
+            if rem_tags.len() == 0 {
+                if eng.torrents[i].labels.len() > 0 {
+                    eng.torrents[i].labels = []
+                    eng.persist_by_index(i)
+                }
+            } else {
+                let next_labels: Vec<str> = []
+                let changed = false
+                for li in 0..eng.torrents[i].labels.len() {
+                    let cur = eng.torrents[i].labels[li]
+                    if rem_tags.contains(cur) {
+                        changed = true
+                    } else {
+                        next_labels.push(cur.clone())
+                    }
+                }
+                if changed {
+                    eng.torrents[i].labels = move next_labels
+                    eng.persist_by_index(i)
+                }
+            }
+        }
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_set_category(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let category = std.text.trim(param_get(params, "category") ?? "")
+
+    let (matched_hashes, cfg_dir) = std.sync.Shared.with_mutex(engine) { eng =>
+        let ids = resolve_hashes_locked(eng, hashes)
+        let out: Vec<str> = []
+        for i in 0..eng.torrents.len() {
+            if ids.contains(eng.torrents[i].id) {
+                out.push(std.text.ascii_lower_str(eng.torrents[i].info_hash_hex))
+            }
+        }
+        (move out, eng.config.config_dir.clone())
+    }
+
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        if !category.is_empty() && find_category_idx(st.categories, category).is_none() {
+            st.categories.push(QbitCategory { name: category.clone(), save_path: "" })
+        }
+        for i in 0..matched_hashes.len() {
+            if category.is_empty() {
+                let _ = st.torrent_categories.remove(matched_hashes[i])
+            } else {
+                st.torrent_categories.insert(matched_hashes[i].clone(), category.clone())
+            }
+        }
+    }
+    persist_meta(sessions, cfg_dir)
+    text_ok("")
+}
+
+priv fn handle_torrents_toggle_seq_or_fl(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+    toggle_seq: bool,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let ids = resolve_qbit_hashes(engine, hashes)
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        for i in 0..ids.len() {
+            let tid = ids[i]
+            if eng.find_by_id(tid) is .Some(idx) {
+                let cur_seq = eng.torrents[idx].sequential_download
+                let cur_fl = eng.torrents[idx].first_last_priority
+                if toggle_seq {
+                    eng.set_sequential(tid, !cur_seq, cur_fl)
+                } else {
+                    eng.set_sequential(tid, cur_seq, !cur_fl)
+                }
+            }
+        }
+    }
+    text_ok("")
+}
+
+priv fn handle_torrents_file_prio(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let .Some(hash_raw) = param_get(params, "hash") else {
+        return http.Response.text(400u16, "Missing hash")
+    }
+    let .Some(id_raw) = param_get(params, "id") else {
+        return http.Response.text(400u16, "Missing id")
+    }
+    let .Some(prio_raw) = param_get(params, "priority") else {
+        return http.Response.text(400u16, "Missing priority")
+    }
+    let prio_opt: Option<i64> = try { .Some(std.num.parse_i64(std.text.trim(prio_raw))?) } catch { _ => .None }
+    let .Some(prio) = prio_opt else {
+        return http.Response.text(400u16, "Invalid priority")
+    }
+    if prio != 0 && prio != 1 && prio != 6 && prio != 7 {
+        return http.Response.text(400u16, "Invalid priority value")
+    }
+
+    let id_parts = std.text.split(id_raw, "|")
+    let file_indices: Vec<u64> = []
+    for i in 0..id_parts.len() {
+        let s = std.text.trim(id_parts[i])
+        if s.is_empty() { continue }
+        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+        let .Some(n) = n_opt else {
+            return http.Response.text(400u16, "Invalid file index")
+        }
+        file_indices.push(n)
+    }
+    if file_indices.len() == 0 {
+        return http.Response.text(400u16, "Empty file index list")
+    }
+
+    let hash_lower = std.text.ascii_lower_str(std.text.trim(hash_raw))
+    let status_code: u16 = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let .Some(idx) = eng.find_by_hash(hash_lower) else {
+            return 404u16
+        }
+        let tid = eng.torrents[idx].id
+        let n_files: u64 = if eng.torrents[idx].meta is .Some(m) {
+            m.files.len()
+        } else {
+            0
+        }
+        if n_files == 0 {
+            return 409u16
+        }
+        for fi in 0..file_indices.len() {
+            if file_indices[fi] >= n_files {
+                return 400u16
+            }
+        }
+        if prio == 0 {
+            eng.set_files_wanted(tid, file_indices, false)
+        } else if prio == 1 {
+            eng.set_files_wanted(tid, file_indices.clone(), true)
+            eng.set_file_priorities(tid, file_indices, bitblood_proto.picker.PRIORITY_NORMAL)
+        } else {
+            eng.set_files_wanted(tid, file_indices.clone(), true)
+            eng.set_file_priorities(tid, file_indices, bitblood_proto.picker.PRIORITY_HIGH)
+        }
+        200u16
+    }
+
+    if status_code == 200u16 {
+        text_ok("")
+    } else if status_code == 404u16 {
+        http.Response.text(404u16, "Not Found")
+    } else if status_code == 409u16 {
+        http.Response.text(409u16, "Torrent metadata not downloaded yet")
+    } else {
+        http.Response.text(400u16, "Invalid file index")
+    }
+}
+
+priv fn handle_torrents_queue_prio(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    query: str,
+    req: http.Request,
+    op: i64,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let hashes = param_get(params, "hashes") ?? ""
+    let ids = resolve_qbit_hashes(engine, hashes)
+    if ids.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            if op == 0 {
+                eng.queue_move_top(ids)
+            } else if op == 1 {
+                eng.queue_move_up(ids)
+            } else if op == 2 {
+                eng.queue_move_down(ids)
+            } else {
+                eng.queue_move_bottom(ids)
+            }
+        }
+    }
+    text_ok("")
+}
+
+// --- Categories & Tags Handlers ---
+
+priv fn handle_get_categories(
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+) -> http.Response {
+    let cats: Vec<QbitCategory> = std.sync.Shared.with_mutex(sessions) { st =>
+        let out: Vec<QbitCategory> = []
+        for i in 0..st.categories.len() {
+            out.push(QbitCategory {
+                name: st.categories[i].name.clone(),
+                save_path: st.categories[i].save_path.clone(),
+            })
+        }
+        move out
+    }
+    let out = std.bytes.Bytes.new()
+    encode_categories_json(cats, mut out)
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_create_or_edit_category(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+    is_edit: bool,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let name = std.text.trim(param_get(params, "category") ?? "")
+    let save_raw = std.text.trim(param_get(params, "savePath") ?? "")
+    if name.is_empty() {
+        return http.Response.text(400u16, "Category name is empty")
+    }
+
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let confined_save = if !save_raw.is_empty() {
+        let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+        let .Some(c) = bitblood.rpc.validate_confined_path(save_raw, allowed) else {
+            return http.Response.text(400u16, "Invalid savePath")
+        }
+        c
+    } else {
+        ""
+    }
+
+    let status_code: u16 = std.sync.Shared.with_mutex(sessions) { mut st =>
+        if find_category_idx(st.categories, name) is .Some(idx) {
+            st.categories[idx].save_path = confined_save.clone()
+            200u16
+        } else if is_edit {
+            409u16
+        } else {
+            st.categories.push(QbitCategory {
+                name: name.clone(),
+                save_path: confined_save.clone(),
+            })
+            200u16
+        }
+    }
+
+    if status_code != 200u16 {
+        return http.Response.text(409u16, "Category does not exist")
+    }
+    persist_meta(sessions, cfg.config_dir)
+    text_ok("")
+}
+
+priv fn handle_remove_categories(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let raw_cats = param_get(params, "categories") ?? ""
+    let to_remove = split_lines_trimmed(raw_cats)
+    if to_remove.len() == 0 {
+        return text_ok("")
+    }
+    let cfg_dir = std.sync.Shared.with_mutex(engine) { eng => eng.config.config_dir.clone() }
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        let i: u64 = 0
+        while i < st.categories.len() {
+            if to_remove.contains(st.categories[i].name) {
+                let _ = try st.categories.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        let keys_to_clear: Vec<str> = []
+        st.torrent_categories.for_each { k, v =>
+            if to_remove.contains(v) {
+                keys_to_clear.push(k.clone())
+            }
+        }
+        for ki in 0..keys_to_clear.len() {
+            let _ = st.torrent_categories.remove(keys_to_clear[ki])
+        }
+    }
+    persist_meta(sessions, cfg_dir)
+    text_ok("")
+}
+
+priv fn handle_get_tags(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+) -> http.Response {
+    let all_tags = std.sync.Shared.with_mutex(sessions) { st => st.tags.clone() }
+    std.sync.Shared.with_mutex(engine) { eng =>
+        for i in 0..eng.torrents.len() {
+            for li in 0..eng.torrents[i].labels.len() {
+                let lbl = eng.torrents[i].labels[li]
+                if !lbl.is_empty() && !all_tags.contains(lbl) {
+                    all_tags.push(lbl.clone())
+                }
+            }
+        }
+    }
+    sort_strings(mut all_tags)
+    json_ok(std.json.encode(all_tags))
+}
+
+priv fn handle_create_tags(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let new_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    let cfg_dir = std.sync.Shared.with_mutex(engine) { eng => eng.config.config_dir.clone() }
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        for i in 0..new_tags.len() {
+            if !st.tags.contains(new_tags[i]) {
+                st.tags.push(new_tags[i].clone())
+            }
+        }
+    }
+    persist_meta(sessions, cfg_dir)
+    text_ok("")
+}
+
+priv fn handle_delete_tags(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    query: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let params = extract_request_params(query, req)
+    let del_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    if del_tags.len() == 0 {
+        return text_ok("")
+    }
+
+    let cfg_dir = std.sync.Shared.with_mutex(engine) { mut eng =>
+        for i in 0..eng.torrents.len() {
+            let next: Vec<str> = []
+            let changed = false
+            for li in 0..eng.torrents[i].labels.len() {
+                let cur = eng.torrents[i].labels[li]
+                if del_tags.contains(cur) {
+                    changed = true
+                } else {
+                    next.push(cur.clone())
+                }
+            }
+            if changed {
+                eng.torrents[i].labels = move next
+                eng.persist_by_index(i)
+            }
+        }
+        eng.config.config_dir.clone()
+    }
+
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        let i: u64 = 0
+        while i < st.tags.len() {
+            if del_tags.contains(st.tags[i]) {
+                let _ = try st.tags.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+    persist_meta(sessions, cfg_dir)
+    text_ok("")
+}
+
+// --- Engine State Snapshot & Torrent Encoding ---
+
+priv fn collect_engine_state_for_qbit(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    now_s: i64,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, bool, bool, u64, str, Vec<QbitTorrentItem>) {
+    let cat_map: Map<str, str> = std.sync.Shared.with_mutex(sessions) { st =>
+        let m: Map<str, str> = Map.new()
+        st.torrent_categories.for_each { k, v =>
+            m.insert(k.clone(), v.clone())
+        }
+        move m
+    }
+
+    std.sync.Shared.with_mutex(engine) { eng =>
+        let dls: u64 = 0
+        let ups: u64 = 0
+        let peers_total: u64 = 0
+        let items: Vec<QbitTorrentItem> = []
+        for i in 0..eng.torrents.len() {
+            let t = eng.torrents[i]
+            let snap = t.snapshot()
+            dls += snap.rate_download
+            ups += snap.rate_upload
+            peers_total += snap.peers_connected
+            let h_low = std.text.ascii_lower_str(snap.info_hash_hex)
+            let cat = if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+            let is_multi = if t.meta is .Some(m) { m.is_multi_file } else { false }
+            let t_seeds: u64 = 0
+            let t_leeches: u64 = 0
+            for ti in 0..t.tracker_entries.len() {
+                if t.tracker_entries[ti].seeders.to_u64() > t_seeds {
+                    t_seeds = t.tracker_entries[ti].seeders.to_u64()
+                }
+                if t.tracker_entries[ti].leechers.to_u64() > t_leeches {
+                    t_leeches = t.tracker_entries[ti].leechers.to_u64()
+                }
+            }
+            let st_str = map_qbit_state(snap)
+            let r = compute_ratio(snap)
+            items.push(QbitTorrentItem {
+                snap: move snap,
+                category: cat,
+                is_multi_file: is_multi,
+                state: st_str,
+                ratio: r,
+                tracker_seeders: t_seeds,
+                tracker_leechers: t_leeches,
+            })
+        }
+        let (cur, cum) = eng.current_and_cumulative_stats(now_s)
+        let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
+        let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
+        let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
+        (
+            dls,
+            ups,
+            cur.downloaded_bytes,
+            cur.uploaded_bytes,
+            cum.downloaded_bytes,
+            cum.uploaded_bytes,
+            eff_dl,
+            eff_ul,
+            eng.alt_speed_active,
+            eng.config.download_queue_enabled,
+            peers_total,
+            eng.config.download_dir.clone(),
+            move items,
+        )
+    }
+}
+
+priv fn map_qbit_state(s: bitblood.engine.TorrentSnapshot) -> str {
+    if !s.error_string.is_empty() {
+        return "error"
+    }
+    if s.status == bitblood.engine.STATUS_STOPPED {
+        if s.is_finished || s.percent_done >= 1.0 {
+            return "pausedUP"
+        }
+        return "pausedDL"
+    }
+    if s.status == bitblood.engine.STATUS_CHECK_WAIT || s.status == bitblood.engine.STATUS_CHECK {
+        if s.is_finished { return "checkingUP" }
+        return "checkingDL"
+    }
+    if s.status == bitblood.engine.STATUS_DOWNLOAD_WAIT {
+        return "queuedDL"
+    }
+    if s.status == bitblood.engine.STATUS_DOWNLOAD {
+        if s.metadata_percent_complete < 1.0 {
+            return "metaDL"
+        }
+        if s.rate_download == 0 && s.peers_sending_to_us == 0 {
+            return "stalledDL"
+        }
+        return "downloading"
+    }
+    if s.status == bitblood.engine.STATUS_SEED_WAIT {
+        return "queuedUP"
+    }
+    if s.status == bitblood.engine.STATUS_SEED {
+        if s.rate_upload == 0 && s.peers_getting_from_us == 0 {
+            return "stalledUP"
+        }
+        return "uploading"
+    }
+    "unknown"
+}
+
+priv fn matches_qbit_filter(item: QbitTorrentItem, filter: str) -> bool {
+    if filter.is_empty() || filter == "all" {
+        return true
+    }
+    let st = item.state
+    if filter == "downloading" {
+        return st == "downloading" || st == "metaDL" || st == "stalledDL" || st == "queuedDL" || st == "checkingDL" || st == "pausedDL"
+    }
+    if filter == "seeding" {
+        return st == "uploading" || st == "stalledUP" || st == "queuedUP" || st == "checkingUP"
+    }
+    if filter == "completed" {
+        return item.snap.is_finished || item.snap.percent_done >= 1.0
+    }
+    if filter == "paused" || filter == "stopped" {
+        return st == "pausedDL" || st == "pausedUP"
+    }
+    if filter == "resumed" {
+        return st != "pausedDL" && st != "pausedUP"
+    }
+    if filter == "active" {
+        return item.snap.rate_download > 0 || item.snap.rate_upload > 0
+    }
+    if filter == "inactive" {
+        return item.snap.rate_download == 0 && item.snap.rate_upload == 0
+    }
+    if filter == "stalled" {
+        return st == "stalledDL" || st == "stalledUP"
+    }
+    if filter == "stalled_uploading" {
+        return st == "stalledUP"
+    }
+    if filter == "stalled_downloading" {
+        return st == "stalledDL"
+    }
+    if filter == "checking" {
+        return st == "checkingDL" || st == "checkingUP"
+    }
+    if filter == "errored" {
+        return st == "error"
+    }
+    true
+}
+
+priv fn encode_qbit_torrent(
+    item: QbitTorrentItem,
+    now_s: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let s = item.snap
+    let h_lower = std.text.ascii_lower_str(s.info_hash_hex)
+    let prio: i64 = if s.is_finished { 0 } else { s.queue_position + 1 }
+    let eta_val: i64 = if s.eta < 0 { 8640000 } else { s.eta }
+    let last_act: i64 = if s.last_activity_ms > 0 { s.last_activity_ms / 1000 } else { s.added_at }
+    let content_path = if !s.name.is_empty() {
+        std.path.join(s.download_dir, s.name)
+    } else {
+        s.download_dir.clone()
+    }
+    let tags_csv = join_csv_space(s.labels)
+    let first_tracker = if s.trackers.len() > 0 { s.trackers[0].clone() } else { "" }
+    let mag_uri = build_magnet_uri(h_lower, s.name, s.trackers)
+    let max_ratio: f64 = if s.seed_ratio_mode == 1 {
+        s.seed_ratio_limit_x100.to_f64() / 100.0
+    } else {
+        -1.0
+    }
+    let inactive_lim: i64 = if s.seed_idle_mode == 1 {
+        s.seed_idle_limit.to_i64()
+    } else {
+        -1
+    }
+    let num_complete = if item.tracker_seeders > s.peers_sending_to_us { item.tracker_seeders } else { s.peers_sending_to_us }
+    let num_incomplete = if item.tracker_leechers > s.peers_getting_from_us { item.tracker_leechers } else { s.peers_getting_from_us }
+    let time_active: i64 = if now_s > s.added_at { now_s - s.added_at } else { 0 }
+    let seeding_time: i64 = if s.done_at > 0 && now_s > s.done_at { now_s - s.done_at } else { 0 }
+    let avail: f64 = if s.is_finished { 1.0 } else { s.percent_done }
+
+    out.push_str("{")
+    out.push_str("\"hash\":${json_quote(h_lower)},")
+    out.push_str("\"infohash_v1\":${json_quote(h_lower)},")
+    out.push_str("\"infohash_v2\":\"\",")
+    out.push_str("\"name\":${json_quote(s.name)},")
+    out.push_str("\"size\":${s.total_size},")
+    out.push_str("\"total_size\":${s.total_size},")
+    out.push_str("\"progress\":${s.percent_done},")
+    out.push_str("\"dlspeed\":${s.rate_download},")
+    out.push_str("\"upspeed\":${s.rate_upload},")
+    out.push_str("\"priority\":${prio},")
+    out.push_str("\"num_seeds\":${s.peers_sending_to_us},")
+    out.push_str("\"num_complete\":${num_complete},")
+    out.push_str("\"num_leechs\":${s.peers_getting_from_us},")
+    out.push_str("\"num_incomplete\":${num_incomplete},")
+    out.push_str("\"ratio\":${item.ratio},")
+    out.push_str("\"eta\":${eta_val},")
+    out.push_str("\"state\":${json_quote(item.state)},")
+    out.push_str("\"seq_dl\":${json_bool(s.sequential_download)},")
+    out.push_str("\"f_l_piece_prio\":${json_bool(s.first_last_priority)},")
+    out.push_str("\"category\":${json_quote(item.category)},")
+    out.push_str("\"tags\":${json_quote(tags_csv)},")
+    out.push_str("\"added_on\":${s.added_at},")
+    out.push_str("\"completion_on\":${s.done_at},")
+    out.push_str("\"last_activity\":${last_act},")
+    out.push_str("\"save_path\":${json_quote(s.download_dir)},")
+    out.push_str("\"content_path\":${json_quote(content_path)},")
+    out.push_str("\"amount_left\":${s.left_until_done},")
+    out.push_str("\"completed\":${s.verified_bytes},")
+    out.push_str("\"downloaded\":${s.downloaded},")
+    out.push_str("\"downloaded_session\":${s.downloaded},")
+    out.push_str("\"uploaded\":${s.uploaded},")
+    out.push_str("\"uploaded_session\":${s.uploaded},")
+    out.push_str("\"dl_limit\":-1,")
+    out.push_str("\"up_limit\":-1,")
+    out.push_str("\"max_ratio\":${max_ratio},")
+    out.push_str("\"ratio_limit\":${max_ratio},")
+    out.push_str("\"max_seeding_time\":-1,")
+    out.push_str("\"seeding_time_limit\":-1,")
+    out.push_str("\"inactive_seeding_time_limit\":${inactive_lim},")
+    out.push_str("\"auto_tmm\":false,")
+    out.push_str("\"force_start\":false,")
+    out.push_str("\"super_seeding\":false,")
+    out.push_str("\"private\":${json_bool(s.is_private)},")
+    out.push_str("\"magnet_uri\":${json_quote(mag_uri)},")
+    out.push_str("\"tracker\":${json_quote(first_tracker)},")
+    out.push_str("\"trackers_count\":${s.trackers.len()},")
+    out.push_str("\"availability\":${avail},")
+    out.push_str("\"seen_complete\":${s.done_at},")
+    out.push_str("\"time_active\":${time_active},")
+    out.push_str("\"seeding_time\":${seeding_time}")
+    out.push_str("}")
+}
+
+priv fn encode_categories_json(cats: Vec<QbitCategory>, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    for i in 0..cats.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = cats[i]
+        out.push_str("${json_quote(c.name)}:{\"name\":${json_quote(c.name)},\"savePath\":${json_quote(c.save_path)}}")
+    }
+    out.push_byte('}')
+}
+
+// --- Sorting ---
+
+priv fn compare_qbit_items(a: QbitTorrentItem, b: QbitTorrentItem, field: str) -> i64 {
+    if field == "name" { return cmp_str(a.snap.name, b.snap.name) }
+    if field == "hash" { return cmp_str(a.snap.info_hash_hex, b.snap.info_hash_hex) }
+    if field == "category" { return cmp_str(a.category, b.category) }
+    if field == "state" { return cmp_str(a.state, b.state) }
+    if field == "save_path" { return cmp_str(a.snap.download_dir, b.snap.download_dir) }
+    if field == "size" || field == "total_size" { return cmp_u64(a.snap.total_size, b.snap.total_size) }
+    if field == "amount_left" { return cmp_u64(a.snap.left_until_done, b.snap.left_until_done) }
+    if field == "dlspeed" { return cmp_u64(a.snap.rate_download, b.snap.rate_download) }
+    if field == "upspeed" { return cmp_u64(a.snap.rate_upload, b.snap.rate_upload) }
+    if field == "uploaded" { return cmp_u64(a.snap.uploaded, b.snap.uploaded) }
+    if field == "downloaded" { return cmp_u64(a.snap.downloaded, b.snap.downloaded) }
+    if field == "added_on" { return cmp_i64(a.snap.added_at, b.snap.added_at) }
+    if field == "completion_on" { return cmp_i64(a.snap.done_at, b.snap.done_at) }
+    if field == "priority" { return cmp_i64(a.snap.queue_position, b.snap.queue_position) }
+    if field == "eta" { return cmp_i64(a.snap.eta, b.snap.eta) }
+    if field == "progress" { return cmp_f64(a.snap.percent_done, b.snap.percent_done) }
+    if field == "ratio" { return cmp_f64(a.ratio, b.ratio) }
+    cmp_i64(a.snap.id, b.snap.id)
+}
+
+priv fn sort_qbit_indices(items: Vec<QbitTorrentItem>, mut idxs: Vec<u64>, field: str, reverse: bool) {
+    let n = idxs.len()
+    if n < 2 {
+        return
+    }
+    for i in 0..n {
+        let j: u64 = 0
+        while j + 1 < n - i {
+            let c = compare_qbit_items(items[idxs[j]], items[idxs[j + 1]], field)
+            let swap_needed = if reverse { c < 0 } else { c > 0 }
+            if swap_needed {
+                idxs.swap(j, j + 1)
+            }
+            j += 1
+        }
+    }
+}
+
+priv fn reverse_u64_vec(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 0
+    while i < n / 2 {
+        xs.swap(i, n - 1 - i)
+        i += 1
+    }
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2 { return }
+    for i in 0..n {
+        let j: u64 = 0
+        while j + 1 < n - i {
+            if cmp_str(xs[j], xs[j + 1]) > 0 {
+                xs.swap(j, j + 1)
+            }
+            j += 1
+        }
+    }
+}
+
+// --- Cookie, Form, and Multipart Parsers ---
+
+/// Extract the `SID` cookie value from an HTTP `Cookie` header.
+pub fn extract_sid_cookie(cookie_header: str) -> Option<str> {
+    if cookie_header.is_empty() {
+        return .None
+    }
+    let parts = std.text.split(cookie_header, ";")
+    for i in 0..parts.len() {
+        let item = std.text.trim(parts[i])
+        if item.is_empty() { continue }
+        if find_byte(item, '=') is .Some(eq) {
+            let k = std.text.trim(slice_str(item, 0, eq))
+            if k == "SID" {
+                let v = std.text.trim(slice_str(item, eq + 1, item.len()))
+                if !v.is_empty() {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `application/x-www-form-urlencoded` key-value pairs (query strings or POST bodies).
+pub fn parse_form_urlencoded(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return out
+    }
+    let clean = if trimmed.starts_with("?") {
+        slice_str(trimmed, 1, trimmed.len())
+    } else {
+        trimmed
+    }
+    let parts = std.text.split(clean, "&")
+    for i in 0..parts.len() {
+        let pair = parts[i]
+        if pair.is_empty() { continue }
+        if find_byte(pair, '=') is .Some(eq) {
+            let k_raw = slice_str(pair, 0, eq)
+            let v_raw = slice_str(pair, eq + 1, pair.len())
+            out.push((decode_form_component(k_raw), decode_form_component(v_raw)))
+        } else {
+            out.push((decode_form_component(pair), ""))
+        }
+    }
+    out
+}
+
+/// Extract the `boundary` parameter from a `multipart/form-data; boundary=...` Content-Type header.
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(content_type)
+    if !lower.contains("multipart/form-data") {
+        return .None
+    }
+    let segs = std.text.split(content_type, ";")
+    for i in 0..segs.len() {
+        let seg = std.text.trim(segs[i])
+        let seg_low = std.text.ascii_lower_str(seg)
+        if seg_low.starts_with("boundary=") {
+            let raw = std.text.trim(slice_str(seg, 9, seg.len()))
+            let unquoted = if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+                slice_str(raw, 1, raw.len() - 1)
+            } else {
+                raw
+            }
+            if !unquoted.is_empty() {
+                return .Some(unquoted)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse a binary-safe `multipart/form-data` body using `boundary`.
+pub fn parse_multipart_form(body: [u8], boundary: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = []
+    if boundary.is_empty() || body.len() == 0 {
+        return out
+    }
+    let marker_str = "--${boundary}"
+    let marker = std.bytes.of_str(marker_str)
+    let mlen = marker.len()
+
+    let pos_opt = find_bytes(body, marker, 0)
+    let .Some(first_pos) = pos_opt else {
+        return out
+    }
+    let cur = first_pos + mlen
+
+    while cur < body.len() {
+        // Check closing `--`
+        if cur + 1 < body.len() && body[cur] == '-' && body[cur + 1] == '-' {
+            break
+        }
+        // Skip CRLF or LF after boundary line
+        if cur + 1 < body.len() && body[cur] == '\r' && body[cur + 1] == '\n' {
+            cur += 2
+        } else if cur < body.len() && body[cur] == '\n' {
+            cur += 1
+        }
+
+        let next_opt = find_bytes(body, marker, cur)
+        let .Some(next_pos) = next_opt else {
+            break
+        }
+
+        // Trim single trailing CRLF or LF right before the next boundary marker.
+        let part_end = next_pos
+        if part_end >= cur + 2 && body[part_end - 2] == '\r' && body[part_end - 1] == '\n' {
+            part_end -= 2
+        } else if part_end >= cur + 1 && body[part_end - 1] == '\n' {
+            part_end -= 1
+        }
+
+        // Split headers and binary body inside [cur..part_end]
+        let sep_crlf = std.bytes.of_str("\r\n\r\n")
+        let sep_lf = std.bytes.of_str("\n\n")
+        let header_end: u64 = 0
+        let data_start: u64 = 0
+        let found_sep = false
+
+        if find_bytes(body[cur..part_end], sep_crlf, 0) is .Some(off) {
+            header_end = cur + off
+            data_start = header_end + 4
+            found_sep = true
+        } else if find_bytes(body[cur..part_end], sep_lf, 0) is .Some(off) {
+            header_end = cur + off
+            data_start = header_end + 2
+            found_sep = true
+        }
+
+        if found_sep && data_start <= part_end {
+            let hdr_str = try {
+                std.text.from_utf8_slice(body[cur..header_end])?
+            } catch {
+                _ => "",
+            }
+            let (pname, pfilename) = parse_content_disposition(hdr_str)
+            let pdata: Vec<u8> = Vec.with_capacity(part_end - data_start)
+            for bi in data_start..part_end {
+                pdata.push(body[bi])
+            }
+            out.push(MultipartPart {
+                name: pname,
+                filename: pfilename,
+                data: move pdata,
+            })
+        }
+
+        cur = next_pos + mlen
+    }
+    out
+}
+
+priv fn parse_content_disposition(headers: str) -> (str, Option<str>) {
+    let name = ""
+    let filename: Option<str> = .None
+    let lines = split_lines_trimmed(headers)
+    for i in 0..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("content-disposition:") {
+            let segs = std.text.split(lines[i], ";")
+            for si in 0..segs.len() {
+                let s = std.text.trim(segs[si])
+                let s_low = std.text.ascii_lower_str(s)
+                if s_low.starts_with("name=") {
+                    name = unquote_param(slice_str(s, 5, s.len()))
+                } else if s_low.starts_with("filename=") {
+                    filename = .Some(unquote_param(slice_str(s, 9, s.len())))
+                }
+            }
+        }
+    }
+    (name, filename)
+}
+
+priv fn unquote_param(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        slice_str(s, 1, s.len() - 1)
+    } else {
+        s
+    }
+}
+
+priv fn extract_request_params(query: str, req: http.Request) -> Vec<(str, str)> {
+    let params = parse_form_urlencoded(query)
+    let raw_body = req.body_bytes()
+    if raw_body.len() == 0 {
+        return params
+    }
+    let ct = req.header("content-type") ?? (req.header("Content-Type") ?? "")
+    if extract_multipart_boundary(ct) is .Some(boundary) {
+        let parts = parse_multipart_form(raw_body, boundary)
+        for i in 0..parts.len() {
+            if parts[i].filename.is_none() {
+                let v = try { std.text.from_utf8_slice(parts[i].data)? } catch { _ => "" }
+                params.push((parts[i].name.clone(), v))
+            }
+        }
+        return params
+    }
+    let body_str = try { std.text.from_utf8_slice(raw_body)? } catch { _ => "" }
+    let body_pairs = parse_form_urlencoded(body_str)
+    for i in 0..body_pairs.len() {
+        params.push((body_pairs[i].0.clone(), body_pairs[i].1.clone()))
+    }
+    params
+}
+
+priv fn param_get(params: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..params.len() {
+        if params[i].0 == key {
+            found = .Some(params[i].1.clone())
+        }
+    }
+    found
+}
+
+priv fn param_has(params: Vec<(str, str)>, key: str) -> bool {
+    for i in 0..params.len() {
+        if params[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_form_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+// --- Metadata Sidecar Persistence (<config_dir>/qbit_meta.json) ---
+
+priv fn meta_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "qbit_meta.json")
+}
+
+priv fn ensure_meta_loaded(
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    config_dir: str,
+) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(sessions) { st => st.loaded_from_disk }
+    if already || config_dir.is_empty() {
+        return
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(meta_file_path(config_dir))?)
+    } catch {
+        _ => .None,
+    }
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        if st.loaded_from_disk {
+            return
+        }
+        st.loaded_from_disk = true
+        let .Some(raw) = raw_opt else {
+            return
+        }
+        let root_opt: Option<std.json.Value> = try {
+            .Some(std.json.decode<std.json.Value>(raw)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(root) = root_opt else {
+            return
+        }
+        if root.get_view("categories") is .Some(cats_v) {
+            if cats_v.is_array() {
+                for i in 0..cats_v.len() {
+                    if cats_v.at_view(i) is .Some(item) {
+                        let owned = item.to_owned()
+                        if j_str(owned, "name") is .Some(name) {
+                            let sp = j_str(owned, "savePath") ?? ""
+                            if !name.is_empty() && find_category_idx(st.categories, name).is_none() {
+                                st.categories.push(QbitCategory { name: name, save_path: sp })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.get_view("tags") is .Some(tags_v) {
+            if tags_v.is_array() {
+                for i in 0..tags_v.len() {
+                    if tags_v.at_view(i) is .Some(tv) {
+                        if tv.as_str() is .Some(t) {
+                            if !t.is_empty() && !st.tags.contains(t) {
+                                st.tags.push(t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.get_view("torrent_categories") is .Some(tc_v) {
+            match tc_v.to_owned() {
+                std.json.Value.Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        let k = keys.get(i).clone()
+                        if values.get(i).as_str() is .Some(v) {
+                            if !st.torrent_categories.contains(k) {
+                                st.torrent_categories.insert(k, v)
+                            }
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn persist_meta(
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
+    config_dir: str,
+) needs { std.sys.Fs } {
+    if config_dir.is_empty() {
+        return
+    }
+    let payload = std.sync.Shared.with_mutex(sessions) { st =>
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"categories\":[")
+        for i in 0..st.categories.len() {
+            if i > 0 { out.push_byte(',') }
+            let c = st.categories[i]
+            out.push_str("{\"name\":${json_quote(c.name)},\"savePath\":${json_quote(c.save_path)}}")
+        }
+        out.push_str("],\"tags\":${std.json.encode(st.tags)},\"torrent_categories\":{")
+        let first = true
+        st.torrent_categories.for_each { k, v =>
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("${json_quote(k)}:${json_quote(v)}")
+        }
+        out.push_str("}}\n")
+        out.to_str() ?? "{}\n"
+    }
+    try {
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.write_atomic(meta_file_path(config_dir), std.bytes.of_str(payload))?
+    } catch {
+        _ => (),
+    }
+}
+
+// --- Shared Helpers ---
+
+priv fn normalize_qbit_endpoint(path: str) -> str {
+    let s = std.text.trim(path)
+    if s.starts_with("/api/v2/") {
+        s = slice_str(s, 8, s.len())
+    } else if s.starts_with("api/v2/") {
+        s = slice_str(s, 7, s.len())
+    }
+    while s.starts_with("/") {
+        s = slice_str(s, 1, s.len())
+    }
+    while s.ends_with("/") && s.len() > 0 {
+        s = slice_str(s, 0, s.len() - 1)
+    }
+    s
+}
+
+priv fn resolve_qbit_hashes(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    hashes_param: str,
+) -> Vec<i64> {
+    std.sync.Shared.with_mutex(engine) { eng =>
+        resolve_hashes_locked(eng, hashes_param)
+    }
+}
+
+priv fn resolve_hashes_locked(eng: bitblood.engine.EngineState, hashes_param: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let trimmed = std.text.trim(hashes_param)
+    if trimmed.is_empty() {
+        return out
+    }
+    if trimmed == "all" {
+        for i in 0..eng.torrents.len() {
+            out.push(eng.torrents[i].id)
+        }
+        return out
+    }
+    let parts = std.text.split(trimmed, "|")
+    for i in 0..parts.len() {
+        let h = std.text.ascii_lower_str(std.text.trim(parts[i]))
+        if h.is_empty() { continue }
+        if eng.find_by_hash(h) is .Some(idx) {
+            let tid = eng.torrents[idx].id
+            if !out.contains(tid) {
+                out.push(tid)
+            }
+        }
+    }
+    out
+}
+
+priv fn find_category_idx(cats: Vec<QbitCategory>, name: str) -> Option<u64> {
+    for i in 0..cats.len() {
+        if cats[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_category_save_path(cats: Vec<QbitCategory>, name: str) -> Option<str> {
+    for i in 0..cats.len() {
+        if cats[i].name == name {
+            return .Some(cats[i].save_path.clone())
+        }
+    }
+    .None
+}
+
+priv fn compute_ratio(s: bitblood.engine.TorrentSnapshot) -> f64 {
+    if s.downloaded > 0 {
+        s.uploaded.to_f64() / s.downloaded.to_f64()
+    } else if s.total_size > 0 && s.uploaded > 0 {
+        s.uploaded.to_f64() / s.total_size.to_f64()
+    } else {
+        0.0
+    }
+}
+
+priv fn compute_file_bytes_completed(
+    file_offset: u64,
+    file_length: u64,
+    piece_length: u64,
+    have: bitblood_proto.bitfield.Bitfield,
+) -> u64 {
+    if file_length == 0 || piece_length == 0 {
+        return 0
+    }
+    let file_end = file_offset + file_length
+    let first_piece = file_offset / piece_length
+    let last_piece = (file_end - 1) / piece_length
+    let done: u64 = 0
+    let p = first_piece
+    while p <= last_piece {
+        if have.has(p) {
+            let p_start = p * piece_length
+            let p_end = p_start + piece_length
+            let ov_start = if file_offset > p_start { file_offset } else { p_start }
+            let ov_end = if file_end < p_end { file_end } else { p_end }
+            if ov_end > ov_start {
+                done += (ov_end - ov_start)
+            }
+        }
+        p += 1
+    }
+    done
+}
+
+priv fn build_magnet_uri(hash_hex: str, name: str, trackers: Vec<str>) -> str {
+    let out = "magnet:?xt=urn:btih:${hash_hex}"
+    if !name.is_empty() {
+        out.push("&dn=")
+        std.enc.push_percent(mut out, name, std.enc.PercentSet.Component)
+    }
+    for i in 0..trackers.len() {
+        if !trackers[i].is_empty() {
+            out.push("&tr=")
+            std.enc.push_percent(mut out, trackers[i], std.enc.PercentSet.Component)
+        }
+    }
+    out
+}
+
+priv fn text_ok(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone())
+        .with_header("Content-Type", "text/plain; charset=utf-8")
+}
+
+priv fn json_ok(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn split_csv_trimmed(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    let parts = std.text.split(raw, ",")
+    for i in 0..parts.len() {
+        let s = std.text.trim(parts[i])
+        if !s.is_empty() && !out.contains(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn split_lines_trimmed(raw: str) -> Vec<str> {
+    let norm = std.text.replace(raw, "\r\n", "\n")
+    let norm2 = std.text.replace(norm, "\r", "\n")
+    let parts = std.text.split(norm2, "\n")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let s = std.text.trim(parts[i])
+        if !s.is_empty() {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn join_csv_space(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(xs[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_fixed_2(val_x100: u64) -> str {
+    let whole = val_x100 / 100
+    let frac = val_x100 % 100
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 || start + nlen > hlen {
+        return .None
+    }
+    let last = hlen - nlen
+    let i = start
+    while i <= last {
+        if haystack[i] == needle[0] {
+            let ok = true
+            for j in 1..nlen {
+                if haystack[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || end > s.len() {
+        return ""
+    }
+    let bs = std.bytes.of_str(s)
+    try {
+        std.text.from_utf8_slice(bs[start..end])?
+    } catch {
+        _ => "",
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> i64 {
+    let al = a.len()
+    let bl = b.len()
+    let min_l = if al < bl { al } else { bl }
+    for i in 0..min_l {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1 }
+        if ab > bb { return 1 }
+    }
+    if al < bl { -1 } else if al > bl { 1 } else { 0 }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i64 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> i64 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> i64 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn j_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(x) { x.as_i64() } else { .None }
+}
+
+priv fn j_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+priv fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}

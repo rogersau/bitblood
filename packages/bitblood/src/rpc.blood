@@ -9,6 +9,30 @@ pub const ROUTE_RPC_GET: u32 = 6u32
 pub const ROUTE_WEB_ASSET: u32 = 7u32
 pub const ROUTE_METRICS: u32 = 8u32
 pub const ROUTE_EVENTS: u32 = 9u32
+pub const ROUTE_QBIT_GET: u32 = 10u32
+pub const ROUTE_QBIT_POST: u32 = 11u32
+pub const ROUTE_STREAM_GET: u32 = 12u32
+pub const ROUTE_STREAM_HEAD: u32 = 13u32
+pub const ROUTE_STREAM_ROOT_GET: u32 = 14u32
+pub const ROUTE_STREAM_ROOT_HEAD: u32 = 15u32
+pub const ROUTE_API_TORRENT_CREATE: u32 = 20u32
+pub const ROUTE_API_TORRENT_CREATE_ROOT: u32 = 21u32
+pub const ROUTE_API_SEARCH: u32 = 22u32
+pub const ROUTE_API_SEARCH_ROOT: u32 = 23u32
+pub const ROUTE_API_INDEXERS_GET: u32 = 24u32
+pub const ROUTE_API_INDEXERS_POST: u32 = 25u32
+pub const ROUTE_API_INDEXERS_DELETE: u32 = 26u32
+pub const ROUTE_API_INDEXERS_ROOT_GET: u32 = 27u32
+pub const ROUTE_API_INDEXERS_ROOT_POST: u32 = 28u32
+pub const ROUTE_API_INDEXERS_ROOT_DELETE: u32 = 29u32
+pub const ROUTE_API_RSS_GET: u32 = 30u32
+pub const ROUTE_API_RSS_POST: u32 = 31u32
+pub const ROUTE_API_RSS_DELETE: u32 = 32u32
+pub const ROUTE_API_RSS_POLL: u32 = 33u32
+pub const ROUTE_API_RSS_ROOT_GET: u32 = 34u32
+pub const ROUTE_API_RSS_ROOT_POST: u32 = 35u32
+pub const ROUTE_API_RSS_ROOT_DELETE: u32 = 36u32
+pub const ROUTE_API_RSS_ROOT_POLL: u32 = 37u32
 
 /// Maximum `.torrent` file size accepted from HTTP/HTTPS URLs or local files (10 MiB).
 pub const MAX_TORRENT_BYTES: u64 = 10485760
@@ -59,6 +83,7 @@ priv struct RpcPeerInfo {
     pub address: str,
     pub port: u16,
     pub is_inbound: bool,
+    pub is_encrypted: bool,
     pub am_choking: bool,
     pub peer_choking: bool,
     pub am_interested: bool,
@@ -80,77 +105,251 @@ priv struct RpcTorrentView {
     pub prefs: TorrentRpcPrefs,
 }
 
-/// Service layer providing Transmission JSON-RPC v17 + built-in Web UI over `http.App`.
+priv fn register_rpc_routes(
+    mut b: http.RouterBuilder,
+    base: str,
+) fails { http.RouteConflict } {
+    let web_root = "${base}web"
+    let web_slash = "${base}web/"
+    let web_asset = "${base}web/*path"
+    let events_path = "${base}events"
+    let rpc_path = "${base}rpc"
+    let stream_path = "${base}stream/{id}/{fileIndex}"
+    let create_path = "${base}api/torrent/create"
+    let search_path = "${base}api/search"
+    let indexers_path = "${base}api/indexers"
+    let rss_path = "${base}api/rss"
+    let rss_poll_path = "${base}api/rss/poll"
+
+    b.add(http.Method.Get, "/", ROUTE_INDEX)?
+    b.add(http.Method.Get, web_root, ROUTE_WEB_ROOT)?
+    b.add(http.Method.Get, web_slash, ROUTE_WEB_SLASH)?
+    b.add(http.Method.Get, web_asset, ROUTE_WEB_ASSET)?
+    b.add(http.Method.Get, events_path, ROUTE_EVENTS)?
+    b.add(http.Method.Get, "/metrics", ROUTE_METRICS)?
+    b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+    b.add(http.Method.Post, rpc_path, ROUTE_RPC_POST)?
+    b.add(http.Method.Get, rpc_path, ROUTE_RPC_GET)?
+
+    // qBittorrent Web API v2 shim
+    b.add(http.Method.Get, "/api/v2/*path", ROUTE_QBIT_GET)?
+    b.add(http.Method.Post, "/api/v2/*path", ROUTE_QBIT_POST)?
+
+    // Inline HTTP Range media streaming
+    b.add(http.Method.Get, stream_path, ROUTE_STREAM_GET)?
+    b.add(http.Method.Head, stream_path, ROUTE_STREAM_HEAD)?
+
+    // Web UI v2.5 REST endpoints under `<rpc-url>api/...`
+    b.add(http.Method.Post, create_path, ROUTE_API_TORRENT_CREATE)?
+    b.add(http.Method.Get, search_path, ROUTE_API_SEARCH)?
+    b.add(http.Method.Get, indexers_path, ROUTE_API_INDEXERS_GET)?
+    b.add(http.Method.Post, indexers_path, ROUTE_API_INDEXERS_POST)?
+    b.add(http.Method.Delete, indexers_path, ROUTE_API_INDEXERS_DELETE)?
+    b.add(http.Method.Get, rss_path, ROUTE_API_RSS_GET)?
+    b.add(http.Method.Post, rss_path, ROUTE_API_RSS_POST)?
+    b.add(http.Method.Delete, rss_path, ROUTE_API_RSS_DELETE)?
+    b.add(http.Method.Post, rss_poll_path, ROUTE_API_RSS_POLL)?
+
+    // Also mount root-level `/stream/...` and `/api/...` when `rpc-url` is non-root (e.g. `/transmission/`).
+    if base != "/" {
+        b.add(http.Method.Get, "/stream/{id}/{fileIndex}", ROUTE_STREAM_ROOT_GET)?
+        b.add(http.Method.Head, "/stream/{id}/{fileIndex}", ROUTE_STREAM_ROOT_HEAD)?
+        b.add(http.Method.Post, "/api/torrent/create", ROUTE_API_TORRENT_CREATE_ROOT)?
+        b.add(http.Method.Get, "/api/search", ROUTE_API_SEARCH_ROOT)?
+        b.add(http.Method.Get, "/api/indexers", ROUTE_API_INDEXERS_ROOT_GET)?
+        b.add(http.Method.Post, "/api/indexers", ROUTE_API_INDEXERS_ROOT_POST)?
+        b.add(http.Method.Delete, "/api/indexers", ROUTE_API_INDEXERS_ROOT_DELETE)?
+        b.add(http.Method.Get, "/api/rss", ROUTE_API_RSS_ROOT_GET)?
+        b.add(http.Method.Post, "/api/rss", ROUTE_API_RSS_ROOT_POST)?
+        b.add(http.Method.Delete, "/api/rss", ROUTE_API_RSS_ROOT_DELETE)?
+        b.add(http.Method.Post, "/api/rss/poll", ROUTE_API_RSS_ROOT_POLL)?
+    }
+}
+
+priv fn clone_qbit_store(
+    src: bitblood.qbit_api.QbitSessionStore,
+) -> bitblood.qbit_api.QbitSessionStore {
+    let sessions: Vec<bitblood.qbit_api.QbitSession> = Vec.with_capacity(src.sessions.len())
+    for i in 0..src.sessions.len() {
+        let s = src.sessions[i]
+        sessions.push(bitblood.qbit_api.QbitSession {
+            sid: s.sid.clone(),
+            username: s.username.clone(),
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+        })
+    }
+    let categories: Vec<bitblood.qbit_api.QbitCategory> = Vec.with_capacity(src.categories.len())
+    for i in 0..src.categories.len() {
+        let c = src.categories[i]
+        categories.push(bitblood.qbit_api.QbitCategory {
+            name: c.name.clone(),
+            save_path: c.save_path.clone(),
+        })
+    }
+    bitblood.qbit_api.QbitSessionStore {
+        sessions: move sessions,
+        categories: move categories,
+        tags: src.tags.clone(),
+        torrent_categories: src.torrent_categories.clone(),
+        rid_counter: src.rid_counter,
+        loaded_from_disk: src.loaded_from_disk,
+    }
+}
+
+priv fn handle_qbit_via_engine_store(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    req: http.Request,
+) -> http.Response
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let snap = std.sync.Shared.with_mutex(engine) { eng => clone_qbit_store(eng.qbit_store) }
+    let tmp_qs = std.sync.Shared.new_mutex(move snap)
+    defer std.sync.Shared.release_mutex(move tmp_qs)
+    let resp = bitblood.qbit_api.handle_qbit_http(engine, tmp_qs, req)
+    let updated = std.sync.Shared.with_mutex(tmp_qs) { qs => clone_qbit_store(qs) }
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        eng.qbit_store = move updated
+    }
+    resp
+}
+
+priv fn dispatch_rpc_common_route(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    req: http.Request,
+) -> http.Response
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    let rid = req.route_id()
+    if rid == ROUTE_HEALTH {
+        return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.0\"}")
+            .with_header("Content-Type", "application/json")
+    }
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+
+    if rid == ROUTE_STREAM_GET
+        || rid == ROUTE_STREAM_HEAD
+        || rid == ROUTE_STREAM_ROOT_GET
+        || rid == ROUTE_STREAM_ROOT_HEAD
+    {
+        return handle_stream_route(engine, cfg, req)
+    }
+
+    if rid == ROUTE_API_TORRENT_CREATE || rid == ROUTE_API_TORRENT_CREATE_ROOT {
+        return handle_api_torrent_create(engine, cfg, req)
+    }
+    if rid == ROUTE_API_SEARCH || rid == ROUTE_API_SEARCH_ROOT {
+        return handle_api_search(cfg, req)
+    }
+    if rid == ROUTE_API_INDEXERS_GET
+        || rid == ROUTE_API_INDEXERS_POST
+        || rid == ROUTE_API_INDEXERS_DELETE
+        || rid == ROUTE_API_INDEXERS_ROOT_GET
+        || rid == ROUTE_API_INDEXERS_ROOT_POST
+        || rid == ROUTE_API_INDEXERS_ROOT_DELETE
+    {
+        return handle_api_indexers(engine, cfg, req)
+    }
+    if rid == ROUTE_API_RSS_GET
+        || rid == ROUTE_API_RSS_POST
+        || rid == ROUTE_API_RSS_DELETE
+        || rid == ROUTE_API_RSS_ROOT_GET
+        || rid == ROUTE_API_RSS_ROOT_POST
+        || rid == ROUTE_API_RSS_ROOT_DELETE
+    {
+        return handle_api_rss(engine, cfg, req)
+    }
+    if rid == ROUTE_API_RSS_POLL || rid == ROUTE_API_RSS_ROOT_POLL {
+        return handle_api_rss_poll(engine, cfg, req)
+    }
+
+    if rid == ROUTE_METRICS {
+        if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
+            return err_resp
+        }
+        let body = render_prometheus_metrics(engine)
+        return http.Response.text(200u16, body)
+            .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+    }
+    if rid == ROUTE_EVENTS {
+        return handle_events(engine, req)
+    }
+    if rid == ROUTE_INDEX || rid == ROUTE_WEB_ROOT || rid == ROUTE_WEB_SLASH {
+        if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
+            return err_resp
+        }
+        if !cfg.web_home.is_empty() {
+            return serve_web_home_file(cfg.web_home, "")
+        }
+        let html = if normalize_rpc_url(cfg.rpc_url) == "/transmission/" {
+            bitblood.webui.index_html()
+        } else {
+            bitblood.webui.index_html_for(cfg.rpc_url)
+        }
+        return http.Response.text(200u16, html)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+    }
+    if rid == ROUTE_WEB_ASSET {
+        if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
+            return err_resp
+        }
+        if cfg.web_home.is_empty() {
+            return http.Response.text(404u16, "Not Found")
+        }
+        let rel = req.param(0) ?? ""
+        return serve_web_home_file(cfg.web_home, rel)
+    }
+    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
+        return handle_transmission_rpc(engine, req)
+    }
+    http.Response.text(404u16, "Not Found")
+}
+
+/// Service layer providing Transmission JSON-RPC v17/v18, qBittorrent API v2, HTTP Range
+/// streaming, Web UI v2.5 REST endpoints, Prometheus metrics, and SSE events over `http.App`.
 pub layer RpcApp(engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>): http.App
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let base = std.sync.Shared.with_mutex(engine) { eng =>
             normalize_rpc_url(eng.config.rpc_url)
         }
-        let web_root = "${base}web"
-        let web_slash = "${base}web/"
-        let web_asset = "${base}web/*path"
-        let events_path = "${base}events"
-        let rpc_path = "${base}rpc"
-
-        b.add(http.Method.Get, "/", ROUTE_INDEX)?
-        b.add(http.Method.Get, web_root, ROUTE_WEB_ROOT)?
-        b.add(http.Method.Get, web_slash, ROUTE_WEB_SLASH)?
-        b.add(http.Method.Get, web_asset, ROUTE_WEB_ASSET)?
-        b.add(http.Method.Get, events_path, ROUTE_EVENTS)?
-        b.add(http.Method.Get, "/metrics", ROUTE_METRICS)?
-        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
-        b.add(http.Method.Post, rpc_path, ROUTE_RPC_POST)?
-        b.add(http.Method.Get, rpc_path, ROUTE_RPC_GET)?
+        register_rpc_routes(mut b, base)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let rid = req.route_id()
-        if rid == ROUTE_HEALTH {
-            return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.0\"}")
-                .with_header("Content-Type", "application/json")
-        }
-        let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-        if rid == ROUTE_METRICS {
-            if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-                return err_resp
-            }
-            let body = render_prometheus_metrics(engine)
-            return http.Response.text(200u16, body)
-                .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-        }
-        if rid == ROUTE_EVENTS {
-            return handle_events(engine, req)
-        }
-        if rid == ROUTE_INDEX || rid == ROUTE_WEB_ROOT || rid == ROUTE_WEB_SLASH {
-            if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-                return err_resp
-            }
-            if !cfg.web_home.is_empty() {
-                return serve_web_home_file(cfg.web_home, "")
-            }
-            let html = if normalize_rpc_url(cfg.rpc_url) == "/transmission/" {
-                bitblood.webui.index_html()
-            } else {
-                bitblood.webui.index_html_for(cfg.rpc_url)
-            }
-            return http.Response.text(200u16, html)
-                .with_header("Content-Type", "text/html; charset=utf-8")
-        }
-        if rid == ROUTE_WEB_ASSET {
-            if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-                return err_resp
-            }
-            if cfg.web_home.is_empty() {
+        if rid == ROUTE_QBIT_GET || rid == ROUTE_QBIT_POST {
+            let enabled = std.sync.Shared.with_mutex(engine) { eng => eng.config.qbit_api_enabled }
+            if !enabled {
                 return http.Response.text(404u16, "Not Found")
             }
-            let rel = req.param(0) ?? ""
-            return serve_web_home_file(cfg.web_home, rel)
+            return handle_qbit_via_engine_store(engine, req)
         }
-        if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
-            return handle_transmission_rpc(engine, req)
+        dispatch_rpc_common_route(engine, req)
+    }
+}
+
+/// Service layer identical to `RpcApp` backed by a dedicated shared `QbitSessionStore` mutex.
+pub layer RpcAppWithSessions(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    qbit_sessions: std.sync.Shared<std.sync.Mutex<bitblood.qbit_api.QbitSessionStore>>,
+): http.App
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let base = std.sync.Shared.with_mutex(engine) { eng =>
+            normalize_rpc_url(eng.config.rpc_url)
         }
-        http.Response.text(404u16, "Not Found")
+        register_rpc_routes(mut b, base)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_QBIT_GET || rid == ROUTE_QBIT_POST {
+            let enabled = std.sync.Shared.with_mutex(engine) { eng => eng.config.qbit_api_enabled }
+            if !enabled {
+                return http.Response.text(404u16, "Not Found")
+            }
+            return bitblood.qbit_api.handle_qbit_http(engine, qbit_sessions, req)
+        }
+        dispatch_rpc_common_route(engine, req)
     }
 }
 
@@ -182,17 +381,20 @@ pub fn normalize_rpc_url(raw: str) -> str {
     }
 }
 
-/// Check Host whitelist (DNS rebinding), IP whitelist, and HTTP Basic Auth.
-/// Returns `Some(Response)` when a check rejects the request, or `None` when allowed.
-pub fn check_request_security(
+/// Check Host whitelist (DNS rebinding), IP whitelist, and authentication (either multi-user
+/// `bitblood.auth.AuthStore` RBAC when `cfg.multi_user_enabled == true`, or single-user HTTP Basic
+/// Auth when `cfg.rpc_authentication_required == true`).
+/// Returns `.Ok(.Some(role))` when authenticated in multi-user mode, `.Ok(.None)` when allowed
+/// in single-user/unauthenticated mode, or `.Err(Response)` when rejected.
+pub fn check_request_security_with_role(
     cfg: bitblood.config.DaemonConfig,
     req: http.Request,
     peer_ip: Option<str>,
-) -> Option<http.Response> {
+) -> Result<Option<bitblood.auth.UserRole>, http.Response> needs { std.sys.Fs } {
     if cfg.rpc_host_whitelist_enabled {
         let host_hdr = req.header("host") ?? (req.header("Host") ?? "")
         if !is_host_allowed(host_hdr, cfg) {
-            return .Some(
+            return .Err(
                 http.Response.text(
                     421u16,
                     "<h1>421: Misdirected Request</h1><p>Host header rejected by rpc-host-whitelist</p>",
@@ -205,7 +407,7 @@ pub fn check_request_security(
     if cfg.rpc_whitelist_enabled {
         if peer_ip is .Some(ip) {
             if !is_ip_allowed(ip, cfg.rpc_whitelist) {
-                return .Some(
+                return .Err(
                     http.Response.text(
                         403u16,
                         "<h1>403: Forbidden</h1><p>Client IP not allowed by rpc-whitelist</p>",
@@ -216,10 +418,31 @@ pub fn check_request_security(
         }
     }
 
+    if cfg.multi_user_enabled {
+        let store = bitblood.auth.load_auth_store(cfg.config_dir)
+        let auth_res = store.authenticate_request(
+            req,
+            cfg.trusted_proxy_auth_enabled,
+            cfg.trusted_proxy_user_header,
+        )
+        return match auth_res {
+            bitblood.auth.AuthResult.Authenticated { role, .. } => .Ok(.Some(role)),
+            bitblood.auth.AuthResult.Forbidden { reason } => .Err(
+                http.Response.text(403u16, "{\"error\":${json_quote(reason)}}")
+                    .with_header("Content-Type", "application/json; charset=utf-8"),
+            ),
+            bitblood.auth.AuthResult.Unauthenticated { .. } => .Err(
+                http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
+                    .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
+                    .with_header("Content-Type", "text/html; charset=utf-8"),
+            ),
+        }
+    }
+
     if cfg.rpc_authentication_required {
         let auth_hdr = req.header("authorization") ?? (req.header("Authorization") ?? "")
         if !check_basic_auth(auth_hdr, cfg) {
-            return .Some(
+            return .Err(
                 http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
                     .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
                     .with_header("Content-Type", "text/html; charset=utf-8"),
@@ -227,7 +450,150 @@ pub fn check_request_security(
         }
     }
 
+    .Ok(.None)
+}
+
+/// Check Host whitelist (DNS rebinding), IP whitelist, and authentication (single-user or multi-user).
+/// Returns `Some(Response)` when a check rejects the request, or `None` when allowed.
+pub fn check_request_security(
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+    peer_ip: Option<str>,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    match check_request_security_with_role(cfg, req, peer_ip) {
+        .Ok(_) => .None,
+        .Err(resp) => .Some(resp),
+    }
+}
+
+priv fn check_role_action(
+    role_opt: Option<bitblood.auth.UserRole>,
+    action: bitblood.auth.AuthAction,
+) -> Option<http.Response> {
+    if role_opt is .Some(role) {
+        if !bitblood.auth.role_allows(role, action) {
+            return .Some(
+                http.Response.text(403u16, "{\"error\":\"forbidden: insufficient role permissions\"}")
+                    .with_header("Content-Type", "application/json; charset=utf-8"),
+            )
+        }
+    }
     .None
+}
+
+priv fn required_action_for_rpc_call(method_raw: str, params_val: std.json.Value) -> bitblood.auth.AuthAction {
+    let m = bitblood.jsonrpc2.translate_method_to_v17(method_raw)
+    if m == "session-get"
+        || m == "session-stats"
+        || m == "free-space"
+        || m == "port-test"
+        || m == "torrent-get"
+        || m == "group-get"
+    {
+        return bitblood.auth.AuthAction.Read
+    }
+    if m == "session-set"
+        || m == "session-close"
+        || m == "blocklist-update"
+        || m == "group-set"
+    {
+        return bitblood.auth.AuthAction.AdminConfig
+    }
+    if m == "torrent-remove" {
+        let del_kebab = get_bool(params_val, "delete-local-data") ?? false
+        let del_snake = get_bool(params_val, "delete_local_data") ?? false
+        if del_kebab || del_snake {
+            return bitblood.auth.AuthAction.DeleteData
+        }
+        return bitblood.auth.AuthAction.WriteTorrents
+    }
+    if m == "torrent-add"
+        || m == "torrent-start"
+        || m == "torrent-start-now"
+        || m == "torrent-stop"
+        || m == "torrent-verify"
+        || m == "torrent-reannounce"
+        || m == "torrent-set"
+        || m == "torrent-set-location"
+        || m == "torrent-rename-path"
+        || m == "queue-move-top"
+        || m == "queue-move-up"
+        || m == "queue-move-down"
+        || m == "queue-move-bottom"
+    {
+        return bitblood.auth.AuthAction.WriteTorrents
+    }
+    bitblood.auth.AuthAction.AdminConfig
+}
+
+priv fn check_rpc_obj_rbac(
+    obj: std.json.Value,
+    role: bitblood.auth.UserRole,
+) -> bool {
+    let method = if obj.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method.is_empty() {
+        return true
+    }
+    let params = if obj.get_view("params") is .Some(p) {
+        p.to_owned()
+    } else if obj.get_view("arguments") is .Some(a) {
+        a.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+    let action = required_action_for_rpc_call(method, params)
+    bitblood.auth.role_allows(role, action)
+}
+
+priv fn check_rpc_body_rbac(
+    body_str: str,
+    role: bitblood.auth.UserRole,
+) -> bool {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(body_str)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return true
+    }
+    if root.is_array() {
+        for i in 0..root.len() {
+            if root.at_view(i) is .Some(item) {
+                if item.is_object() && !check_rpc_obj_rbac(item.to_owned(), role) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if root.is_object() {
+        return check_rpc_obj_rbac(root, role)
+    }
+    true
+}
+
+priv fn check_rest_csrf_or_api_auth(
+    req: http.Request,
+    expected_sid: str,
+) -> Option<http.Response> {
+    let got_sid = req.header("x-transmission-session-id") ?? (req.header("X-Transmission-Session-Id") ?? "")
+    if !expected_sid.is_empty() && got_sid == expected_sid {
+        return .None
+    }
+    let api_key = req.header("x-api-key") ?? (req.header("X-Api-Key") ?? "")
+    if !std.text.trim(api_key).is_empty() {
+        return .None
+    }
+    let auth_hdr = req.header("authorization") ?? (req.header("Authorization") ?? "")
+    if !std.text.trim(auth_hdr).is_empty() {
+        return .None
+    }
+    .Some(
+        http.Response.text(409u16, "{\"error\":\"missing or invalid X-Transmission-Session-Id\"}")
+            .with_header("X-Transmission-Session-Id", expected_sid)
+            .with_header("Content-Type", "application/json; charset=utf-8"),
+    )
 }
 
 /// Extract the client socket IP from `http.Request` when available.
@@ -394,8 +760,9 @@ pub fn handle_transmission_rpc(
         (eng.config.clone(), eng.session_id.clone())
     }
 
-    if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-        return err_resp
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
     }
 
     // Transmission CSRF protection: require exact X-Transmission-Session-Id header.
@@ -412,21 +779,19 @@ pub fn handle_transmission_rpc(
         _ => return rpc_error_response("invalid UTF-8 body", .None),
     }
 
-    let root = try {
-        std.json.decode<std.json.Value>(body_str)?
-    } catch {
-        _ => return rpc_error_response("invalid JSON body", .None),
+    if role_opt is .Some(role) {
+        if !check_rpc_body_rbac(body_str, role) {
+            return http.Response.text(403u16, "{\"error\":\"forbidden: insufficient role permissions\",\"result\":\"forbidden\"}")
+                .with_header("Content-Type", "application/json; charset=utf-8")
+                .with_header("X-Transmission-Session-Id", expected_sid)
+        }
     }
 
-    let method = if root.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
-    let tag_opt: Option<i64> = if root.get_view("tag") is .Some(t) { t.as_i64() } else { .None }
-    let args_val = if root.get_view("arguments") is .Some(a) {
-        a.to_owned()
-    } else {
-        std.json.decode<std.json.Value>("{}") ?? std.json.Value.Null
+    let resp_json = bitblood.jsonrpc2.dispatch_rpc_body(engine, body_str)
+    if resp_json.is_empty() {
+        return http.Response.empty(204u16)
+            .with_header("X-Transmission-Session-Id", expected_sid)
     }
-
-    let resp_json = dispatch_rpc(engine, method, args_val, tag_opt)
     http.Response.text(200u16, resp_json)
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("X-Transmission-Session-Id", expected_sid)
@@ -512,6 +877,9 @@ pub fn dispatch_rpc(
     }
     if method == "queue-move-top" || method == "queue-move-up" || method == "queue-move-down" || method == "queue-move-bottom" {
         return handle_queue_move(engine, method, args, tag_opt)
+    }
+    if method == "blocklist-update" {
+        return handle_blocklist_update(engine, tag_opt)
     }
 
     rpc_error_json("method name not recognized: ${method}", tag_opt)
@@ -932,7 +1300,9 @@ priv fn handle_session_get(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     tag_opt: Option<i64>,
 ) -> str {
-    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let (cfg, blocklist_sz) = std.sync.Shared.with_mutex(engine) { eng =>
+        (eng.config.clone(), eng.blocklist_size())
+    }
     let ratio = cfg.seed_ratio_limit_x100.to_f64() / 100.0
     let out = std.bytes.Bytes.new()
     out.push_str("{")
@@ -946,6 +1316,20 @@ priv fn handle_session_get(
     out.push_str("\"lpd-enabled\":${json_bool_str(cfg.lpd_enabled)},")
     out.push_str("\"port-forwarding-enabled\":${json_bool_str(cfg.port_forwarding_enabled)},")
     out.push_str("\"encryption\":${json_quote(cfg.encryption)},")
+    out.push_str("\"bind-interface\":${json_quote(cfg.bind_interface)},")
+    out.push_str("\"socks5-enabled\":${json_bool_str(cfg.socks5_enabled)},")
+    out.push_str("\"socks5-host\":${json_quote(cfg.socks5_host)},")
+    out.push_str("\"socks5-port\":${cfg.socks5_port},")
+    out.push_str("\"socks5-username\":${json_quote(cfg.socks5_username)},")
+    out.push_str("\"socks5-password\":\"\",")
+    out.push_str("\"blocklist-enabled\":${json_bool_str(cfg.blocklist_enabled)},")
+    out.push_str("\"blocklist-url\":${json_quote(cfg.blocklist_url)},")
+    out.push_str("\"blocklist-size\":${blocklist_sz},")
+    out.push_str("\"streaming-enabled\":${json_bool_str(cfg.streaming_enabled)},")
+    out.push_str("\"qbit-api-enabled\":${json_bool_str(cfg.qbit_api_enabled)},")
+    out.push_str("\"multi-user-enabled\":${json_bool_str(cfg.multi_user_enabled)},")
+    out.push_str("\"trusted-proxy-auth-enabled\":${json_bool_str(cfg.trusted_proxy_auth_enabled)},")
+    out.push_str("\"trusted-proxy-user-header\":${json_quote(cfg.trusted_proxy_user_header)},")
     out.push_str("\"utp-enabled\":false,")
     out.push_str("\"peer-port\":${cfg.peer_port},")
     out.push_str("\"peer-limit-global\":${cfg.peer_limit_global},")
@@ -980,6 +1364,37 @@ priv fn handle_session_get(
     wrap_rpc_ok(out.to_str() ?? "{}", tag_opt)
 }
 
+priv fn handle_blocklist_update(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    tag_opt: Option<i64>,
+) -> str needs { std.sys.Fs, http.Client } {
+    let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let cache_path = if !cfg.config_dir.is_empty() {
+        std.path.join(cfg.config_dir, "blocklist.cache")
+    } else {
+        ""
+    }
+    let url = std.text.trim(cfg.blocklist_url)
+    let bl = if !url.is_empty() {
+        match try bitblood.blocklist.fetch_blocklist_url(
+            url,
+            cache_path,
+            bitblood.blocklist.DEFAULT_BLOCKLIST_TIMEOUT_MS,
+            bitblood.blocklist.MAX_BLOCKLIST_BYTES,
+        ) {
+            .Ok(list) => list,
+            .Err(err) => return rpc_error_json(err.describe(), tag_opt),
+        }
+    } else {
+        bitblood.blocklist.load_blocklist_file_or_empty(cache_path)
+    }
+    let count = bl.entry_count()
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        eng.set_blocklist(move bl)
+    }
+    wrap_rpc_ok("{\"blocklist-size\":${count}}", tag_opt)
+}
+
 priv fn handle_session_set(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
@@ -1006,6 +1421,32 @@ priv fn handle_session_set(
             if (!low.starts_with("http://") && !low.starts_with("https://")) || has_ctl_bytes(v) {
                 return rpc_error_json("invalid webhook-url", tag_opt)
             }
+        }
+    }
+    if get_str(args, "bind-interface") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() && !bitblood.netbind.is_valid_interface_name(trimmed) {
+            return rpc_error_json("invalid bind-interface name", tag_opt)
+        }
+    }
+    if get_u64(args, "socks5-port") is .Some(v) {
+        if v == 0 || v > 65535 {
+            return rpc_error_json("invalid socks5-port (must be 1..65535)", tag_opt)
+        }
+    }
+    if get_str(args, "blocklist-url") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() {
+            let low = std.text.ascii_lower_str(trimmed)
+            if (!low.starts_with("http://") && !low.starts_with("https://")) || has_ctl_bytes(trimmed) {
+                return rpc_error_json("invalid blocklist-url", tag_opt)
+            }
+        }
+    }
+    if get_str(args, "trusted-proxy-user-header") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() && (has_ctl_bytes(trimmed) || trimmed.contains(" ") || trimmed.contains(":")) {
+            return rpc_error_json("invalid trusted-proxy-user-header", tag_opt)
         }
     }
     if get_u64(args, "alt-speed-time-begin") is .Some(v) {
@@ -1043,6 +1484,25 @@ priv fn handle_session_set(
         if get_bool(args, "lpd-enabled") is .Some(v) { eng.config.lpd_enabled = v }
         if get_bool(args, "port-forwarding-enabled") is .Some(v) { eng.config.port_forwarding_enabled = v }
         if normalized_enc_opt is .Some(enc) { eng.config.encryption = enc }
+        if get_str(args, "bind-interface") is .Some(v) { eng.config.bind_interface = std.text.trim(v) }
+        if get_bool(args, "socks5-enabled") is .Some(v) { eng.config.socks5_enabled = v }
+        if get_str(args, "socks5-host") is .Some(v) { eng.config.socks5_host = std.text.trim(v) }
+        if get_u64(args, "socks5-port") is .Some(v) { eng.config.socks5_port = v.to_u16() }
+        if get_str(args, "socks5-username") is .Some(v) { eng.config.socks5_username = v }
+        if get_str(args, "socks5-password") is .Some(v) {
+            // Preserve existing SOCKS5 password when an empty string is submitted (masked UI field).
+            if !v.is_empty() { eng.config.socks5_password = v }
+        }
+        if get_bool(args, "blocklist-enabled") is .Some(v) { eng.config.blocklist_enabled = v }
+        if get_str(args, "blocklist-url") is .Some(v) { eng.config.blocklist_url = std.text.trim(v) }
+        if get_bool(args, "streaming-enabled") is .Some(v) { eng.config.streaming_enabled = v }
+        if get_bool(args, "qbit-api-enabled") is .Some(v) { eng.config.qbit_api_enabled = v }
+        if get_bool(args, "multi-user-enabled") is .Some(v) { eng.config.multi_user_enabled = v }
+        if get_bool(args, "trusted-proxy-auth-enabled") is .Some(v) { eng.config.trusted_proxy_auth_enabled = v }
+        if get_str(args, "trusted-proxy-user-header") is .Some(v) {
+            let trimmed = std.text.trim(v)
+            if !trimmed.is_empty() { eng.config.trusted_proxy_user_header = trimmed }
+        }
         if get_u64(args, "peer-port") is .Some(v) {
             if v <= 65535 { eng.config.peer_port = v.to_u16() }
         }
@@ -1245,6 +1705,7 @@ priv fn handle_torrent_get(
                     address: ps.addr.to_ip_string(),
                     port: ps.addr.port,
                     is_inbound: ps.is_inbound,
+                    is_encrypted: ps.is_encrypted,
                     am_choking: ps.am_choking,
                     peer_choking: ps.peer_choking,
                     am_interested: ps.am_interested,
@@ -1975,7 +2436,7 @@ priv fn encode_peers_json(peers: Vec<RpcPeerInfo>) -> str {
         out.push_str("\"peerIsInterested\":${json_bool_str(p.peer_interested)},")
         out.push_str("\"isDownloadingFrom\":${json_bool_str(p.is_downloading_from)},")
         out.push_str("\"isUploadingTo\":${json_bool_str(p.is_uploading_to)},")
-        out.push_str("\"isEncrypted\":false,")
+        out.push_str("\"isEncrypted\":${json_bool_str(p.is_encrypted)},")
         out.push_str("\"isIncoming\":${json_bool_str(p.is_inbound)},")
         out.push_str("\"isUTP\":false,")
         out.push_str("\"progress\":0.0,")
@@ -2745,4 +3206,438 @@ priv fn json_quote(s: str) -> str {
 
 priv fn json_bool_str(b: bool) -> str {
     if b { "true" } else { "false" }
+}
+
+// ============================================================================
+// P2 Streaming & Web UI v2.5 REST Endpoint Handlers
+// ============================================================================
+
+priv fn rest_json_ok(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn rest_json_err(status: u16, msg: str) -> http.Response {
+    http.Response.text(status, "{\"error\":${json_quote(msg)}}")
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn get_query_param(req: http.Request, key: str) -> Option<str> {
+    let q_str = try {
+        std.text.from_utf8_slice(req.query())?
+    } catch {
+        _ => return .None,
+    }
+    if q_str.is_empty() {
+        return .None
+    }
+    let pairs = bitblood.qbit_api.parse_form_urlencoded(q_str)
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            return .Some(pairs[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_stream_route(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    if !cfg.streaming_enabled {
+        return rest_json_err(404u16, "streaming is disabled")
+    }
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+        return err_resp
+    }
+    let id_str = req.param(0) ?? ""
+    let fi_str = req.param(1) ?? ""
+    let tid_opt: Option<i64> = try { .Some(std.num.parse_i64(id_str)?) } catch { _ => .None }
+    let fidx_opt: Option<u64> = try { .Some(std.num.parse_u64(fi_str)?) } catch { _ => .None }
+    let (.Some(tid), .Some(fidx)) = (tid_opt, fidx_opt) else {
+        return rest_json_err(400u16, "invalid torrent id or file index")
+    }
+    bitblood.stream.handle_stream_request(engine, tid, fidx, req)
+}
+
+priv fn handle_api_torrent_create(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if check_role_action(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
+        return err_resp
+    }
+    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+        return err_resp
+    }
+
+    let body_str = try {
+        std.text.from_utf8_slice(req.body_bytes())?
+    } catch {
+        _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+    }
+    let root = try {
+        std.json.decode<std.json.Value>(body_str)?
+    } catch {
+        _ => return rest_json_err(400u16, "invalid JSON body"),
+    }
+    if !root.is_object() {
+        return rest_json_err(400u16, "request body must be a JSON object")
+    }
+
+    let src_raw = std.text.trim(get_str(root, "source_path") ?? "")
+    let out_raw = std.text.trim(get_str(root, "output_path") ?? "")
+    if src_raw.is_empty() || out_raw.is_empty() {
+        return rest_json_err(400u16, "source_path and output_path are required")
+    }
+
+    let allowed_roots: Vec<str> = [
+        cfg.download_dir.clone(),
+        cfg.incomplete_dir.clone(),
+        cfg.watch_dir.clone(),
+    ]
+    let .Some(confined_src) = validate_confined_path(src_raw, allowed_roots) else {
+        return rest_json_err(403u16, "source_path outside allowed directories")
+    }
+    let .Some(confined_out) = validate_confined_path(out_raw, allowed_roots) else {
+        return rest_json_err(403u16, "output_path outside allowed directories")
+    }
+
+    let fmt_str = std.text.ascii_lower_str(std.text.trim(get_str(root, "format") ?? "v1"))
+    let fmt = if fmt_str == "v1" || fmt_str.is_empty() {
+        bitblood_proto.metainfo.TorrentFormat.V1
+    } else if fmt_str == "v2" {
+        bitblood_proto.metainfo.TorrentFormat.V2
+    } else if fmt_str == "hybrid" {
+        bitblood_proto.metainfo.TorrentFormat.Hybrid
+    } else {
+        return rest_json_err(400u16, "invalid format (expected v1, v2, or hybrid)")
+    }
+
+    let piece_size = get_u64(root, "piece_size") ?? (get_u64(root, "piece_length") ?? 0)
+    if piece_size != 0 && (piece_size < 16384 || piece_size > 67108864 || (piece_size & (piece_size - 1)) != 0) {
+        return rest_json_err(400u16, "piece_size must be 0 (auto) or a power of 2 in 16384..67108864")
+    }
+
+    let trackers = get_str_list(root, "trackers") ?? []
+    let web_seeds = get_str_list(root, "webseeds") ?? (get_str_list(root, "web_seeds") ?? [])
+    let comment = get_str(root, "comment") ?? ""
+    let is_private = get_bool(root, "is_private") ?? (get_bool(root, "private") ?? false)
+
+    let opts = bitblood.creator.CreateTorrentOptions {
+        source_path: confined_src,
+        piece_length: piece_size,
+        trackers: move trackers,
+        web_seeds: move web_seeds,
+        comment: comment,
+        created_by: "BitBlood/0.1.0",
+        creation_date: .Some(bitblood.engine.now_unix_secs()),
+        private: is_private,
+        format: fmt,
+    }
+
+    let create_res = try bitblood.creator.create_torrent_file(opts, confined_out)
+    match create_res {
+        .Ok(()) => {
+            let meta_opt: Option<bitblood_proto.metainfo.Metainfo> = try {
+                let raw = std.sys.Fs.read(confined_out)?
+                .Some(bitblood_proto.metainfo.parse_torrent(raw)?)
+            } catch {
+                _ => .None,
+            }
+            if meta_opt is .Some(meta) {
+                let primary_hash = if meta.format == bitblood_proto.metainfo.TorrentFormat.V2 {
+                    meta.info_hash_v2_hex.clone()
+                } else {
+                    meta.info_hash_hex.clone()
+                }
+                let resp_body = "{\"ok\":true,\"output_path\":${json_quote(confined_out)},\"format\":${json_quote(fmt_str)},\"piece_length\":${meta.piece_length},\"piece_count\":${meta.piece_count()},\"info_hash_v1\":${json_quote(meta.info_hash_hex)},\"info_hash_v2\":${json_quote(meta.info_hash_v2_hex)},\"hash\":${json_quote(primary_hash)}}"
+                return rest_json_ok(resp_body)
+            }
+            rest_json_ok("{\"ok\":true,\"output_path\":${json_quote(confined_out)},\"format\":${json_quote(fmt_str)}}")
+        }
+        .Err(err) => rest_json_err(400u16, "failed to create torrent: ${err}"),
+    }
+}
+
+priv fn handle_api_search(
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, http.Client } {
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+        return err_resp
+    }
+    let query = std.text.trim(get_query_param(req, "q") ?? "")
+    let cat = std.text.trim(get_query_param(req, "cat") ?? "")
+    let idx_cfg = bitblood.search.load_indexers_config(cfg.config_dir)
+    let results = bitblood.search.search_all_indexers(
+        idx_cfg,
+        query,
+        cat,
+        bitblood.search.DEFAULT_SEARCH_TIMEOUT_MS,
+    )
+    rest_json_ok(bitblood.search.encode_search_results_json(results))
+}
+
+priv fn handle_api_indexers(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let method = req.method()
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if method == http.Method.Get {
+        if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+            return err_resp
+        }
+        let idx_cfg = bitblood.search.load_indexers_config(cfg.config_dir)
+        return rest_json_ok(idx_cfg.to_json())
+    }
+
+    if check_role_action(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
+        return err_resp
+    }
+    let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
+    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+        return err_resp
+    }
+
+    let idx_cfg = bitblood.search.load_indexers_config(cfg.config_dir)
+    if method == http.Method.Post {
+        let body_str = try {
+            std.text.from_utf8_slice(req.body_bytes())?
+        } catch {
+            _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+        }
+        let root = try {
+            std.json.decode<std.json.Value>(body_str)?
+        } catch {
+            _ => return rest_json_err(400u16, "invalid JSON body"),
+        }
+        if !root.is_object() {
+            return rest_json_err(400u16, "request body must be a JSON object")
+        }
+        let item = bitblood.search.parse_indexer_value(root)
+        let url_trim = std.text.trim(item.url)
+        let url_low = std.text.ascii_lower_str(url_trim)
+        if (!url_low.starts_with("http://") && !url_low.starts_with("https://")) || has_ctl_bytes(url_trim) {
+            return rest_json_err(400u16, "indexer url must be http:// or https://")
+        }
+        item.url = url_trim
+        if std.text.trim(item.id).is_empty() {
+            item.id = "idx-${bitblood.engine.now_unix_ms()}"
+        }
+        if std.text.trim(item.name).is_empty() {
+            item.name = item.id.clone()
+        }
+        idx_cfg.upsert_indexer(item)
+        let save_res = try bitblood.search.save_indexers_config(cfg.config_dir, idx_cfg)
+        if save_res is .Err(err) {
+            return rest_json_err(500u16, err.describe())
+        }
+        return rest_json_ok(idx_cfg.to_json())
+    }
+
+    if method == http.Method.Delete {
+        let id = std.text.trim(get_query_param(req, "id") ?? "")
+        if id.is_empty() && req.body_bytes().len() > 0 {
+            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { _ => .None }
+            if body_opt is .Some(bs) {
+                if (try std.json.decode<std.json.Value>(bs)).ok() is .Some(root) {
+                    id = std.text.trim(get_str(root, "id") ?? "")
+                }
+            }
+        }
+        if id.is_empty() {
+            return rest_json_err(400u16, "missing indexer id")
+        }
+        let _ = idx_cfg.remove_indexer(id)
+        let save_res = try bitblood.search.save_indexers_config(cfg.config_dir, idx_cfg)
+        if save_res is .Err(err) {
+            return rest_json_err(500u16, err.describe())
+        }
+        return rest_json_ok(idx_cfg.to_json())
+    }
+
+    rest_json_err(405u16, "method not allowed")
+}
+
+priv fn handle_api_rss(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let method = req.method()
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if method == http.Method.Get {
+        if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+            return err_resp
+        }
+        let rss_cfg = bitblood.rss.load_rss_config(cfg.config_dir)
+        return rest_json_ok(rss_cfg.to_json())
+    }
+
+    if check_role_action(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
+        return err_resp
+    }
+    let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
+    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+        return err_resp
+    }
+
+    let rss_cfg = bitblood.rss.load_rss_config(cfg.config_dir)
+    if method == http.Method.Post {
+        let body_str = try {
+            std.text.from_utf8_slice(req.body_bytes())?
+        } catch {
+            _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+        }
+        let root = try {
+            std.json.decode<std.json.Value>(body_str)?
+        } catch {
+            _ => return rest_json_err(400u16, "invalid JSON body"),
+        }
+        if !root.is_object() {
+            return rest_json_err(400u16, "request body must be a JSON object")
+        }
+
+        let kind = std.text.ascii_lower_str(std.text.trim(get_str(root, "kind") ?? ""))
+        let is_rule = kind == "rule" || root.get_view("rule").is_some()
+        if is_rule {
+            let rule_val = if root.get_view("rule") is .Some(rv) { rv.to_owned() } else { root }
+            let rule = bitblood.rss.parse_rss_rule_value(rule_val)
+            if std.text.trim(rule.id).is_empty() {
+                rule.id = "rule-${bitblood.engine.now_unix_ms()}"
+            }
+            if std.text.trim(rule.name).is_empty() {
+                return rest_json_err(400u16, "RSS rule name is required")
+            }
+            let dl_trim = std.text.trim(rule.download_dir)
+            if !dl_trim.is_empty() {
+                let allowed_dl: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+                let .Some(confined) = validate_confined_path(dl_trim, allowed_dl) else {
+                    return rest_json_err(403u16, "RSS rule download_dir outside allowed directories")
+                }
+                rule.download_dir = confined
+            }
+            rss_cfg.upsert_rule(rule)
+        } else {
+            let feed_val = if root.get_view("feed") is .Some(fv) { fv.to_owned() } else { root }
+            let feed = bitblood.rss.parse_rss_feed_value(feed_val)
+            let url_trim = std.text.trim(feed.url)
+            let url_low = std.text.ascii_lower_str(url_trim)
+            if (!url_low.starts_with("http://") && !url_low.starts_with("https://")) || has_ctl_bytes(url_trim) {
+                return rest_json_err(400u16, "RSS feed url must be http:// or https://")
+            }
+            feed.url = url_trim
+            if std.text.trim(feed.id).is_empty() {
+                feed.id = "feed-${bitblood.engine.now_unix_ms()}"
+            }
+            if std.text.trim(feed.name).is_empty() {
+                feed.name = feed.id.clone()
+            }
+            rss_cfg.upsert_feed(feed)
+        }
+
+        let save_res = try bitblood.rss.save_rss_config(cfg.config_dir, rss_cfg)
+        if save_res is .Err(err) {
+            return rest_json_err(500u16, err.describe())
+        }
+        return rest_json_ok(rss_cfg.to_json())
+    }
+
+    if method == http.Method.Delete {
+        let kind = std.text.ascii_lower_str(std.text.trim(get_query_param(req, "kind") ?? "feed"))
+        let id = std.text.trim(get_query_param(req, "id") ?? "")
+        if id.is_empty() && req.body_bytes().len() > 0 {
+            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { _ => .None }
+            if body_opt is .Some(bs) {
+                if (try std.json.decode<std.json.Value>(bs)).ok() is .Some(root) {
+                    if get_str(root, "kind") is .Some(k) {
+                        kind = std.text.ascii_lower_str(std.text.trim(k))
+                    }
+                    id = std.text.trim(get_str(root, "id") ?? "")
+                }
+            }
+        }
+        if id.is_empty() {
+            return rest_json_err(400u16, "missing RSS entry id")
+        }
+        if kind == "rule" {
+            let _ = rss_cfg.remove_rule(id)
+        } else {
+            let _ = rss_cfg.remove_feed(id)
+        }
+        let save_res = try bitblood.rss.save_rss_config(cfg.config_dir, rss_cfg)
+        if save_res is .Err(err) {
+            return rest_json_err(500u16, err.describe())
+        }
+        return rest_json_ok(rss_cfg.to_json())
+    }
+
+    rest_json_err(405u16, "method not allowed")
+}
+
+priv fn handle_api_rss_poll(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
+        .Ok(r) => r,
+        .Err(err_resp) => return err_resp,
+    }
+    if check_role_action(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
+        return err_resp
+    }
+    let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
+    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+        return err_resp
+    }
+
+    let rss_cfg = bitblood.rss.load_rss_config(cfg.config_dir)
+    let rss_seen = bitblood.rss.load_rss_seen(cfg.config_dir)
+    let enabled_count: u64 = 0
+    for i in 0..rss_cfg.feeds.len() {
+        if rss_cfg.feeds[i].enabled {
+            enabled_count += 1
+            // Force immediate poll on manual trigger.
+            rss_cfg.feeds[i].last_fetched_at = 0
+        }
+    }
+    let now_s = bitblood.engine.now_unix_secs()
+    let matches = bitblood.rss.poll_due_feeds(
+        mut rss_cfg,
+        mut rss_seen,
+        now_s,
+        bitblood.rss.DEFAULT_RSS_TIMEOUT_MS,
+    )
+    let match_count = matches.len()
+    let added = bitblood.daemon.process_rss_matches(engine, matches)
+    try { bitblood.rss.save_rss_config(cfg.config_dir, rss_cfg)? } catch { _ => () }
+    if match_count > 0 {
+        try { bitblood.rss.save_rss_seen(cfg.config_dir, rss_seen)? } catch { _ => () }
+    }
+    rest_json_ok("{\"feeds_polled\":${enabled_count},\"matches\":${match_count},\"added\":${added}}")
 }

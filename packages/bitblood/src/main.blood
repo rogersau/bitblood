@@ -1,5 +1,287 @@
 namespace bitblood
 
+/// Error returned when parsing CLI arguments fails.
+@derive(Eq, Show)
+pub enum CliError {
+    InvalidArgument { msg: str },
+}
+
+pub fn CliError.describe(err: CliError) -> str {
+    match err {
+        CliError.InvalidArgument { msg } => msg.clone(),
+    }
+}
+
+/// Parsed daemon subcommand flags (also used for bare `bitblood [flags]`).
+@derive(Eq, Show)
+pub struct DaemonCliArgs {
+    pub config_dir: Option<str> = .None,
+    pub download_dir: Option<str> = .None,
+    pub incomplete_dir: Option<str> = .None,
+    pub watch_dir: Option<str> = .None,
+    pub rpc_bind: Option<str> = .None,
+    pub rpc_port: Option<u16> = .None,
+    pub peer_port: Option<u16> = .None,
+    pub bind_interface: Option<str> = .None,
+    pub web_home: Option<str> = .None,
+    pub disable_dht: bool = false,
+}
+
+/// Parsed arguments for `bitblood create <source_path> -o <out.torrent> [options]`.
+@derive(Eq, Show)
+pub struct CreateCliArgs {
+    pub source_path: str = "",
+    pub output_path: str = "",
+    pub trackers: Vec<str> = [],
+    pub webseeds: Vec<str> = [],
+    pub piece_size: u64 = 0, // 0 = auto
+    pub comment: str = "",
+    pub is_private: bool = false,
+    pub format: str = "v1", // "v1" | "v2" | "hybrid"
+}
+
+/// Top-level parsed CLI command.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Daemon { args: DaemonCliArgs },
+    Create { args: CreateCliArgs },
+    Help,
+    Version,
+}
+
+/// Parse command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Backwards-compatible with bare `bitblood [daemon-flags]` while adding
+/// explicit `daemon` and `create` subcommands.
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 0 {
+        return CliCommand.Daemon { args: DaemonCliArgs {} }
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" || first == "help" {
+        return CliCommand.Help
+    }
+    if first == "--version" || first == "-V" {
+        return CliCommand.Version
+    }
+    if first == "daemon" {
+        return parse_daemon_args(args, 1)?
+    }
+    if first == "create" {
+        return parse_create_args(args, 1)?
+    }
+    if first.starts_with("-") {
+        return parse_daemon_args(args, 0)?
+    }
+    fail CliError.InvalidArgument {
+        msg: "unknown command '${first}' (expected 'daemon' or 'create')",
+    }
+}
+
+/// Apply parsed `DaemonCliArgs` overrides on top of a loaded `DaemonConfig`.
+pub fn apply_daemon_cli_overrides(mut cfg: bitblood.config.DaemonConfig, cli: DaemonCliArgs) {
+    if cli.download_dir is .Some(v) { cfg.download_dir = v.clone() }
+    if cli.incomplete_dir is .Some(v) { cfg.incomplete_dir = v.clone() }
+    if cli.watch_dir is .Some(v) { cfg.watch_dir = v.clone() }
+    if cli.rpc_bind is .Some(v) { cfg.rpc_bind_address = v.clone() }
+    if cli.rpc_port is .Some(v) { cfg.rpc_port = v }
+    if cli.peer_port is .Some(v) { cfg.peer_port = v }
+    if cli.bind_interface is .Some(v) { cfg.bind_interface = v.clone() }
+    if cli.web_home is .Some(v) { cfg.web_home = v.clone() }
+    if cli.disable_dht { cfg.dht_enabled = false }
+}
+
+priv fn parse_daemon_args(args: [str], start: u64) -> CliCommand fails { CliError } {
+    let out = DaemonCliArgs {}
+    let i: u64 = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return CliCommand.Help
+        }
+        if arg == "--version" || arg == "-V" {
+            return CliCommand.Version
+        }
+        if arg == "--config-dir" {
+            let v = next_arg_value(args, i, arg)?
+            out.config_dir = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--download-dir" {
+            let v = next_arg_value(args, i, arg)?
+            out.download_dir = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--incomplete-dir" {
+            let v = next_arg_value(args, i, arg)?
+            out.incomplete_dir = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--watch-dir" {
+            let v = next_arg_value(args, i, arg)?
+            out.watch_dir = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--rpc-bind" {
+            let v = next_arg_value(args, i, arg)?
+            out.rpc_bind = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--rpc-port" {
+            let v = next_arg_value(args, i, arg)?
+            out.rpc_port = .Some(parse_port_arg(v, arg)?)
+            i += 2
+            continue
+        }
+        if arg == "--peer-port" {
+            let v = next_arg_value(args, i, arg)?
+            out.peer_port = .Some(parse_port_arg(v, arg)?)
+            i += 2
+            continue
+        }
+        if arg == "--bind-interface" {
+            let v = next_arg_value(args, i, arg)?
+            out.bind_interface = .Some(std.text.trim(v))
+            i += 2
+            continue
+        }
+        if arg == "--web-home" {
+            let v = next_arg_value(args, i, arg)?
+            out.web_home = .Some(std.text.trim(v))
+            i += 2
+            continue
+        }
+        if arg == "--no-dht" {
+            out.disable_dht = true
+            i += 1
+            continue
+        }
+        fail CliError.InvalidArgument { msg: "unknown daemon option '${arg}'" }
+    }
+    CliCommand.Daemon { args: out }
+}
+
+priv fn parse_create_args(args: [str], start: u64) -> CliCommand fails { CliError } {
+    let out = CreateCliArgs { trackers: [], webseeds: [] }
+    let i: u64 = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return CliCommand.Help
+        }
+        if arg == "-o" || arg == "--output" {
+            let v = std.text.trim(next_arg_value(args, i, arg)?)
+            if v.is_empty() {
+                fail CliError.InvalidArgument { msg: "${arg} requires a non-empty output path" }
+            }
+            out.output_path = v
+            i += 2
+            continue
+        }
+        if arg == "--tracker" || arg == "-t" {
+            let v = std.text.trim(next_arg_value(args, i, arg)?)
+            if v.is_empty() {
+                fail CliError.InvalidArgument { msg: "${arg} requires a non-empty tracker URL" }
+            }
+            out.trackers.push(v)
+            i += 2
+            continue
+        }
+        if arg == "--webseed" || arg == "-w" {
+            let v = std.text.trim(next_arg_value(args, i, arg)?)
+            if v.is_empty() {
+                fail CliError.InvalidArgument { msg: "${arg} requires a non-empty webseed URL" }
+            }
+            out.webseeds.push(v)
+            i += 2
+            continue
+        }
+        if arg == "--piece-size" || arg == "-p" {
+            let v = std.text.trim(next_arg_value(args, i, arg)?)
+            let parsed = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _ => fail CliError.InvalidArgument { msg: "invalid --piece-size '${v}': expected integer bytes" },
+            }
+            if !is_valid_piece_size(parsed) {
+                fail CliError.InvalidArgument {
+                    msg: "invalid --piece-size '${v}': must be a power of 2 between 16384 (16 KiB) and 67108864 (64 MiB)",
+                }
+            }
+            out.piece_size = parsed
+            i += 2
+            continue
+        }
+        if arg == "--comment" || arg == "-c" {
+            let v = next_arg_value(args, i, arg)?
+            out.comment = v
+            i += 2
+            continue
+        }
+        if arg == "--private" {
+            out.is_private = true
+            i += 1
+            continue
+        }
+        if arg == "--format" || arg == "-f" {
+            let raw_fmt = next_arg_value(args, i, arg)?
+            let norm_fmt = std.text.ascii_lower_str(std.text.trim(raw_fmt))
+            if norm_fmt != "v1" && norm_fmt != "v2" && norm_fmt != "hybrid" {
+                fail CliError.InvalidArgument {
+                    msg: "invalid --format '${raw_fmt}': expected 'v1', 'v2', or 'hybrid'",
+                }
+            }
+            out.format = norm_fmt
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            fail CliError.InvalidArgument { msg: "unknown create option '${arg}'" }
+        }
+        if out.source_path.is_empty() {
+            out.source_path = arg.clone()
+            i += 1
+            continue
+        }
+        fail CliError.InvalidArgument { msg: "unexpected positional argument '${arg}'" }
+    }
+    if out.source_path.is_empty() {
+        fail CliError.InvalidArgument { msg: "missing <source_path> for 'create' subcommand" }
+    }
+    if out.output_path.is_empty() {
+        fail CliError.InvalidArgument { msg: "missing required -o / --output <out.torrent> path" }
+    }
+    CliCommand.Create { args: out }
+}
+
+priv fn next_arg_value(args: [str], idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1 >= args.len() {
+        fail CliError.InvalidArgument { msg: "missing value for option '${flag}'" }
+    }
+    args[idx + 1].clone()
+}
+
+priv fn parse_port_arg(raw: str, flag: str) -> u16 fails { CliError } {
+    let trimmed = std.text.trim(raw)
+    let p = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        _ => fail CliError.InvalidArgument { msg: "invalid port '${raw}' for ${flag}" },
+    }
+    if p > 65535 {
+        fail CliError.InvalidArgument { msg: "port '${raw}' out of range (0..65535) for ${flag}" }
+    }
+    p.to_u16()
+}
+
+priv fn is_valid_piece_size(n: u64) -> bool {
+    n >= 16384 && n <= 67108864 && (n & (n - 1)) == 0
+}
+
 pub fn main() -> u8 {
     // Allow both http:// and https:// BitTorrent trackers while blocking SSRF to private IPs.
     // TLS provider note (Blood 0.0.27):
@@ -17,103 +299,115 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
     } {
         let args = std.os.args()
-        let config_dir = std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config"
-        let override_rpc_port: Option<u16> = .None
-        let override_peer_port: Option<u16> = .None
-        let override_dl_dir: Option<str> = .None
-        let override_inc_dir: Option<str> = .None
-        let override_watch_dir: Option<str> = .None
-        let override_rpc_bind: Option<str> = .None
-        let disable_dht = false
-
-        let i: u64 = 0
-        while i < args.len() {
-            let arg = args[i]
-            if arg == "--help" || arg == "-h" {
-                print_help()
-                return 0u8
+        let cmd = match try parse_cli_args(args.view_of()) {
+            .Ok(c) => c,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.describe()}")
+                return 2u8
             }
-            if arg == "--version" || arg == "-V" {
-                try { std.sys.Stdio.write_out("bitblood ${bitblood_proto.version()}\n")? } catch { _ => () }
-                return 0u8
-            }
-            if arg == "--config-dir" && i + 1 < args.len() {
-                config_dir = args[i + 1].clone()
-                i += 2
-                continue
-            }
-            if arg == "--download-dir" && i + 1 < args.len() {
-                override_dl_dir = .Some(args[i + 1].clone())
-                i += 2
-                continue
-            }
-            if arg == "--incomplete-dir" && i + 1 < args.len() {
-                override_inc_dir = .Some(args[i + 1].clone())
-                i += 2
-                continue
-            }
-            if arg == "--watch-dir" && i + 1 < args.len() {
-                override_watch_dir = .Some(args[i + 1].clone())
-                i += 2
-                continue
-            }
-            if arg == "--rpc-bind" && i + 1 < args.len() {
-                override_rpc_bind = .Some(args[i + 1].clone())
-                i += 2
-                continue
-            }
-            if arg == "--rpc-port" && i + 1 < args.len() {
-                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
-                    if p <= 65535 { override_rpc_port = .Some(p.to_u16()) }
-                }
-                i += 2
-                continue
-            }
-            if arg == "--peer-port" && i + 1 < args.len() {
-                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
-                    if p <= 65535 { override_peer_port = .Some(p.to_u16()) }
-                }
-                i += 2
-                continue
-            }
-            if arg == "--no-dht" {
-                disable_dht = true
-                i += 1
-                continue
-            }
-            i += 1
         }
+        match cmd {
+            CliCommand.Help => {
+                print_help()
+                0u8
+            }
+            CliCommand.Version => {
+                try { std.sys.Stdio.write_out("bitblood ${bitblood_proto.version()}\n")? } catch { _ => () }
+                0u8
+            }
+            CliCommand.Daemon { args: dargs } => {
+                let config_dir = match dargs.config_dir {
+                    .Some(dir) => dir.clone(),
+                    .None => std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config",
+                }
+                let cfg = bitblood.config.load_settings_json(config_dir)
+                apply_daemon_cli_overrides(mut cfg, dargs)
+                bitblood.daemon.run_daemon(cfg)
+            }
+            CliCommand.Create { args: cargs } => {
+                run_create_command(cargs)
+            }
+        }
+    }
+}
 
-        let cfg = bitblood.config.load_settings_json(config_dir)
-        if override_dl_dir is .Some(v) { cfg.download_dir = v }
-        if override_inc_dir is .Some(v) { cfg.incomplete_dir = v }
-        if override_watch_dir is .Some(v) { cfg.watch_dir = v }
-        if override_rpc_bind is .Some(v) { cfg.rpc_bind_address = v }
-        if override_rpc_port is .Some(v) { cfg.rpc_port = v }
-        if override_peer_port is .Some(v) { cfg.peer_port = v }
-        if disable_dht { cfg.dht_enabled = false }
-
-        bitblood.daemon.run_daemon(cfg)
+/// Execute `bitblood create <source_path> -o <out.torrent> [options]` via `bitblood.creator`.
+pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let fmt = if cargs.format == "v2" {
+        bitblood_proto.metainfo.TorrentFormat.V2
+    } else if cargs.format == "hybrid" {
+        bitblood_proto.metainfo.TorrentFormat.Hybrid
+    } else {
+        bitblood_proto.metainfo.TorrentFormat.V1
+    }
+    let opts = bitblood.creator.CreateTorrentOptions {
+        source_path: cargs.source_path.clone(),
+        piece_length: cargs.piece_size,
+        trackers: cargs.trackers.clone(),
+        web_seeds: cargs.webseeds.clone(),
+        comment: cargs.comment.clone(),
+        created_by: "BitBlood/0.1.0",
+        creation_date: .Some(bitblood.engine.now_unix_secs()),
+        private: cargs.is_private,
+        format: fmt,
+    }
+    let res = try bitblood.creator.create_torrent_file(opts, cargs.output_path)
+    match res {
+        .Ok(()) => {
+            let summary = try {
+                let raw = std.sys.Fs.read(cargs.output_path)?
+                let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+                let h_info = if !meta.info_hash_v2_hex.is_empty() && meta.format == bitblood_proto.metainfo.TorrentFormat.V2 {
+                    "v2=${meta.info_hash_v2_hex}"
+                } else if !meta.info_hash_v2_hex.is_empty() {
+                    "v1=${meta.info_hash_hex} v2=${meta.info_hash_v2_hex}"
+                } else {
+                    "v1=${meta.info_hash_hex}"
+                }
+                "created ${cargs.output_path} (${cargs.format}, ${meta.piece_count()} piece(s), ${meta.piece_length} B/piece, ${h_info})\n"
+            } catch {
+                _ => "created ${cargs.output_path}\n",
+            }
+            try { std.sys.Stdio.write_out(summary)? } catch { _ => () }
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bitblood create failed: ${err}")
+            1u8
+        }
     }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
     let help = """
-bitblood 0.1.0 — First-party Blood BitTorrent daemon (Transmission RPC compatible)
+bitblood 0.1.0 — First-party Blood BitTorrent daemon (Transmission RPC & qBittorrent API compatible)
 
-Usage: bitblood [OPTIONS]
+Usage:
+  bitblood [daemon] [OPTIONS]
+  bitblood create <SOURCE_PATH> -o <OUT.torrent> [CREATE OPTIONS]
 
-Options:
-  --config-dir DIR       Config & SQLite state dir (reads settings.json; default: /config)
-  --download-dir DIR     Completed downloads directory (default: /data/completed)
-  --incomplete-dir DIR   In-progress downloads directory (default: /data/incomplete)
-  --watch-dir DIR        Auto-import .torrent directory (default: /data/watch)
-  --rpc-bind IP          RPC & Web UI bind address (default: 0.0.0.0)
-  --rpc-port PORT        Transmission RPC & Web UI port (default: 9091)
-  --peer-port PORT       BitTorrent TCP & DHT UDP port (default: 33022)
-  --no-dht               Disable Mainline DHT
-  -V, --version          Print version
-  -h, --help             Show this help
+Daemon Options:
+  --config-dir DIR        Config & SQLite state dir (reads settings.json; default: /config)
+  --download-dir DIR      Completed downloads directory (default: /data/completed)
+  --incomplete-dir DIR    In-progress downloads directory (default: /data/incomplete)
+  --watch-dir DIR         Auto-import .torrent directory (default: /data/watch)
+  --rpc-bind IP           RPC & Web UI bind address (default: 0.0.0.0)
+  --rpc-port PORT         Transmission RPC & Web UI port (default: 9091)
+  --peer-port PORT        BitTorrent TCP & DHT UDP port (default: 33022)
+  --bind-interface IFACE  Bind peer/tracker sockets to VPN/network interface (e.g. wg0)
+  --web-home DIR          Serve custom Web UI static assets from DIR
+  --no-dht                Disable Mainline DHT
+  -V, --version           Print version
+  -h, --help              Show this help
+
+Create Options:
+  -o, --output FILE       Output .torrent file path (required)
+  -t, --tracker URL       Tracker announce URL (repeatable)
+  -w, --webseed URL       HTTP/HTTPS webseed URL (repeatable)
+  -p, --piece-size BYTES  Piece size in bytes (power of 2, 16384..67108864; default: auto)
+  -c, --comment TEXT      Optional torrent comment
+  --private               Mark torrent as private (BEP 27)
+  -f, --format FMT        Torrent format: v1 | v2 | hybrid (default: v1)
 """
     try { std.sys.Stdio.write_out(help)? } catch { _ => () }
 }

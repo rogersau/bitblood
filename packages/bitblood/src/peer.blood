@@ -11,10 +11,6 @@ pub const MAX_ALLOWED_FAST: u64 = 64
 
 /// Parse `DaemonConfig.encryption` (`"required"`, `"preferred"`, `"tolerated"`, or legacy
 /// numeric `"2"`/`"1"`/`"0"`) into a BEP 8 `bitblood_proto.mse.EncryptionPolicy`.
-///
-/// NOTE: `bitblood_proto.mse` provides the complete 768-bit DH, SHA-1 key derivation, RC4-1024
-/// cipher, and Step 1–4 handshake codec; full live TCP MSE stream transport wrapping around
-/// `std.os.Fd` is staged as a follow-up so existing plaintext TCP sessions remain unaffected.
 pub fn parse_encryption_policy(raw: str) -> bitblood_proto.mse.EncryptionPolicy {
     let lower = std.text.ascii_lower_str(std.text.trim(raw))
     if lower == "required" || lower == "2" {
@@ -133,36 +129,54 @@ struct InflightReq {
     sent_at_ns: u64,
 }
 
-/// Dial a remote BitTorrent peer over TCP and run a full BEP 3/9/10/11 session.
+/// Dial a remote BitTorrent peer over TCP (directly or via SOCKS5), optionally negotiate
+/// BEP 8 MSE/PE encryption per `cfg.encryption`, and run a full BEP 3/6/9/10/11 session.
 pub fn run_outbound_peer(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     torrent_id: i64,
     addr: bitblood_proto.wire.PeerAddr,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    let init_opt: Option<([u8; 20], [u8; 20], bool)> = std.sync.Shared.with_mutex(engine) { mut eng =>
-        eng.clear_dialing_peer(torrent_id, addr)
-        let .Some(idx) = eng.find_by_id(torrent_id) else {
-            return .None
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    let init_opt: Option<([u8; 20], [u8; 20], bool, bitblood_proto.mse.EncryptionPolicy, bitblood.socks5.Socks5Config)> =
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.clear_dialing_peer(torrent_id, addr)
+            if eng.is_ip_blocked_v4(addr.ip) {
+                return .None
+            }
+            let .Some(idx) = eng.find_by_id(torrent_id) else {
+                return .None
+            }
+            if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
+                || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+            {
+                return .None
+            }
+            if eng.torrents[idx].connected_peers.contains(addr) {
+                return .None
+            }
+            if eng.total_connected_peers() >= eng.config.peer_limit_global {
+                return .None
+            }
+            if eng.torrents[idx].connected_peers.len() >= eng.config.peer_limit_per_torrent {
+                return .None
+            }
+            eng.torrents[idx].connected_peers.push(addr)
+            let s5 = bitblood.socks5.Socks5Config {
+                enabled: eng.config.socks5_enabled,
+                host: eng.config.socks5_host.clone(),
+                port: eng.config.socks5_port,
+                username: eng.config.socks5_username.clone(),
+                password: eng.config.socks5_password.clone(),
+            }
+            .Some((
+                eng.torrents[idx].info_hash,
+                eng.peer_id,
+                !eng.torrents[idx].is_private && eng.config.dht_enabled,
+                parse_encryption_policy(eng.config.encryption),
+                move s5,
+            ))
         }
-        if eng.torrents[idx].status == bitblood.engine.STATUS_STOPPED
-            || eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
-        {
-            return .None
-        }
-        if eng.torrents[idx].connected_peers.contains(addr) {
-            return .None
-        }
-        if eng.total_connected_peers() >= eng.config.peer_limit_global {
-            return .None
-        }
-        if eng.torrents[idx].connected_peers.len() >= eng.config.peer_limit_per_torrent {
-            return .None
-        }
-        eng.torrents[idx].connected_peers.push(addr)
-        .Some((eng.torrents[idx].info_hash, eng.peer_id, !eng.torrents[idx].is_private && eng.config.dht_enabled))
-    }
-    let .Some((info_hash, peer_id, enable_dht)) = init_opt else {
+    let .Some((info_hash, peer_id, enable_dht, enc_policy, socks5_cfg)) = init_opt else {
         return
     }
     let handshake_ok = false
@@ -178,30 +192,52 @@ pub fn run_outbound_peer(
         }
     }
 
-    let sock_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(addr.ip), addr.port)
-    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
-    let fd_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.connect(sock_addr, .Some(timeout))?)
-    } catch {
-        _ => .None,
+    let fd_opt: Option<std.os.Fd> = if socks5_cfg.enabled {
+        try {
+            .Some(bitblood.socks5.connect_via_socks5_v4(socks5_cfg, addr.ip, addr.port, 5000)?)
+        } catch {
+            _ => .None,
+        }
+    } else {
+        let sock_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(addr.ip), addr.port)
+        let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+        try {
+            .Some(std.sys.Net.connect(sock_addr, .Some(timeout))?)
+        } catch {
+            _ => .None,
+        }
     }
-    let .Some(fd) = fd_opt else {
+    let .Some(fd) = move fd_opt else {
         return
     }
-    defer std.sys.Net.close_quiet(move fd)
+
+    let stream_opt: Option<bitblood.mse_stream.MseTcpStream> =
+        if enc_policy == bitblood_proto.mse.EncryptionPolicy.Required {
+            try {
+                .Some(bitblood.mse_stream.connect_mse_initiator(move fd, info_hash, enc_policy, 5000)?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .Some(bitblood.mse_stream.MseTcpStream.new_plaintext(move fd))
+        }
+    let .Some(stream) = move stream_opt else {
+        return
+    }
+    defer bitblood.mse_stream.MseTcpStream.close(move stream)
 
     // Send our BEP 3/6/10 handshake (advertising BEP 6 Fast Extension support).
     let our_hs = bitblood_proto.wire.Handshake.new(info_hash, peer_id, enable_dht)
     our_hs.set_fast_bit()
     try {
-        std.sys.Net.send(fd, bitblood_proto.wire.encode_handshake(our_hs))?
+        stream.write_all(bitblood_proto.wire.encode_handshake(our_hs))?
     } catch {
         _ => return,
     }
 
     // Read peer's 68-byte handshake.
     let rx = std.bytes.Bytes.with_capacity(4096)
-    if !read_exact_with_timeout(fd, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 5000, stop) {
+    if !read_exact_stream_with_timeout(mut stream, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 5000, stop) {
         return
     }
     let remote_hs = try {
@@ -219,27 +255,67 @@ pub fn run_outbound_peer(
         eng.record_peer_success(torrent_id, addr)
     }
 
-    run_peer_session(fd, mut rx, engine, torrent_id, addr, false, remote_hs, stop)
+    run_peer_session(mut stream, mut rx, engine, torrent_id, addr, false, remote_hs, stop)
 }
 
 /// Handle an already-accepted inbound TCP peer connection.
-/// Registers the inbound peer in `connected_peers` (honoring global and per-torrent limits)
-/// with guaranteed removal on disconnect.
+/// Performs BEP 8 MSE/PE auto-detection (`accept_mse_responder`), registers the inbound peer
+/// in `connected_peers` (honoring global and per-torrent limits), and cleans up on disconnect.
 pub fn run_inbound_peer(
     move fd: std.os.Fd,
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(move fd)
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    run_inbound_peer_with_ip(move fd, .None, engine, stop)
+}
+
+/// Inbound peer handler with optional remote IPv4 for blocklist filtering.
+pub fn run_inbound_peer_with_ip(
+    move fd: std.os.Fd,
+    peer_ip_opt: Option<[u8; 4]>,
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (blocked, enc_policy, known_hashes): (bool, bitblood_proto.mse.EncryptionPolicy, Vec<[u8; 20]>) =
+        std.sync.Shared.with_mutex(engine) { eng =>
+            let is_blk = if peer_ip_opt is .Some(ip4) {
+                eng.is_ip_blocked_v4(ip4)
+            } else {
+                false
+            }
+            let hashes: Vec<[u8; 20]> = Vec.with_capacity(eng.torrents.len())
+            for i in 0..eng.torrents.len() {
+                hashes.push(eng.torrents[i].info_hash)
+            }
+            (is_blk, parse_encryption_policy(eng.config.encryption), move hashes)
+        }
+    if blocked {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+
+    let acc_res = try bitblood.mse_stream.accept_mse_responder(move fd, known_hashes, enc_policy, 5000)
+    let .Ok((stream, matched_mse_ih, initial_payload)) = move acc_res else {
+        return
+    }
+    defer bitblood.mse_stream.MseTcpStream.close(move stream)
 
     let rx = std.bytes.Bytes.with_capacity(4096)
-    if !read_exact_with_timeout(fd, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 5000, stop) {
+    if initial_payload.len() > 0 {
+        rx.push_bytes(initial_payload)
+    }
+    if !read_exact_stream_with_timeout(mut stream, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 5000, stop) {
         return
     }
     let remote_hs = try {
         bitblood_proto.wire.decode_handshake(rx.view_of()[0..bitblood_proto.wire.HANDSHAKE_LEN])?
     } catch {
         _ => return,
+    }
+    if matched_mse_ih is .Some(mse_ih) {
+        if remote_hs.info_hash != mse_ih {
+            return
+        }
     }
     rx.consume(bitblood_proto.wire.HANDSHAKE_LEN)
 
@@ -286,16 +362,16 @@ pub fn run_inbound_peer(
     let our_hs = bitblood_proto.wire.Handshake.new(remote_hs.info_hash, peer_id, enable_dht)
     our_hs.set_fast_bit()
     try {
-        std.sys.Net.send(fd, bitblood_proto.wire.encode_handshake(our_hs))?
+        stream.write_all(bitblood_proto.wire.encode_handshake(our_hs))?
     } catch {
         _ => return,
     }
 
-    run_peer_session(fd, mut rx, engine, torrent_id, inbound_addr, true, remote_hs, stop)
+    run_peer_session(mut stream, mut rx, engine, torrent_id, inbound_addr, true, remote_hs, stop)
 }
 
 priv fn run_peer_session(
-    fd: std.os.Fd,
+    mut stream: bitblood.mse_stream.MseTcpStream,
     mut rx: std.bytes.Bytes,
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     torrent_id: i64,
@@ -304,6 +380,7 @@ priv fn run_peer_session(
     remote_hs: bitblood_proto.wire.Handshake,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let stream_is_encrypted = stream.is_encrypted()
     // 1. Register peer session & gather handshake metadata.
     let init_info: Option<(u64, u16, Option<u64>, bool, Option<Vec<u8>>, u64, u64, bitblood_proto.mse.EncryptionPolicy)> =
         std.sync.Shared.with_mutex(engine) { mut eng =>
@@ -312,6 +389,9 @@ priv fn run_peer_session(
             }
             let .Some(sid) = eng.register_peer_session(torrent_id, peer_addr, is_inbound) else {
                 return .None
+            }
+            if bitblood.engine.find_peer_session_idx(eng.torrents[idx].peer_sessions, sid) is .Some(si) {
+                eng.torrents[idx].peer_sessions[si].is_encrypted = stream_is_encrypted
             }
             let msz: Option<u64> = if eng.torrents[idx].meta is .Some(m) {
                 .Some(m.raw_info.len())
@@ -392,23 +472,23 @@ priv fn run_peer_session(
     if remote_hs.supports_extensions() {
         let ext_payload = bitblood_proto.wire.encode_ext_handshake(listen_port, meta_size_opt, allow_pex)
         let ext_msg = bitblood_proto.wire.Message.Extended { ext_id: 0u8, payload: move ext_payload }
-        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(ext_msg))? } catch { _ => return }
+        try { stream.write_all(bitblood_proto.wire.encode_message(ext_msg))? } catch { _ => return }
     }
     if remote_hs.supports_fast() && piece_count > 0 && initial_have_count == piece_count {
         try {
-            std.sys.Net.send(fd, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
+            stream.write_all(bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
         } catch {
             _ => return,
         }
     } else if remote_hs.supports_fast() && piece_count > 0 && initial_have_count == 0 {
         try {
-            std.sys.Net.send(fd, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveNone))?
+            stream.write_all(bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveNone))?
         } catch {
             _ => return,
         }
     } else if bitfield_opt is .Some(bf_bytes) {
         let bf_msg = bitblood_proto.wire.Message.Bitfield { bytes: move bf_bytes }
-        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bf_msg))? } catch { _ => return }
+        try { stream.write_all(bitblood_proto.wire.encode_message(bf_msg))? } catch { _ => return }
     }
 
     while !is_stopped(stop) {
@@ -856,7 +936,7 @@ priv fn run_peer_session(
                                                 ext_id: rem_id,
                                                 payload: move req_raw,
                                             }
-                                            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(m))? } catch { _ => return }
+                                            try { stream.write_all(bitblood_proto.wire.encode_message(m))? } catch { _ => return }
                                         }
                                     }
                                 }
@@ -887,7 +967,7 @@ priv fn run_peer_session(
                                         }
                                         if reply_opt is .Some(rp) {
                                             let em = bitblood_proto.wire.Message.Extended { ext_id: rem_id, payload: move rp }
-                                            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(em))? } catch { _ => return }
+                                            try { stream.write_all(bitblood_proto.wire.encode_message(em))? } catch { _ => return }
                                         }
                                     }
                                 },
@@ -923,11 +1003,7 @@ priv fn run_peer_session(
                                                             eng.torrents[idx].is_private = meta.is_private
                                                             let bf = bitblood_proto.bitfield.Bitfield.new(pc)
                                                             eng.torrents[idx].picker = .Some(
-                                                                bitblood_proto.picker.PiecePicker.new(
-                                                                    meta.total_length,
-                                                                    meta.piece_length,
-                                                                    move bf,
-                                                                ),
+                                                                bitblood.engine.picker_for_meta(meta, move bf),
                                                             )
                                                             eng.torrents[idx].meta = .Some(move meta)
                                                             eng.torrents[idx].metadata_asm = .None
@@ -1096,7 +1172,7 @@ priv fn run_peer_session(
         if want_unchoked && am_choking {
             am_choking = false
             try {
-                std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))?
+                stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))?
             } catch {
                 _ => return,
             }
@@ -1113,7 +1189,7 @@ priv fn run_peer_session(
             am_choking = true
             upload_queue.clear()
             try {
-                std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Choke))?
+                stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Choke))?
             } catch {
                 _ => return,
             }
@@ -1131,7 +1207,7 @@ priv fn run_peer_session(
         // Broadcast Have messages queued by any peer's piece verification.
         for hi in 0..out_haves.len() {
             let hmsg = bitblood_proto.wire.Message.Have { piece: out_haves[hi] }
-            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(hmsg))? } catch { _ => return }
+            try { stream.write_all(bitblood_proto.wire.encode_message(hmsg))? } catch { _ => return }
         }
 
         // Send Cancel messages for timed-out or endgame-completed blocks.
@@ -1142,16 +1218,16 @@ priv fn run_peer_session(
                 offset: cr.offset,
                 length: cr.length,
             }
-            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(cmsg))? } catch { _ => return }
+            try { stream.write_all(bitblood_proto.wire.encode_message(cmsg))? } catch { _ => return }
         }
 
         // Send Interested / NotInterested transitions.
         if want_interested && !am_interested {
             am_interested = true
-            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Interested))? } catch { _ => return }
+            try { stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Interested))? } catch { _ => return }
         } else if !want_interested && am_interested {
             am_interested = false
-            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.NotInterested))? } catch { _ => return }
+            try { stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.NotInterested))? } catch { _ => return }
         }
 
         // Send pipelined block requests.
@@ -1164,7 +1240,7 @@ priv fn run_peer_session(
                 offset: r.offset,
                 length: r.length,
             }
-            try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(rm))? } catch { _ => return }
+            try { stream.write_all(bitblood_proto.wire.encode_message(rm))? } catch { _ => return }
         }
 
         // C2. Periodic outbound PEX (BEP 11) every 60s for non-private torrents when remote advertised ut_pex_id > 0.
@@ -1193,7 +1269,7 @@ priv fn run_peer_session(
                                 payload: move pex_payload,
                             }
                             try {
-                                std.sys.Net.send(fd, bitblood_proto.wire.encode_message(em))?
+                                stream.write_all(bitblood_proto.wire.encode_message(em))?
                             } catch {
                                 _ => return,
                             }
@@ -1272,7 +1348,7 @@ priv fn run_peer_session(
                         data: move blk,
                     }
                     try {
-                        std.sys.Net.send(fd, bitblood_proto.wire.encode_message(pmsg))?
+                        stream.write_all(bitblood_proto.wire.encode_message(pmsg))?
                     } catch {
                         _ => return,
                     }
@@ -1287,33 +1363,30 @@ priv fn run_peer_session(
 
         // E. Wait for more bytes from the peer (short poll if more uploads remain queued).
         let poll_ms: u64 = if !am_choking && upload_queue.len() > 0 { 10 } else { 200 }
-        let ready = try {
-            bitblood.tracker.wait_readable(fd, poll_ms)?
-        } catch {
-            _ => return,
-        }
-        if !ready {
-            if poll_ms >= 200 {
-                idle_ticks += 1
-                if idle_ticks >= 300 {
-                    // 60 seconds idle -> send KeepAlive
-                    idle_ticks = 0
-                    try {
-                        std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.KeepAlive))?
-                    } catch {
-                        _ => return,
+        let read_res = try stream.read(32768, poll_ms)
+        match read_res {
+            .Ok(chunk) => {
+                if chunk.len() == 0 {
+                    return // peer closed connection
+                }
+                rx.push_bytes(chunk)
+            }
+            .Err(bitblood.mse_stream.MseStreamError.Timeout) => {
+                if poll_ms >= 200 {
+                    idle_ticks += 1
+                    if idle_ticks >= 300 {
+                        // 60 seconds idle -> send KeepAlive
+                        idle_ticks = 0
+                        try {
+                            stream.write_all(bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.KeepAlive))?
+                        } catch {
+                            _ => return,
+                        }
                     }
                 }
+                continue
             }
-            continue
-        }
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut rx, 32768)?
-        } catch {
-            _ => return,
-        }
-        if n == 0 {
-            return // peer closed connection
+            .Err(_) => return,
         }
     }
 }
@@ -1404,34 +1477,31 @@ priv fn sleep_interruptible(
     }
 }
 
-priv fn read_exact_with_timeout(
-    fd: std.os.Fd,
+priv fn read_exact_stream_with_timeout(
+    mut stream: bitblood.mse_stream.MseTcpStream,
     mut buf: std.bytes.Bytes,
     want: u64,
     timeout_ms: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let waited: u64 = 0
     while buf.len() < want {
         if is_stopped(stop) || waited >= timeout_ms {
             return false
         }
-        let ready = try {
-            bitblood.tracker.wait_readable(fd, 100)?
-        } catch {
-            _ => return false,
-        }
-        if !ready {
-            waited += 100
-            continue
-        }
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut buf, want - buf.len())?
-        } catch {
-            _ => return false,
-        }
-        if n == 0 {
-            return false
+        let chunk_res = try stream.read(want - buf.len(), 100)
+        match chunk_res {
+            .Ok(chunk) => {
+                if chunk.len() == 0 {
+                    return false
+                }
+                buf.push_bytes(chunk)
+            }
+            .Err(bitblood.mse_stream.MseStreamError.Timeout) => {
+                waited += 100
+                continue
+            }
+            .Err(_) => return false,
         }
     }
     true

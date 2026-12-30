@@ -1,0 +1,359 @@
+namespace bitblood_proto.merkle
+
+/// BEP 52 Merkle tree block size (16 KiB).
+pub const BLOCK_SIZE: u64 = 16384
+
+/// BEP 52 zero leaf padding hash (32 zero bytes).
+pub const ZERO_HASH: [u8; 32] = [0u8; 32]
+
+@derive(Copy, Eq, Show)
+pub enum MerkleError {
+    InvalidPieceLength,
+    EmptyData,
+    IndexOutOfBounds,
+    InvalidProofLength,
+}
+
+/// Return `true` iff `n` is a non-zero power of two.
+pub fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+/// Return the smallest power of two `>= n` (returns `1` for `n <= 1`).
+pub fn next_power_of_two(n: u64) -> u64 {
+    if n <= 1 {
+        return 1
+    }
+    let p: u64 = 1
+    while p < n {
+        if p >= (1u64 << 63u64) {
+            return p
+        }
+        p = p << 1u64
+    }
+    p
+}
+
+/// Return `log2(pow2)` assuming `pow2` is a power of two (`>= 1`).
+pub fn log2_exact(pow2: u64) -> u64 {
+    let shift: u64 = 0
+    let cur = pow2
+    while cur > 1 {
+        cur = cur >> 1u64
+        shift += 1
+    }
+    shift
+}
+
+/// Return the BEP 52 subtree zero hash at `height` (`0` = `[0u8; 32]`,
+/// `h` = `sha256(zero_hash(h - 1) || zero_hash(h - 1))`).
+pub fn zero_hash(height: u64) -> [u8; 32] {
+    let cur: [u8; 32] = ZERO_HASH
+    for _ in 0..height {
+        cur = hash_pair(cur, cur)
+    }
+    cur
+}
+
+/// Compute `sha256(left || right)`.
+pub fn hash_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        buf[i] = left[i]
+        buf[32 + i] = right[i]
+    }
+    std.crypto.sha256(buf)
+}
+
+/// Compute the SHA-256 leaf hash of a single block (up to 16 KiB).
+pub fn hash_block(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+/// Split `data` into 16 KiB (`BLOCK_SIZE`) blocks and return each block's SHA-256 hash.
+/// Returns `[]` for empty input.
+pub fn block_hashes(data: [u8]) -> Vec<[u8; 32]> {
+    if data.len() == 0 {
+        return []
+    }
+    let count = (data.len() + BLOCK_SIZE - 1) / BLOCK_SIZE
+    let out: Vec<[u8; 32]> = Vec.with_capacity(count)
+    let off: u64 = 0
+    while off < data.len() {
+        let end = std.num.min(off + BLOCK_SIZE, data.len())
+        out.push(std.crypto.sha256(data[off..end]))
+        off = end
+    }
+    out
+}
+
+/// Compute the binary Merkle root of `leaves`, padding with `[0u8; 32]` up to the
+/// next power of two. Returns `ZERO_HASH` if `leaves` is empty.
+pub fn merkle_root_from_leaves(leaves: [[u8; 32]]) -> [u8; 32] {
+    merkle_root_at_layer(leaves, 0)
+}
+
+/// Compute the binary Merkle root from a layer of hashes at `layer_height`
+/// (where `0` is the 16 KiB block leaf layer and `log2(piece_length / 16384)`
+/// is the BEP 52 piece layer), padding missing entries with `zero_hash(layer_height)`
+/// up to the next power of two.
+pub fn merkle_root_at_layer(hashes: [[u8; 32]], layer_height: u64) -> [u8; 32] {
+    if hashes.len() == 0 {
+        return ZERO_HASH
+    }
+    if hashes.len() == 1 {
+        return hashes[0]
+    }
+    let target = next_power_of_two(hashes.len())
+    let pad = zero_hash(layer_height)
+    let level: Vec<[u8; 32]> = Vec.with_capacity(target)
+    for i in 0..hashes.len() {
+        level.push(hashes[i])
+    }
+    while level.len() < target {
+        level.push(pad)
+    }
+    fold_merkle_level(move level)
+}
+
+/// Compute the binary Merkle root of `leaves` zero-padded to at least `target_leaves_pow2`
+/// (which must be a power of two). Used for BEP 52 piece-layer hashes on the final piece
+/// of a multi-piece file.
+pub fn merkle_root_padded(leaves: [[u8; 32]], target_leaves_pow2: u64) -> [u8; 32] {
+    if leaves.len() == 0 && target_leaves_pow2 == 0 {
+        return ZERO_HASH
+    }
+    let min_pow2 = if target_leaves_pow2 > 0 {
+        next_power_of_two(target_leaves_pow2)
+    } else {
+        1
+    }
+    let target = std.num.max(next_power_of_two(leaves.len()), min_pow2)
+    let level: Vec<[u8; 32]> = Vec.with_capacity(target)
+    for i in 0..leaves.len() {
+        level.push(leaves[i])
+    }
+    while level.len() < target {
+        level.push(ZERO_HASH)
+    }
+    fold_merkle_level(move level)
+}
+
+priv fn fold_merkle_level(move initial: Vec<[u8; 32]>) -> [u8; 32] {
+    let cur = move initial
+    if cur.len() == 0 {
+        return ZERO_HASH
+    }
+    while cur.len() > 1 {
+        let next: Vec<[u8; 32]> = Vec.with_capacity(cur.len() / 2)
+        let i: u64 = 0
+        while i + 1 < cur.len() {
+            next.push(hash_pair(cur[i], cur[i + 1]))
+            i += 2
+        }
+        cur = move next
+    }
+    cur[0]
+}
+
+/// Compute the BEP 52 SHA-256 Merkle root (`pieces root`) of raw file bytes `data`.
+/// Returns `ZERO_HASH` for empty data.
+pub fn merkle_root(data: [u8]) -> [u8; 32] {
+    if data.len() == 0 {
+        return ZERO_HASH
+    }
+    let leaves = block_hashes(data)
+    merkle_root_from_leaves(leaves)
+}
+
+/// Compute the BEP 52 `piece layers` SHA-256 hashes for `data` with power-of-two `piece_length >= 16384`.
+/// - For empty `data`, returns `[]`.
+/// - For `data.len() <= piece_length` (single-piece file), returns `[merkle_root(data)]`.
+/// - For `data.len() > piece_length`, returns one 32-byte Merkle root per piece, with each
+///   piece subtree padded to `piece_length / 16384` leaves using `[0u8; 32]`.
+pub fn piece_layer_hashes(data: [u8], piece_length: u64) -> Vec<[u8; 32]> fails { MerkleError } {
+    if piece_length < BLOCK_SIZE || !is_power_of_two(piece_length) {
+        fail MerkleError.InvalidPieceLength
+    }
+    if data.len() == 0 {
+        return []
+    }
+    let leaves = block_hashes(data)
+    piece_layer_hashes_from_leaves(leaves, piece_length)?
+}
+
+/// Compute BEP 52 `piece layers` hashes directly from pre-hashed 16 KiB block `leaves`.
+pub fn piece_layer_hashes_from_leaves(
+    leaves: [[u8; 32]],
+    piece_length: u64,
+) -> Vec<[u8; 32]> fails { MerkleError } {
+    if piece_length < BLOCK_SIZE || !is_power_of_two(piece_length) {
+        fail MerkleError.InvalidPieceLength
+    }
+    if leaves.len() == 0 {
+        return []
+    }
+    let blocks_per_piece = piece_length / BLOCK_SIZE
+    if leaves.len() <= blocks_per_piece {
+        return [merkle_root_from_leaves(leaves)]
+    }
+    let piece_count = (leaves.len() + blocks_per_piece - 1) / blocks_per_piece
+    let out: Vec<[u8; 32]> = Vec.with_capacity(piece_count)
+    for p in 0..piece_count {
+        let start = p * blocks_per_piece
+        let end = std.num.min(start + blocks_per_piece, leaves.len())
+        out.push(merkle_root_padded(leaves[start..end], blocks_per_piece))
+    }
+    out
+}
+
+/// Verify raw `piece_data` bytes against `expected_hash` for a file of length `file_length`
+/// with BEP 52 `piece_length`.
+/// - When `file_length <= piece_length`, `expected_hash` is the file's `pieces root`.
+/// - When `file_length > piece_length`, `expected_hash` is the piece's entry in `piece layers`.
+pub fn verify_piece_data(
+    piece_data: [u8],
+    expected_hash: [u8; 32],
+    piece_length: u64,
+    file_length: u64,
+) -> bool {
+    if piece_length < BLOCK_SIZE || !is_power_of_two(piece_length) {
+        return false
+    }
+    if piece_data.len() == 0 || file_length == 0 || piece_data.len() > piece_length {
+        return false
+    }
+    let leaves = block_hashes(piece_data)
+    let actual = if file_length <= piece_length {
+        merkle_root_from_leaves(leaves)
+    } else {
+        let blocks_per_piece = piece_length / BLOCK_SIZE
+        merkle_root_padded(leaves, blocks_per_piece)
+    }
+    std.crypto.ct_eq(actual, expected_hash)
+}
+
+/// Build the sibling Merkle audit path from `leaves[leaf_index]` up to the Merkle root.
+/// Leaves are zero-padded to the next power of two with `[0u8; 32]`.
+pub fn build_audit_path(
+    leaves: [[u8; 32]],
+    leaf_index: u64,
+) -> Vec<[u8; 32]> fails { MerkleError } {
+    build_layer_audit_path(leaves, leaf_index, 0)?
+}
+
+/// Build the sibling Merkle audit path from `piece_hashes[piece_index]` at the piece layer
+/// up to the file's `pieces root`, using `zero_hash(log2(piece_length / 16384))` padding.
+pub fn build_piece_audit_path(
+    piece_hashes: [[u8; 32]],
+    piece_index: u64,
+    piece_length: u64,
+) -> Vec<[u8; 32]> fails { MerkleError } {
+    if piece_length < BLOCK_SIZE || !is_power_of_two(piece_length) {
+        fail MerkleError.InvalidPieceLength
+    }
+    let height = log2_exact(piece_length / BLOCK_SIZE)
+    build_layer_audit_path(piece_hashes, piece_index, height)?
+}
+
+/// Build the sibling Merkle audit path for `hashes[index]` at `layer_height`.
+pub fn build_layer_audit_path(
+    hashes: [[u8; 32]],
+    index: u64,
+    layer_height: u64,
+) -> Vec<[u8; 32]> fails { MerkleError } {
+    if hashes.len() == 0 {
+        fail MerkleError.EmptyData
+    }
+    if index >= hashes.len() {
+        fail MerkleError.IndexOutOfBounds
+    }
+    let target = next_power_of_two(hashes.len())
+    let pad = zero_hash(layer_height)
+    let level: Vec<[u8; 32]> = Vec.with_capacity(target)
+    for i in 0..hashes.len() {
+        level.push(hashes[i])
+    }
+    while level.len() < target {
+        level.push(pad)
+    }
+
+    let proof: Vec<[u8; 32]> = []
+    let idx = index
+    while level.len() > 1 {
+        let sib_idx = if (idx & 1u64) == 0 { idx + 1 } else { idx - 1 }
+        proof.push(level[sib_idx])
+        let next: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2)
+        let i: u64 = 0
+        while i + 1 < level.len() {
+            next.push(hash_pair(level[i], level[i + 1]))
+            i += 2
+        }
+        level = move next
+        idx = idx >> 1u64
+    }
+    proof
+}
+
+/// Verify a Merkle audit path from `leaf_hash` at `index` up to `expected_root`.
+pub fn verify_audit_path(
+    leaf_hash: [u8; 32],
+    index: u64,
+    proof: [[u8; 32]],
+    expected_root: [u8; 32],
+) -> bool {
+    let cur = leaf_hash
+    let idx = index
+    for i in 0..proof.len() {
+        if (idx & 1u64) == 0 {
+            cur = hash_pair(cur, proof[i])
+        } else {
+            cur = hash_pair(proof[i], cur)
+        }
+        idx = idx >> 1u64
+    }
+    if idx != 0 {
+        return false
+    }
+    std.crypto.ct_eq(cur, expected_root)
+}
+
+/// Verify a 16 KiB block `block_data` at `block_index` against `expected_root` using `proof`.
+pub fn verify_block_proof(
+    block_data: [u8],
+    block_index: u64,
+    proof: [[u8; 32]],
+    expected_root: [u8; 32],
+) -> bool {
+    if block_data.len() == 0 || block_data.len() > BLOCK_SIZE {
+        return false
+    }
+    let leaf = hash_block(block_data)
+    verify_audit_path(leaf, block_index, proof, expected_root)
+}
+
+/// Verify raw `piece_data` at `piece_index` against the file's `expected_root` (`pieces root`)
+/// using the piece-level sibling `proof`.
+pub fn verify_piece_proof(
+    piece_data: [u8],
+    piece_index: u64,
+    piece_length: u64,
+    file_length: u64,
+    proof: [[u8; 32]],
+    expected_root: [u8; 32],
+) -> bool {
+    if piece_length < BLOCK_SIZE || !is_power_of_two(piece_length) {
+        return false
+    }
+    if piece_data.len() == 0 || file_length == 0 || piece_data.len() > piece_length {
+        return false
+    }
+    let leaves = block_hashes(piece_data)
+    let piece_hash = if file_length <= piece_length {
+        merkle_root_from_leaves(leaves)
+    } else {
+        let blocks_per_piece = piece_length / BLOCK_SIZE
+        merkle_root_padded(leaves, blocks_per_piece)
+    }
+    verify_audit_path(piece_hash, piece_index, proof, expected_root)
+}

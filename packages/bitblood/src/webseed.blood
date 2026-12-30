@@ -1,0 +1,354 @@
+namespace bitblood.webseed
+
+pub const DEFAULT_WEBSEED_TIMEOUT_MS: u64 = 15000
+pub const MAX_WEBSEED_PIECE_BYTES: u64 = 33554432 // 32 MiB cap per piece
+
+@derive(Eq, Show)
+pub enum WebSeedError {
+    NoWebSeeds,
+    InvalidPiece { piece_index: u64, piece_count: u64 },
+    PieceTooLarge { size: u64, limit: u64 },
+    Http { url: str, status: u16, reason: str },
+    UnexpectedLength { url: str, got: u64, want: u64 },
+    HashMismatch { piece_index: u64 },
+    UnsupportedFormat { reason: str },
+}
+
+priv struct PieceFileSpan {
+    file_index: u64,
+    file_offset: u64,
+    length: u64,
+    is_padding: bool,
+}
+
+/// Build BEP 19 HTTP(S) WebSeed URLs for `file_index` in `meta` from `url_list`.
+/// - Single-file torrents: URLs ending with `/` get `<percent_encoded(meta.name)>` appended;
+///   URLs not ending with `/` are used directly as the exact file URL.
+/// - Multi-file torrents: `<base>/<percent_encoded(meta.name)>/<percent_encoded(seg0)>/...`
+///   (inserting `/` after `base` if missing).
+pub fn build_webseed_urls(
+    url_list: [str],
+    meta: bitblood_proto.metainfo.Metainfo,
+    file_index: u64,
+) -> Vec<str> {
+    if file_index >= meta.files.len() {
+        return []
+    }
+    let entry = meta.files[file_index]
+    if entry.is_padding {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 0..url_list.len() {
+        let base = url_list[i]
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            continue
+        }
+        let target = if !meta.is_multi_file {
+            if base.ends_with("/") {
+                let buf = std.bytes.Bytes.with_capacity(base.len() + meta.name.len() * 3)
+                buf.push_str(base)
+                buf.push_str(percent_encode_segment(meta.name))
+                buf.to_str() ?? ""
+            } else {
+                base.clone()
+            }
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(base.len() + meta.name.len() * 3 + 64)
+            buf.push_str(base)
+            if !base.ends_with("/") {
+                buf.push_byte('/')
+            }
+            buf.push_str(percent_encode_segment(meta.name))
+            for j in 0..entry.path.len() {
+                buf.push_byte('/')
+                buf.push_str(percent_encode_segment(entry.path[j]))
+            }
+            buf.to_str() ?? ""
+        }
+        if !target.is_empty() && !out.contains(target) {
+            out.push(target)
+        }
+    }
+    out
+}
+
+/// Fetch and cryptographically verify `piece_index` from `meta.url_list` via HTTP `Range` requests.
+pub fn fetch_piece_from_meta_webseeds(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+    fetch_piece_from_webseed(meta.url_list, meta, piece_index, timeout_ms)?
+}
+
+/// Fetch `piece_index` via BEP 19 HTTP `Range: bytes=start-end` requests across the file spans
+/// covering the piece, enforcing size cap + timeout, and verifying SHA-1 (v1/hybrid) and/or
+/// SHA-256 Merkle root/piece layer (v2/hybrid) before returning the verified piece bytes.
+pub fn fetch_piece_from_webseed(
+    url_list: [str],
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+    let piece_count = meta.piece_count()
+    if piece_index >= piece_count {
+        fail WebSeedError.InvalidPiece {
+            piece_index: piece_index,
+            piece_count: piece_count,
+        }
+    }
+    let want_size = meta.piece_size(piece_index)
+    if want_size == 0 {
+        return []
+    }
+    if want_size > MAX_WEBSEED_PIECE_BYTES {
+        fail WebSeedError.PieceTooLarge {
+            size: want_size,
+            limit: MAX_WEBSEED_PIECE_BYTES,
+        }
+    }
+
+    // Collect valid HTTP(S) mirror base URLs.
+    let seeds: Vec<str> = []
+    for i in 0..url_list.len() {
+        let u = url_list[i]
+        if (u.starts_with("http://") || u.starts_with("https://")) && !seeds.contains(u) {
+            seeds.push(u.clone())
+        }
+    }
+    if seeds.len() == 0 {
+        fail WebSeedError.NoWebSeeds
+    }
+
+    let spans = compute_piece_spans(meta, piece_index, want_size)
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_WEBSEED_TIMEOUT_MS }
+
+    let last_err: WebSeedError = WebSeedError.NoWebSeeds
+    for s_idx in 0..seeds.len() {
+        let seed_url = seeds[s_idx]
+        let attempt = try fetch_piece_from_single_seed(seed_url, meta, spans, piece_index, want_size, eff_ms)
+        match move attempt {
+            .Ok(verified_bytes) => return verified_bytes,
+            .Err(err) => {
+                last_err = err
+            }
+        }
+    }
+    fail last_err
+}
+
+priv fn fetch_piece_from_single_seed(
+    seed_url: str,
+    meta: bitblood_proto.metainfo.Metainfo,
+    spans: [PieceFileSpan],
+    piece_index: u64,
+    want_size: u64,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+    let piece_buf = std.bytes.Bytes.with_capacity(want_size)
+    let single_seed: Vec<str> = [seed_url.clone()]
+
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.length == 0 {
+            continue
+        }
+        if sp.is_padding {
+            // BEP 47 padding files are virtual zero bytes and are never fetched over HTTP.
+            let zeros = Vec.filled(sp.length, 0u8)
+            piece_buf.push_bytes(zeros)
+            continue
+        }
+
+        let urls = build_webseed_urls(single_seed, meta, sp.file_index)
+        if urls.len() == 0 {
+            fail WebSeedError.Http {
+                url: seed_url.clone(),
+                status: 0u16,
+                reason: "could not construct webseed URL for file ${sp.file_index}",
+            }
+        }
+        let target_url = urls[0].clone()
+        let range_start = sp.file_offset
+        let range_end = sp.file_offset + sp.length - 1
+        let range_hdr = "bytes=${range_start}-${range_end}"
+
+        let req0 = http.ClientRequest.get(target_url.clone())
+            .with_timeout(http.ClientTimeout {
+                connect_ms: timeout_ms,
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            })
+            .with_max_response_bytes(sp.length)
+        let req = try {
+            req0.with_header("Range", range_hdr)?
+        } catch {
+            _ => fail WebSeedError.Http {
+                url: target_url.clone(),
+                status: 0u16,
+                reason: "invalid Range header",
+            },
+        }
+
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => fail WebSeedError.Http {
+                url: target_url.clone(),
+                status: 0u16,
+                reason: err.describe(),
+            },
+        }
+
+        if resp.status == 206u16 {
+            let body = resp.bytes()
+            if body.len() != sp.length {
+                fail WebSeedError.UnexpectedLength {
+                    url: target_url,
+                    got: body.len(),
+                    want: sp.length,
+                }
+            }
+            piece_buf.push_bytes(body)
+        } else if resp.status == 200u16 {
+            // Only accept 200 OK when requesting from byte 0 and body matches exact requested span.
+            let body = resp.bytes()
+            if range_start != 0 || body.len() != sp.length {
+                fail WebSeedError.UnexpectedLength {
+                    url: target_url,
+                    got: body.len(),
+                    want: sp.length,
+                }
+            }
+            piece_buf.push_bytes(body)
+        } else {
+            fail WebSeedError.Http {
+                url: target_url,
+                status: resp.status,
+                reason: "webseed returned HTTP ${resp.status}",
+            }
+        }
+    }
+
+    let piece_bytes = piece_buf.into_vec()
+    if piece_bytes.len() != want_size {
+        fail WebSeedError.UnexpectedLength {
+            url: seed_url.clone(),
+            got: piece_bytes.len(),
+            want: want_size,
+        }
+    }
+
+    if !verify_fetched_piece(meta, piece_index, piece_bytes) {
+        fail WebSeedError.HashMismatch { piece_index: piece_index }
+    }
+    piece_bytes
+}
+
+/// Verify fetched piece bytes against `meta` (SHA-1 for V1, BEP 52 SHA-256 Merkle root/layer
+/// for V2, and BOTH SHA-1 + SHA-256 for Hybrid).
+pub fn verify_fetched_piece(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    piece_bytes: [u8],
+) -> bool {
+    match meta.format {
+        bitblood_proto.metainfo.TorrentFormat.V1 => {
+            if piece_index >= meta.pieces.len() {
+                return false
+            }
+            let actual = std.crypto.sha1(piece_bytes)
+            std.crypto.ct_eq(actual, meta.pieces[piece_index])
+        },
+        bitblood_proto.metainfo.TorrentFormat.V2 => {
+            let .Some((expected_v2, file_len)) = meta.v2_piece_hash(piece_index) else {
+                return false
+            }
+            bitblood_proto.merkle.verify_piece_data(piece_bytes, expected_v2, meta.piece_length, file_len)
+        },
+        bitblood_proto.metainfo.TorrentFormat.Hybrid => {
+            if piece_index >= meta.pieces.len() {
+                return false
+            }
+            let actual_v1 = std.crypto.sha1(piece_bytes)
+            if !std.crypto.ct_eq(actual_v1, meta.pieces[piece_index]) {
+                return false
+            }
+            // Also verify BEP 52 SHA-256 Merkle hash over the non-padding portion of this piece.
+            if meta.v2_piece_hash(piece_index) is .Some((expected_v2, file_len)) {
+                let real_len = non_padding_piece_len(meta, piece_index, piece_bytes.len())
+                if real_len == 0 || real_len > piece_bytes.len() {
+                    return false
+                }
+                return bitblood_proto.merkle.verify_piece_data(
+                    piece_bytes[0..real_len],
+                    expected_v2,
+                    meta.piece_length,
+                    file_len,
+                )
+            }
+            true
+        },
+    }
+}
+
+priv fn non_padding_piece_len(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    piece_len: u64,
+) -> u64 {
+    let piece_start = piece_index * meta.piece_length
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        if f.length == 0 || f.is_padding {
+            continue
+        }
+        let f_end = f.offset + f.length
+        if piece_start >= f.offset && piece_start < f_end {
+            return std.num.min(piece_len, f_end - piece_start)
+        }
+    }
+    0
+}
+
+priv fn compute_piece_spans(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    want_size: u64,
+) -> Vec<PieceFileSpan> {
+    let spans: Vec<PieceFileSpan> = []
+    let cur_global = piece_index * meta.piece_length
+    let remaining = want_size
+
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        if f.length == 0 {
+            continue
+        }
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let take = std.num.min(remaining, avail)
+        spans.push(PieceFileSpan {
+            file_index: i,
+            file_offset: file_off,
+            length: take,
+            is_padding: f.is_padding,
+        })
+        cur_global += take
+        remaining -= take
+    }
+    spans
+}
+
+priv fn percent_encode_segment(seg: str) -> str {
+    bitblood_proto.magnet.percent_encode_bytes(std.bytes.of_str(seg))
+}

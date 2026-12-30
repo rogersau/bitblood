@@ -1,11 +1,240 @@
 namespace bitblood.daemon
 
+/// Fail-closed peer TCP listener binder honoring `cfg.bind_interface` VPN kill-switch.
+/// Refuses to fall back to `0.0.0.0` when `cfg.bind_interface` is non-empty and unavailable.
+pub fn bind_daemon_peer_listener(
+    cfg: bitblood.config.DaemonConfig,
+) -> std.os.Fd
+needs { std.sys.Fs, std.sys.Process, std.sys.Net }
+fails { bitblood.netbind.InterfaceBindError } {
+    bitblood.netbind.bind_tcp_listener_on_interface(cfg.bind_interface, cfg.peer_port)?
+}
+
+/// Initialize the engine's IP blocklist on startup when `cfg.blocklist_enabled` is true:
+/// loads `<config_dir>/blocklist.cache` and refreshes from `cfg.blocklist_url` when configured.
+pub fn init_daemon_blocklist(
+    mut eng: bitblood.engine.EngineState,
+) -> u64
+needs { std.sys.Fs, http.Client } {
+    if !eng.config.blocklist_enabled {
+        return 0
+    }
+    let cache_path = if !eng.config.config_dir.is_empty() {
+        std.path.join(eng.config.config_dir, "blocklist.cache")
+    } else {
+        ""
+    }
+    let cached = bitblood.blocklist.load_blocklist_file_or_empty(cache_path)
+    eng.set_blocklist(move cached)
+    let url = std.text.trim(eng.config.blocklist_url)
+    if !url.is_empty() {
+        let fetched = try bitblood.blocklist.fetch_blocklist_url(
+            url,
+            cache_path,
+            bitblood.blocklist.DEFAULT_BLOCKLIST_TIMEOUT_MS,
+            bitblood.blocklist.MAX_BLOCKLIST_BYTES,
+        )
+        if fetched is .Ok(bl) {
+            eng.set_blocklist(move bl)
+        }
+    }
+    eng.blocklist_size()
+}
+
+/// Fetch one missing wanted piece from `meta.url_list` (BEP 19 WebSeeds) outside the engine
+/// mutex, write it to disk via `storage.write_block_cached`, update picker/stats, and finalize
+/// the torrent if all wanted pieces are now verified. Returns `true` if a piece was fetched.
+pub fn try_webseed_piece(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    torrent_id: i64,
+    timeout_ms: u64,
+) -> bool
+needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let plan_opt: Option<(bitblood_proto.metainfo.Metainfo, bitblood_proto.metainfo.Metainfo, str, bool, str, u64)> =
+        std.sync.Shared.with_mutex(engine) { eng =>
+            let .Some(idx) = eng.find_by_id(torrent_id) else {
+                return .None
+            }
+            if eng.torrents[idx].status != bitblood.engine.STATUS_DOWNLOAD
+                || eng.torrents[idx].finalized
+            {
+                return .None
+            }
+            let .Some(meta) = eng.torrents[idx].meta else {
+                return .None
+            }
+            if meta.url_list.len() == 0 {
+                return .None
+            }
+            let .Some(picker) = eng.torrents[idx].picker else {
+                return .None
+            }
+            let pc = meta.piece_count()
+            let chosen: Option<u64> = .None
+            for p in 0..pc {
+                if !picker.have.has(p) && picker.is_piece_wanted(p) {
+                    chosen = .Some(p)
+                    break
+                }
+            }
+            let .Some(piece_idx) = chosen else {
+                return .None
+            }
+            let w_meta = eng.torrents[idx].wanted_meta() ?? meta.clone()
+            let (base, use_part) = eng.torrents[idx].active_dir(eng.config)
+            .Some((meta.clone(), move w_meta, base, use_part, eng.torrents[idx].download_dir.clone(), piece_idx))
+        }
+    let .Some((meta, finalize_meta, base, use_part, done_dir, piece_idx)) = plan_opt else {
+        return false
+    }
+
+    let fetched = try bitblood.webseed.fetch_piece_from_meta_webseeds(meta, piece_idx, timeout_ms)
+    let .Ok(piece_bytes) = move fetched else {
+        return false
+    }
+    let piece_sz = piece_bytes.len()
+
+    let fd_cache = bitblood.storage.FdCache.new(8)
+    let wrote = try {
+        bitblood.storage.write_block_cached(mut fd_cache, meta, base, use_part, piece_idx.to_u32(), 0u32, piece_bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    let verified = if wrote {
+        bitblood.storage.verify_piece_cached(mut fd_cache, meta, base, use_part, piece_idx.to_u32())
+    } else {
+        false
+    }
+    fd_cache.clear()
+    bitblood.storage.FdCache.close(move fd_cache)
+
+    if !wrote || !verified {
+        return false
+    }
+
+    let now_s = bitblood.engine.now_unix_secs()
+    let (just_completed, periodic_persist): (
+        bool,
+        Option<(str, i64, Vec<u8>, u64, u64)>,
+    ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let .Some(idx) = eng.find_by_id(torrent_id) else {
+            return (false, Option.None)
+        }
+        let completed = false
+        let persist_opt: Option<(str, i64, Vec<u8>, u64, u64)> = .None
+        if std.mem.replace(mut eng.torrents[idx].picker, Option.None) is .Some(picker) {
+            let already_have = picker.have.has(piece_idx)
+            if !already_have {
+                picker.mark_verified(piece_idx.to_u32())
+                eng.torrents[idx].downloaded += piece_sz
+                eng.session_downloaded += piece_sz
+                eng.torrents[idx].dl_window.record(now_s, piece_sz)
+                eng.torrents[idx].last_activity_ms = now_s * 1000
+                eng.torrents[idx].dirty_pieces += 1
+                eng.broadcast_have(torrent_id, piece_idx.to_u32())
+            }
+            let done = picker.is_complete()
+                || (picker.wanted_piece_count() > 0 && picker.is_wanted_complete())
+            if !already_have && done && !eng.torrents[idx].finalized {
+                completed = true
+            } else if !already_have && !eng.db_path.is_empty() {
+                persist_opt = .Some((
+                    eng.db_path.clone(),
+                    eng.torrents[idx].id,
+                    picker.have.bytes.clone(),
+                    eng.torrents[idx].downloaded,
+                    eng.torrents[idx].uploaded,
+                ))
+            }
+            eng.torrents[idx].picker = .Some(move picker)
+        }
+        eng.torrents[idx].refresh_activity(now_s)
+        (completed, move persist_opt)
+    }
+
+    if periodic_persist is .Some((db_path, tid, bf_bytes, dl_ever, ul_ever)) {
+        bitblood.engine.persist_torrent_progress(db_path, tid, bf_bytes, dl_ever, ul_ever)
+    }
+
+    if just_completed {
+        let fin_err_opt: Option<str> = try {
+            bitblood.storage.finalize_completed(finalize_meta, base, done_dir, use_part)?
+            .None
+        } catch {
+            err => .Some("finalize_completed failed: ${err}"),
+        }
+        if fin_err_opt is .Some(err_msg) {
+            let err_persist: Option<(str, bitblood.state.SavedTorrent)> =
+                std.sync.Shared.with_mutex(engine) { mut eng =>
+                    let .Some(idx) = eng.find_by_id(torrent_id) else {
+                        return .None
+                    }
+                    eng.torrents[idx].error_string = err_msg.clone()
+                    if eng.db_path.is_empty() {
+                        .None
+                    } else {
+                        .Some((eng.db_path.clone(), eng.torrents[idx].to_saved()))
+                    }
+                }
+            if err_persist is .Some((db_path, saved)) {
+                bitblood.engine.persist_saved_torrent(db_path, saved)
+            }
+        } else {
+            let (fin_persist, q_persist): (
+                Option<(str, bitblood.state.SavedTorrent)>,
+                (str, Vec<bitblood.state.SavedTorrent>),
+            ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+                let .Some(idx) = eng.find_by_id(torrent_id) else {
+                    return (Option.None, ("", []))
+                }
+                let done_now = bitblood.engine.now_unix_secs()
+                eng.torrents[idx].finalized = true
+                eng.torrents[idx].error_string = ""
+                eng.torrents[idx].done_at = done_now
+                eng.torrents[idx].last_activity_ms = done_now * 1000
+                eng.torrents[idx].eta = -1
+                eng.torrents[idx].dirty_pieces = 0
+                eng.torrents[idx].last_persist_s = done_now
+                if eng.torrents[idx].status == bitblood.engine.STATUS_DOWNLOAD {
+                    eng.torrents[idx].status = bitblood.engine.STATUS_SEED
+                }
+                eng.torrents[idx].pending_event = .Some(bitblood_proto.tracker.AnnounceEvent.Completed)
+                for ti in 0..eng.torrents[idx].tracker_entries.len() {
+                    eng.torrents[idx].tracker_entries[ti].next_announce_at = 0
+                }
+                eng.record_completed_event(idx, done_now)
+                let promoted_ids = eng.enforce_download_queue()
+                let promoted_rows: Vec<bitblood.state.SavedTorrent> = []
+                for pi in 0..promoted_ids.len() {
+                    if eng.find_by_id(promoted_ids[pi]) is .Some(pidx) {
+                        promoted_rows.push(eng.torrents[pidx].to_saved())
+                    }
+                }
+                if eng.db_path.is_empty() {
+                    (Option.None, ("", []))
+                } else {
+                    (
+                        .Some((eng.db_path.clone(), eng.torrents[idx].to_saved())),
+                        (eng.db_path.clone(), move promoted_rows),
+                    )
+                }
+            }
+            if fin_persist is .Some((db_path, saved)) {
+                bitblood.engine.persist_torrent_finalized(db_path, saved)
+            }
+            bitblood.engine.persist_saved_batch(q_persist.0, q_persist.1)
+        }
+    }
+    true
+}
+
 /// Run the full BitBlood daemon:
-///   1. Transmission JSON-RPC v17 + built-in Web UI (`http.serve_on`)
-///   2. Concurrent inbound BitTorrent TCP peer listener on `cfg.peer_port`
-///   3. Scalable bounded outbound peer dispatcher honoring `peer_limit_global` & `peer_limit_per_torrent`
+///   1. Transmission JSON-RPC v17/v18 + qBittorrent Web API v2 + Streaming + Web UI v2.5 (`http.serve_on`)
+///   2. Concurrent inbound BitTorrent TCP peer listener (with VPN interface kill-switch & MSE/PE)
+///   3. Scalable bounded outbound peer dispatcher (with SOCKS5, IP blocklist, and MSE/PE)
 ///   4. Non-blocking background torrent verifier (`process_verify_queue_unlocked`)
-///   5. Mainline DHT + tiered HTTP/HTTPS/UDP tracker coordinator + choker + watch-dir + periodic DB flush
+///   5. Mainline DHT + tiered HTTP/HTTPS/UDP tracker coordinator + WebSeeds + choker + watch-dir + periodic DB flush
 ///   6. SIGINT/SIGTERM graceful shutdown with Stopped announces and final SQLite state flush
 pub fn run_daemon(
     cfg: bitblood.config.DaemonConfig,
@@ -31,6 +260,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     let eng = bitblood.engine.EngineState.new(cfg, db_path)
     eng.load_from_db()
     eng.begin_session_stats()
+    let _ = init_daemon_blocklist(mut eng)
     let restored = eng.torrents.len()
 
     let rpc_bind_ip = bitblood_proto.tracker.parse_ipv4(cfg.rpc_bind_address) ?? [0u8, 0u8, 0u8, 0u8]
@@ -46,10 +276,10 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     defer std.sys.Net.close_quiet(move rpc_listener)
 
     let peer_listener = try {
-        std.sys.Net.listen(std.sys.SocketAddr.unspecified(cfg.peer_port), std.sys.ListenOptions { reuse_addr: true })?
+        bind_daemon_peer_listener(cfg)?
     } catch {
         err => {
-            std.sys.Stdio.eprintln("bitblood: failed to bind peer port ${cfg.peer_port}: $err")
+            std.sys.Stdio.eprintln("bitblood: failed to bind peer listener on port ${cfg.peer_port}: ${err.describe()}")
             return 1u8
         },
     }
@@ -59,6 +289,9 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
 
     let shared_eng = std.sync.Shared.new_mutex(move eng)
     defer std.sync.Shared.release_mutex(move shared_eng)
+
+    let shared_qbit = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+    defer std.sync.Shared.release_mutex(move shared_qbit)
 
     let stop = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop)
@@ -96,10 +329,12 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
             }
         }
 
-        // Task 1: Transmission RPC + Web UI HTTP server.
+        // Task 1: Transmission RPC v17/v18 + qBittorrent API v2 + Streaming + Web UI v2.5 HTTP server.
         let rpc_task = fork {
             let e = shared_eng.share()
             defer std.sync.Shared.release_mutex(move e)
+            let qs = shared_qbit.share()
+            defer std.sync.Shared.release_mutex(move qs)
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
             defer std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
@@ -108,7 +343,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                 tick_ms: .Some(500),
                 drain_ms: 2000,
             }
-            provide { bitblood.rpc.RpcApp(e) } {
+            provide { bitblood.rpc.RpcAppWithSessions(e, qs) } {
                 try {
                     http.serve_on(rpc_listener, opts) { _ms =>
                         if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
@@ -187,7 +422,7 @@ pub fn run_inbound_accept_loop(
     listener: std.os.Fd,
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let inbound_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     defer std.sync.Channel.close_drain(move inbound_ch) { move fd =>
         std.sys.Net.close_quiet(move fd)
@@ -253,7 +488,7 @@ pub fn run_outbound_dispatcher(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     dial_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks } {
     let spawn_ch: std.sync.Channel<(i64, bitblood_proto.wire.PeerAddr)> = std.sync.Channel.new(512)
     defer std.sync.Channel.release(move spawn_ch)
     scope {
@@ -264,6 +499,10 @@ pub fn run_outbound_dispatcher(
             match move recv_res {
                 .Ok((tid, paddr)) => {
                     let can_spawn = std.sync.Shared.with_mutex(engine) { mut eng =>
+                        if eng.is_ip_blocked_v4(paddr.ip) {
+                            eng.clear_dialing_peer(tid, paddr)
+                            return false
+                        }
                         let global_cap = eng.config.peer_limit_global
                         if active.len() >= global_cap || eng.total_connected_peers() >= global_cap {
                             eng.clear_dialing_peer(tid, paddr)
@@ -900,6 +1139,27 @@ priv fn run_coordinator(
                     eng.clear_dialing_peer(job.0, job.1)
                 }
             }
+        }
+
+        // 6b. BEP 19 WebSeed fallback: fetch a piece for active downloading torrents with url_list.
+        let webseed_tids: Vec<i64> = std.sync.Shared.with_mutex(engine) { eng =>
+            let out: Vec<i64> = []
+            for i in 0..eng.torrents.len() {
+                if eng.torrents[i].status == bitblood.engine.STATUS_DOWNLOAD && !eng.torrents[i].finalized {
+                    if eng.torrents[i].meta is .Some(m) {
+                        if m.url_list.len() > 0 {
+                            out.push(eng.torrents[i].id)
+                        }
+                    }
+                }
+            }
+            move out
+        }
+        for wi in 0..webseed_tids.len() {
+            if stop_requested(stop) {
+                break
+            }
+            let _ = try_webseed_piece(engine, webseed_tids[wi], 5000)
         }
 
         // 7. Tick DHT responder (secret rotation, peer pruning, 15-min bucket refresh, KRPC pump)

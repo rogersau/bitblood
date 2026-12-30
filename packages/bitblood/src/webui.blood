@@ -1,6 +1,6 @@
 namespace bitblood.webui
 
-/// Modern, zero-dependency, single-file Web UI v2 served at `/` and `<rpc-url>web/`
+/// Modern, zero-dependency, single-file Web UI v2.5 served at `/` and `<rpc-url>web/`
 /// when no external `web_home` directory is configured.
 /// Uses `GET <base>events` (SSE snapshot + ETag/304) with RPC fallback and standard
 /// Transmission CSRF session handshake.
@@ -92,7 +92,7 @@ pub fn index_html_for(rpc_url: str) -> str {
     line-height: 1.4;
     min-height: 100vh;
   }
-  button, input, select {
+  button, input, select, textarea {
     font-family: inherit;
     color: var(--text);
   }
@@ -117,7 +117,7 @@ pub fn index_html_for(rpc_url: str) -> str {
   button.active-toggle { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); font-weight: 600; }
   button.sm { padding: 4px 8px; font-size: 12px; border-radius: 6px; }
   button.icon-btn { padding: 7px 9px; }
-  input[type=text], input[type=number], input[type=time], input[type=search], select {
+  input[type=text], input[type=password], input[type=number], input[type=time], input[type=search], select, textarea {
     background: var(--bg-elev);
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -125,7 +125,8 @@ pub fn index_html_for(rpc_url: str) -> str {
     font-size: 13px;
     outline: none;
   }
-  input:focus, select:focus { border-color: var(--info); }
+  textarea { resize: vertical; min-height: 64px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  input:focus, select:focus, textarea:focus { border-color: var(--info); }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 
   /* Top Bar */
@@ -248,7 +249,19 @@ pub fn index_html_for(rpc_url: str) -> str {
     background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px;
     box-shadow: var(--shadow); display: flex; flex-direction: column;
   }
-  .modal.wide { max-width: 700px; }
+  .modal.wide { max-width: 720px; }
+  .modal.xl { max-width: 860px; }
+  .modal-tabs { display: flex; gap: 6px; padding: 8px 18px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .stream-stage { background: #000; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; min-height: 76px; }
+  .stream-stage video { width: 100%; max-height: 62vh; display: block; background: #000; }
+  .stream-stage audio { width: 100%; padding: 14px; background: var(--panel); }
+  .muted-note { font-size: 12px; color: var(--muted); }
+  .link-btn {
+    text-decoration: none; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12px;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .link-btn:hover { background: var(--panel-hover); border-color: var(--border-strong); }
   .modal-head {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 14px 18px; border-bottom: 1px solid var(--border);
@@ -336,6 +349,8 @@ pub fn index_html_for(rpc_url: str) -> str {
   </div>
   <div class="top-actions">
     <button id="turtleBtn" title="Toggle Alt-Speed (Turtle) Limits" onclick="toggleAltSpeed()">&#128034; Alt Speed</button>
+    <button id="searchRssBtn" title="Indexer Search &amp; RSS Auto-Downloader" onclick="openSearchRssModal()">Search / RSS</button>
+    <button id="createBtn" title="Create a .torrent file (v1, v2, or hybrid)" onclick="openCreateModal()">Create .torrent</button>
     <button id="themeBtn" title="Cycle Theme (System / Dark / Light)" onclick="cycleTheme()">Theme: System</button>
     <button id="settingsBtn" onclick="openSettingsModal()">Settings</button>
     <button id="addBtn" class="primary" onclick="openAddModal()">+ Add Torrent</button>
@@ -521,6 +536,28 @@ pub fn index_html_for(rpc_url: str) -> str {
         <label class="chk-line"><input type="checkbox" id="setPortFwd"> Port Forwarding (UPnP/NAT-PMP)</label>
       </div>
 
+      <div class="section-title">VPN, SOCKS5 Proxy &amp; IP Blocklist</div>
+      <div class="field-row">
+        <div class="field"><label for="setBindInterface">VPN Bind Interface</label><input id="setBindInterface" type="text" placeholder="wg0 / tun0 / eth0 (empty = all)"></div>
+        <div class="field"><label for="setSocks5Host">SOCKS5 Proxy Host</label><input id="setSocks5Host" type="text" placeholder="127.0.0.1"></div>
+        <div class="field"><label for="setSocks5Port">SOCKS5 Proxy Port</label><input id="setSocks5Port" type="number" min="1" max="65535" placeholder="1080"></div>
+      </div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setSocks5En"> Enable SOCKS5 Proxy</label>
+        <div class="field"><label for="setSocks5User">SOCKS5 Username</label><input id="setSocks5User" type="text" autocomplete="off"></div>
+        <div class="field"><label for="setSocks5Pass">SOCKS5 Password</label><input id="setSocks5Pass" type="password" autocomplete="off"></div>
+      </div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setBlocklistEn"> Enable IP Blocklist</label>
+        <div class="field"><label for="setBlocklistUrl">Blocklist URL (P2P / CIDR)</label><input id="setBlocklistUrl" type="text" placeholder="https://example.org/blocklist.p2p.gz"></div>
+      </div>
+
+      <div class="section-title">Streaming &amp; APIs</div>
+      <div class="field-row">
+        <label class="chk-line"><input type="checkbox" id="setStreamingEn"> Enable Inline Media Streaming</label>
+        <label class="chk-line"><input type="checkbox" id="setQbitApiEn"> Enable qBittorrent Web API v2</label>
+      </div>
+
       <div class="section-title">Completion Script &amp; Webhook</div>
       <label class="chk-line"><input type="checkbox" id="setScriptEn"> Run script on torrent completion</label>
       <div class="field-row">
@@ -531,6 +568,196 @@ pub fn index_html_for(rpc_url: str) -> str {
     <div class="modal-foot">
       <button onclick="closeSettingsModal()">Cancel</button>
       <button class="primary" onclick="saveSettingsModal()">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<!-- Inline Media Streaming Modal -->
+<div id="streamModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="streamModalTitle" onclick="if(event.target===this)closeStreamPlayer()">
+  <div class="modal xl">
+    <div class="modal-head">
+      <h3 id="streamModalTitle" style="word-break:break-word">Stream Media</h3>
+      <button class="sm" onclick="closeStreamPlayer()">Esc</button>
+    </div>
+    <div class="modal-body">
+      <div id="streamMediaHost" class="stream-stage"></div>
+      <div class="field">
+        <label for="streamDirectUrl">Direct Stream URL (for VLC / mpv / Kodi)</label>
+        <div class="inline-form">
+          <input id="streamDirectUrl" type="text" readonly>
+          <button class="sm primary" onclick="copyStreamUrl()">Copy Stream URL</button>
+          <a id="streamOpenRaw" class="link-btn" href="#" target="_blank" rel="noopener">Open Direct</a>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeStreamPlayer()">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Create .torrent Modal -->
+<div id="createModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="createModalTitle" onclick="if(event.target===this)closeCreateModal()">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3 id="createModalTitle">Create .torrent</h3>
+      <button class="sm" onclick="closeCreateModal()">Esc</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-row">
+        <div class="field">
+          <label for="createSource">Source File or Directory Path</label>
+          <input id="createSource" type="text" placeholder="/data/completed/MyRelease">
+        </div>
+        <div class="field">
+          <label for="createOutput">Output .torrent Path</label>
+          <input id="createOutput" type="text" placeholder="/data/watch/MyRelease.torrent">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="createFormat">Torrent Format</label>
+          <select id="createFormat">
+            <option value="v1">BitTorrent v1 (BEP 3)</option>
+            <option value="v2">BitTorrent v2 (BEP 52)</option>
+            <option value="hybrid">Hybrid v1 + v2 (BEP 52)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="createPieceSize">Piece Size</label>
+          <select id="createPieceSize">
+            <option value="0">Auto (recommended)</option>
+            <option value="16384">16 KiB</option>
+            <option value="32768">32 KiB</option>
+            <option value="65536">64 KiB</option>
+            <option value="131072">128 KiB</option>
+            <option value="262144">256 KiB</option>
+            <option value="524288">512 KiB</option>
+            <option value="1048576">1 MiB</option>
+            <option value="2097152">2 MiB</option>
+            <option value="4194304">4 MiB</option>
+            <option value="8388608">8 MiB</option>
+            <option value="16777216">16 MiB</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="createTrackers">Trackers (one announce URL per line)</label>
+        <textarea id="createTrackers" placeholder="https://tracker.example.org/announce&#10;udp://tracker.opentrackr.org:1337/announce"></textarea>
+      </div>
+      <div class="field">
+        <label for="createWebseeds">WebSeeds (BEP 19, one HTTP/HTTPS URL per line)</label>
+        <textarea id="createWebseeds" placeholder="https://mirror.example.org/releases/"></textarea>
+      </div>
+      <div class="field">
+        <label for="createComment">Comment (optional)</label>
+        <input id="createComment" type="text" placeholder="Created with BitBlood">
+      </div>
+      <label class="chk-line"><input type="checkbox" id="createPrivate"> Private torrent (BEP 27 — disables DHT, PEX, and LPD)</label>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeCreateModal()">Cancel</button>
+      <button id="createSubmitBtn" class="primary" onclick="submitCreateModal()">Create .torrent</button>
+    </div>
+  </div>
+</div>
+
+<!-- Search & RSS Modal -->
+<div id="searchRssModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="searchRssTitle" onclick="if(event.target===this)closeSearchRssModal()">
+  <div class="modal xl">
+    <div class="modal-head">
+      <h3 id="searchRssTitle">Indexer Search &amp; RSS Auto-Downloader</h3>
+      <button class="sm" onclick="closeSearchRssModal()">Esc</button>
+    </div>
+    <div id="srTabs" class="modal-tabs" role="tablist">
+      <button class="tab-btn active" data-srtab="search" onclick="setSearchRssTab('search')">Indexer Search</button>
+      <button class="tab-btn" data-srtab="rss" onclick="setSearchRssTab('rss')">RSS Auto-Downloader</button>
+    </div>
+    <div class="modal-body">
+      <div id="srTabSearch">
+        <div class="card-box">
+          <div class="inline-form">
+            <input id="idxSearchQuery" type="search" placeholder="Search configured indexers (Torznab / Prowlarr / Jackett)..." onkeydown="if(event.key==='Enter')runIndexerSearch()">
+            <select id="idxSearchCat" aria-label="Search category">
+              <option value="">All Categories</option>
+              <option value="2000">Movies (2000)</option>
+              <option value="5000">TV (5000)</option>
+              <option value="3000">Audio (3000)</option>
+              <option value="4000">PC / Software (4000)</option>
+              <option value="7000">Books (7000)</option>
+              <option value="8000">Other (8000)</option>
+            </select>
+            <button id="idxSearchBtn" class="primary" onclick="runIndexerSearch()">Search</button>
+          </div>
+          <div id="idxSearchResults"><div class="muted-note">Enter a query and click Search.</div></div>
+        </div>
+
+        <div class="card-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="section-title" style="margin:0;border:none;padding:0">Configured Indexers</div>
+            <button class="sm" onclick="loadIndexers()">Refresh</button>
+          </div>
+          <div id="idxList"><div class="muted-note">Loading indexers...</div></div>
+          <div class="section-title">Add Indexer</div>
+          <div class="field-row">
+            <div class="field"><label for="idxName">Name</label><input id="idxName" type="text" placeholder="Prowlarr / Jackett"></div>
+            <div class="field"><label for="idxUrl">Torznab API URL</label><input id="idxUrl" type="text" placeholder="http://prowlarr:9696/1/api"></div>
+            <div class="field"><label for="idxApiKey">API Key</label><input id="idxApiKey" type="password" placeholder="API key"></div>
+            <div class="field">
+              <label for="idxKind">Type</label>
+              <select id="idxKind">
+                <option value="torznab">Torznab</option>
+                <option value="prowlarr">Prowlarr</option>
+                <option value="jackett">Jackett</option>
+              </select>
+            </div>
+          </div>
+          <div><button class="sm primary" onclick="addIndexer()">+ Add Indexer</button></div>
+        </div>
+      </div>
+
+      <div id="srTabRss" style="display:none">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+          <span class="muted-note">Manage RSS/Atom feeds and automatic download filter rules.</span>
+          <div style="display:flex;gap:6px">
+            <button class="sm" onclick="loadRssState()">Refresh</button>
+            <button id="rssPollBtn" class="sm primary" onclick="pollRssNow()">Poll Now</button>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <div class="section-title" style="margin-top:0">RSS Feeds</div>
+          <div id="rssFeedList"><div class="muted-note">Loading feeds...</div></div>
+          <div class="field-row">
+            <div class="field"><label for="rssFeedName">Feed Name</label><input id="rssFeedName" type="text" placeholder="Linux Distros"></div>
+            <div class="field"><label for="rssFeedUrl">Feed URL</label><input id="rssFeedUrl" type="text" placeholder="https://example.org/rss.xml"></div>
+            <div class="field"><label for="rssFeedInterval">Poll Interval (sec)</label><input id="rssFeedInterval" type="number" min="60" value="900"></div>
+          </div>
+          <div><button class="sm primary" onclick="addRssFeed()">+ Add Feed</button></div>
+        </div>
+
+        <div class="card-box">
+          <div class="section-title" style="margin-top:0">Auto-Download Rules</div>
+          <div id="rssRuleList"><div class="muted-note">Loading rules...</div></div>
+          <div class="field-row">
+            <div class="field"><label for="rssRuleName">Rule Name</label><input id="rssRuleName" type="text" placeholder="Ubuntu LTS"></div>
+            <div class="field"><label for="rssRuleMust">Must Contain</label><input id="rssRuleMust" type="text" placeholder="ubuntu 24.04"></div>
+            <div class="field"><label for="rssRuleMustNot">Must Not Contain</label><input id="rssRuleMustNot" type="text" placeholder="beta rc"></div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label for="rssRuleLabel">Assign Label</label><input id="rssRuleLabel" type="text" placeholder="linux"></div>
+            <div class="field"><label for="rssRuleDir">Download Dir (optional)</label><input id="rssRuleDir" type="text" placeholder="/data/completed/linux"></div>
+          </div>
+          <div class="inline-form">
+            <label class="chk-line"><input type="checkbox" id="rssRuleGlob"> Glob wildcards (* / ?)</label>
+            <label class="chk-line"><input type="checkbox" id="rssRulePaused"> Add paused</label>
+            <button class="sm primary" onclick="addRssRule()">+ Add Rule</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeSearchRssModal()">Close</button>
     </div>
   </div>
 </div>
@@ -561,10 +788,13 @@ pub fn index_html_for(rpc_url: str) -> str {
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
 <script>
+const DEFAULT_BASE_PATH = "__BITBLOOD_DEFAULT_BASE__";
 const DEFAULT_RPC_PATH = "__BITBLOOD_DEFAULT_RPC__";
 const DEFAULT_EVENTS_PATH = "__BITBLOOD_DEFAULT_EVENTS__";
 const STATUS = {0:"Stopped",1:"CheckWait",2:"Checking",3:"Queued",4:"Downloading",5:"SeedWait",6:"Seeding"};
 const THEMES = ["system", "dark", "light"];
+const VIDEO_EXTS = [".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi"];
+const AUDIO_EXTS = [".mp3", ".flac", ".ogg", ".wav"];
 
 let sessionId = "";
 let refreshInFlight = false;
@@ -583,6 +813,29 @@ let inspectedTab = "files";
 let inspectedDetail = null;
 let inspectorFormDirty = false;
 let dragDepth = 0;
+
+let searchRssTab = "search";
+let lastSearchResults = [];
+let cachedIndexers = [];
+let cachedRss = { feeds: [], rules: [] };
+
+function resolveApiBase() {
+  const p = window.location.pathname || "/";
+  const baseNoSlash = DEFAULT_BASE_PATH.replace(/\/+$/, "");
+  if (baseNoSlash) {
+    const idx = p.indexOf(baseNoSlash + "/web");
+    if (idx >= 0) {
+      const pre = p.slice(0, idx);
+      return pre.endsWith("/") ? pre : (pre + "/");
+    }
+  }
+  const webMatch = p.match(/^(.*)\/web(?:\/.*)?$/);
+  if (webMatch) {
+    const pre = webMatch[1] || "";
+    return pre.endsWith("/") ? pre : (pre + "/");
+  }
+  return p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
+}
 
 function resolveBasePrefix() {
   const p = window.location.pathname || "/";
@@ -612,6 +865,7 @@ function resolveEventsUrl() {
 
 const RPC_URL = resolveRpcUrl();
 const EVENTS_URL = resolveEventsUrl();
+const API_BASE = resolveApiBase();
 
 /* Theme persistence */
 function applyTheme(t) {
@@ -713,6 +967,57 @@ async function rpc(method, args = {}) {
     throw new Error("HTTP " + r.status + (detail ? ": " + detail : ""));
   }
   return r.json();
+}
+
+async function apiFetch(relPath, opts = {}) {
+  const url = API_BASE + String(relPath || "").replace(/^\/+/, "");
+  const send = () => {
+    const hdrs = Object.assign({}, opts.headers || {});
+    if (sessionId) hdrs["X-Transmission-Session-Id"] = sessionId;
+    if (opts.body && !hdrs["Content-Type"]) hdrs["Content-Type"] = "application/json";
+    return fetch(url, Object.assign({}, opts, { credentials: "same-origin", headers: hdrs }));
+  };
+  let r = await send();
+  if (r.status === 409) {
+    sessionId = r.headers.get("X-Transmission-Session-Id") || "";
+    r = await send();
+  }
+  const text = await r.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch (_) {}
+  }
+  if (!r.ok) {
+    const detail = (data && (data.error || data.result || data.message)) ||
+      text.replace(/<[^>]*>/g, " ").trim().slice(0, 160);
+    throw new Error("HTTP " + r.status + (detail ? ": " + detail : ""));
+  }
+  return data !== null ? data : { ok: true, raw: text };
+}
+
+function mediaKindForName(name) {
+  const lower = String(name || "").toLowerCase();
+  for (const ext of VIDEO_EXTS) { if (lower.endsWith(ext)) return "video"; }
+  for (const ext of AUDIO_EXTS) { if (lower.endsWith(ext)) return "audio"; }
+  return null;
+}
+
+async function copyTextToClipboard(text, okLabel) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast(okLabel || "Copied to clipboard.", "ok");
+  } catch (e) {
+    showToast("Copy failed: " + (e.message || e), "err");
+  }
 }
 
 function parseSseSnapshot(text) {
@@ -1241,6 +1546,16 @@ async function openSettingsModal() {
     document.getElementById("setPex").checked = !!s["pex-enabled"];
     document.getElementById("setLpd").checked = !!s["lpd-enabled"];
     document.getElementById("setPortFwd").checked = !!s["port-forwarding-enabled"];
+    document.getElementById("setBindInterface").value = s["bind-interface"] || "";
+    document.getElementById("setSocks5En").checked = !!s["socks5-enabled"];
+    document.getElementById("setSocks5Host").value = s["socks5-host"] || "";
+    document.getElementById("setSocks5Port").value = s["socks5-port"] || 1080;
+    document.getElementById("setSocks5User").value = s["socks5-username"] || "";
+    document.getElementById("setSocks5Pass").value = s["socks5-password"] || "";
+    document.getElementById("setBlocklistEn").checked = !!s["blocklist-enabled"];
+    document.getElementById("setBlocklistUrl").value = s["blocklist-url"] || "";
+    document.getElementById("setStreamingEn").checked = s["streaming-enabled"] !== false;
+    document.getElementById("setQbitApiEn").checked = s["qbit-api-enabled"] !== false;
     document.getElementById("setScriptEn").checked = !!s["script-torrent-done-enabled"];
     document.getElementById("setScriptPath").value = s["script-torrent-done-filename"] || "";
     document.getElementById("setWebhookUrl").value = s["webhook-url"] || "";
@@ -1290,6 +1605,16 @@ async function saveSettingsModal() {
     "pex-enabled": document.getElementById("setPex").checked,
     "lpd-enabled": document.getElementById("setLpd").checked,
     "port-forwarding-enabled": document.getElementById("setPortFwd").checked,
+    "bind-interface": document.getElementById("setBindInterface").value.trim(),
+    "socks5-enabled": document.getElementById("setSocks5En").checked,
+    "socks5-host": document.getElementById("setSocks5Host").value.trim(),
+    "socks5-port": Math.max(1, Math.min(65535, parseInt(document.getElementById("setSocks5Port").value, 10) || 1080)),
+    "socks5-username": document.getElementById("setSocks5User").value,
+    "socks5-password": document.getElementById("setSocks5Pass").value,
+    "blocklist-enabled": document.getElementById("setBlocklistEn").checked,
+    "blocklist-url": document.getElementById("setBlocklistUrl").value.trim(),
+    "streaming-enabled": document.getElementById("setStreamingEn").checked,
+    "qbit-api-enabled": document.getElementById("setQbitApiEn").checked,
     "script-torrent-done-enabled": document.getElementById("setScriptEn").checked,
     "script-torrent-done-filename": document.getElementById("setScriptPath").value.trim(),
     "webhook-url": document.getElementById("setWebhookUrl").value.trim()
@@ -1371,6 +1696,10 @@ function renderInspectorBody() {
       const done = st.bytesCompleted !== undefined ? st.bytesCompleted : (f.bytesCompleted || 0);
       const pct = f.length > 0 ? Math.min(100, Math.round((done / f.length) * 1000) / 10) : 100;
       const prio = st.priority !== undefined ? st.priority : 0;
+      const mKind = mediaKindForName(f.name);
+      const streamCell = mKind
+        ? `<button class="sm" title="Stream / Play ${esc(mKind)}" onclick="openStreamPlayer(${t.id}, ${idx})">&#9654; Play</button>`
+        : `<span class="muted-note">&mdash;</span>`;
       return `<tr>
         <td><input type="checkbox" ${st.wanted !== false ? "checked" : ""} onchange="setFileWanted(${t.id}, ${idx}, this.checked)"></td>
         <td>
@@ -1385,6 +1714,7 @@ function renderInspectorBody() {
             <option value="1" ${prio === 1 ? "selected" : ""}>High</option>
           </select>
         </td>
+        <td style="white-space:nowrap">${streamCell}</td>
       </tr>`;
     }).join("");
     host.innerHTML = `
@@ -1393,7 +1723,7 @@ function renderInspectorBody() {
         <button class="sm" onclick="setAllFilesWanted(${t.id}, false)">Unwant All</button>
       </div>
       <table class="data-table">
-        <thead><tr><th>Get</th><th>File</th><th>Progress</th><th>Priority</th></tr></thead>
+        <thead><tr><th>Get</th><th>File</th><th>Progress</th><th>Priority</th><th>Stream</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>`;
     return;
@@ -1692,6 +2022,403 @@ async function saveTorrentLimits(tid) {
   }
 }
 
+/* Inline Media Streaming Player */
+function openStreamPlayer(tid, fileIdx) {
+  const files = (inspectedDetail && inspectedDetail.files) || [];
+  const f = files[fileIdx];
+  const fileName = (f && f.name) ? f.name : ("File #" + fileIdx);
+  const kind = mediaKindForName(fileName) || "video";
+  const relUrl = API_BASE + "stream/" + encodeURIComponent(String(tid)) + "/" + encodeURIComponent(String(fileIdx));
+  let fullUrl = relUrl;
+  try { fullUrl = new URL(relUrl, window.location.href).href; } catch (_) {}
+
+  document.getElementById("streamModalTitle").textContent = "Stream: " + fileName;
+  const host = document.getElementById("streamMediaHost");
+  host.innerHTML = "";
+  const mediaEl = document.createElement(kind === "audio" ? "audio" : "video");
+  mediaEl.controls = true;
+  mediaEl.autoplay = true;
+  mediaEl.preload = "metadata";
+  mediaEl.src = relUrl;
+  mediaEl.onerror = () => {
+    showToast("Browser could not decode this stream directly. Copy the direct URL for VLC/mpv.", "warn");
+  };
+  host.appendChild(mediaEl);
+
+  document.getElementById("streamDirectUrl").value = fullUrl;
+  const rawLink = document.getElementById("streamOpenRaw");
+  if (rawLink) rawLink.href = relUrl;
+  document.getElementById("streamModal").classList.add("open");
+}
+
+function closeStreamPlayer() {
+  const host = document.getElementById("streamMediaHost");
+  if (host) {
+    host.querySelectorAll("video, audio").forEach(el => {
+      try { el.pause(); } catch (_) {}
+      el.removeAttribute("src");
+      try { el.load(); } catch (_) {}
+    });
+    host.innerHTML = "";
+  }
+  document.getElementById("streamModal").classList.remove("open");
+}
+
+function copyStreamUrl() {
+  const val = document.getElementById("streamDirectUrl").value;
+  if (!val) return;
+  copyTextToClipboard(val, "Direct stream URL copied for VLC/mpv.");
+}
+
+/* Create .torrent Modal */
+function openCreateModal() {
+  document.getElementById("createSource").value = "";
+  document.getElementById("createOutput").value = "";
+  document.getElementById("createFormat").value = "v1";
+  document.getElementById("createPieceSize").value = "0";
+  document.getElementById("createTrackers").value = "";
+  document.getElementById("createWebseeds").value = "";
+  document.getElementById("createComment").value = "";
+  document.getElementById("createPrivate").checked = false;
+  document.getElementById("createModal").classList.add("open");
+  setTimeout(() => document.getElementById("createSource").focus(), 30);
+}
+
+function closeCreateModal() {
+  document.getElementById("createModal").classList.remove("open");
+}
+
+function parseLinesInput(raw) {
+  return String(raw || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+}
+
+async function submitCreateModal() {
+  const sourcePath = document.getElementById("createSource").value.trim();
+  const outputPath = document.getElementById("createOutput").value.trim();
+  const format = document.getElementById("createFormat").value || "v1";
+  const pieceSize = parseInt(document.getElementById("createPieceSize").value, 10) || 0;
+  const trackers = parseLinesInput(document.getElementById("createTrackers").value);
+  const webseeds = parseLinesInput(document.getElementById("createWebseeds").value);
+  const comment = document.getElementById("createComment").value.trim();
+  const isPrivate = document.getElementById("createPrivate").checked;
+
+  if (!sourcePath) { showToast("Enter a source file or directory path.", "warn"); return; }
+  if (!outputPath) { showToast("Enter an output .torrent file path.", "warn"); return; }
+
+  const btn = document.getElementById("createSubmitBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("api/torrent/create", {
+      method: "POST",
+      body: JSON.stringify({
+        source_path: sourcePath,
+        output_path: outputPath,
+        format,
+        piece_size: pieceSize,
+        trackers,
+        webseeds,
+        comment,
+        is_private: isPrivate,
+        "private": isPrivate
+      })
+    });
+    const hash = res.info_hash_v1 || res.info_hash_v2 || res.hash || "";
+    showToast("Created .torrent: " + (res.output_path || outputPath) + (hash ? " (" + hash.slice(0, 12) + "...)" : ""), "ok");
+    closeCreateModal();
+    refresh(true);
+  } catch (e) {
+    showToast("Create .torrent failed: " + (e.message || e), "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* Search & RSS Modal */
+function openSearchRssModal(initialTab = "search") {
+  document.getElementById("searchRssModal").classList.add("open");
+  setSearchRssTab(initialTab);
+  loadIndexers();
+  loadRssState();
+}
+
+function closeSearchRssModal() {
+  document.getElementById("searchRssModal").classList.remove("open");
+}
+
+function setSearchRssTab(tab) {
+  searchRssTab = tab === "rss" ? "rss" : "search";
+  document.querySelectorAll("#srTabs .tab-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.srtab === searchRssTab);
+  });
+  document.getElementById("srTabSearch").style.display = searchRssTab === "search" ? "block" : "none";
+  document.getElementById("srTabRss").style.display = searchRssTab === "rss" ? "block" : "none";
+}
+
+async function runIndexerSearch() {
+  const q = document.getElementById("idxSearchQuery").value.trim();
+  const cat = document.getElementById("idxSearchCat").value;
+  if (!q) { showToast("Enter a search query first.", "warn"); return; }
+  const host = document.getElementById("idxSearchResults");
+  host.innerHTML = `<div class="muted-note">Searching indexers...</div>`;
+  const btn = document.getElementById("idxSearchBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const qs = "q=" + encodeURIComponent(q) + (cat ? "&cat=" + encodeURIComponent(cat) : "");
+    const data = await apiFetch("api/search?" + qs, { method: "GET" });
+    lastSearchResults = Array.isArray(data) ? data : (data.results || data.items || []);
+    renderSearchResults();
+  } catch (e) {
+    host.innerHTML = `<div class="muted-note" style="color:var(--accent)">Search failed: ${esc(e.message || e)}</div>`;
+    showToast("Search failed: " + (e.message || e), "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderSearchResults() {
+  const host = document.getElementById("idxSearchResults");
+  if (!lastSearchResults.length) {
+    host.innerHTML = `<div class="muted-note">No results found.</div>`;
+    return;
+  }
+  const rows = lastSearchResults.map((item, idx) => {
+    const seeders = item.seeders !== undefined ? item.seeders : (item.seeds !== undefined ? item.seeds : "?");
+    const peers = item.peers !== undefined ? item.peers : (item.leechers !== undefined ? item.leechers : "?");
+    const size = item.size_bytes !== undefined ? item.size_bytes : (item.size || 0);
+    const indexer = item.indexer || item.indexer_name || item.source || "-";
+    return `<tr>
+      <td style="word-break:break-word">${esc(item.title || item.name || "Untitled")}</td>
+      <td style="white-space:nowrap">${fmtBytes(Number(size) || 0)}</td>
+      <td style="white-space:nowrap">${esc(seeders)} / ${esc(peers)}</td>
+      <td>${esc(indexer)}</td>
+      <td><button class="sm primary" onclick="downloadSearchResult(${idx})">Download</button></td>
+    </tr>`;
+  }).join("");
+  host.innerHTML = `<table class="data-table">
+    <thead><tr><th>Title</th><th>Size</th><th>S / P</th><th>Indexer</th><th></th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+async function downloadSearchResult(idx) {
+  const item = lastSearchResults[idx];
+  if (!item) return;
+  const uri = item.magnet_uri || item.magnet || item.download_url || item.downloadUrl || item.link || "";
+  if (!uri) { showToast("Result has no magnet or download URL.", "warn"); return; }
+  try {
+    const res = await rpc("torrent-add", { filename: uri });
+    if (res.result !== "success") throw new Error(res.result || "torrent-add failed");
+    showToast("Queued download: " + (item.title || "torrent"), "ok");
+    refresh(true);
+  } catch (e) {
+    showToast("Download failed: " + (e.message || e), "err");
+  }
+}
+
+async function loadIndexers() {
+  const host = document.getElementById("idxList");
+  try {
+    const data = await apiFetch("api/indexers", { method: "GET" });
+    cachedIndexers = Array.isArray(data) ? data : (data.indexers || []);
+    if (!cachedIndexers.length) {
+      host.innerHTML = `<div class="muted-note">No indexers configured yet.</div>`;
+      return;
+    }
+    const rows = cachedIndexers.map((ix, idx) => `<tr>
+      <td>${esc(ix.name || ix.id || ("Indexer #" + (idx + 1)))}</td>
+      <td style="word-break:break-all"><code>${esc(ix.url || "")}</code></td>
+      <td>${esc(ix.kind || ix.type || "torznab")}</td>
+      <td><button class="sm danger" onclick="deleteIndexer(${idx})">Delete</button></td>
+    </tr>`).join("");
+    host.innerHTML = `<table class="data-table">
+      <thead><tr><th>Name</th><th>URL</th><th>Type</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  } catch (e) {
+    host.innerHTML = `<div class="muted-note">Indexers API unavailable: ${esc(e.message || e)}</div>`;
+  }
+}
+
+async function addIndexer() {
+  const name = document.getElementById("idxName").value.trim();
+  const url = document.getElementById("idxUrl").value.trim();
+  const apiKey = document.getElementById("idxApiKey").value.trim();
+  const kind = document.getElementById("idxKind").value || "torznab";
+  if (!name || !url) { showToast("Enter indexer name and URL.", "warn"); return; }
+  const id = "idx-" + Date.now();
+  try {
+    await apiFetch("api/indexers", {
+      method: "POST",
+      body: JSON.stringify({ id, name, url, api_key: apiKey, kind, categories: [], enabled: true })
+    });
+    document.getElementById("idxName").value = "";
+    document.getElementById("idxUrl").value = "";
+    document.getElementById("idxApiKey").value = "";
+    showToast("Indexer added: " + name, "ok");
+    await loadIndexers();
+  } catch (e) {
+    showToast("Add indexer failed: " + (e.message || e), "err");
+  }
+}
+
+async function deleteIndexer(idx) {
+  const ix = cachedIndexers[idx];
+  if (!ix) return;
+  const id = ix.id || ix.name || String(idx);
+  try {
+    await apiFetch("api/indexers?id=" + encodeURIComponent(id), { method: "DELETE" });
+    showToast("Indexer removed: " + (ix.name || id), "ok");
+    await loadIndexers();
+  } catch (e) {
+    showToast("Delete indexer failed: " + (e.message || e), "err");
+  }
+}
+
+async function loadRssState() {
+  const feedHost = document.getElementById("rssFeedList");
+  const ruleHost = document.getElementById("rssRuleList");
+  try {
+    const data = await apiFetch("api/rss", { method: "GET" });
+    cachedRss = {
+      feeds: Array.isArray(data.feeds) ? data.feeds : [],
+      rules: Array.isArray(data.rules) ? data.rules : []
+    };
+    if (!cachedRss.feeds.length) {
+      feedHost.innerHTML = `<div class="muted-note">No RSS feeds configured.</div>`;
+    } else {
+      const rows = cachedRss.feeds.map((f, idx) => `<tr>
+        <td>${esc(f.name || f.id)}</td>
+        <td style="word-break:break-all"><code>${esc(f.url || "")}</code></td>
+        <td style="white-space:nowrap">${esc(f.interval_secs || 900)}s</td>
+        <td>${f.last_error ? `<span style="color:var(--accent)">${esc(f.last_error)}</span>` : (f.enabled === false ? "Disabled" : "OK")}</td>
+        <td><button class="sm danger" onclick="deleteRssEntry('feed', ${idx})">Delete</button></td>
+      </tr>`).join("");
+      feedHost.innerHTML = `<table class="data-table">
+        <thead><tr><th>Name</th><th>URL</th><th>Interval</th><th>Status</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    }
+    if (!cachedRss.rules.length) {
+      ruleHost.innerHTML = `<div class="muted-note">No auto-download rules configured.</div>`;
+    } else {
+      const rows = cachedRss.rules.map((r, idx) => `<tr>
+        <td>${esc(r.name || r.id)}</td>
+        <td><code>${esc(r.must_contain || "*")}</code>${r.must_not_contain ? ` <span class="muted-note">not: ${esc(r.must_not_contain)}</span>` : ""}</td>
+        <td>${esc(r.label || "-")}</td>
+        <td>${r.use_glob ? "Glob" : "Substr"}${r.paused ? " / Paused" : ""}</td>
+        <td><button class="sm danger" onclick="deleteRssEntry('rule', ${idx})">Delete</button></td>
+      </tr>`).join("");
+      ruleHost.innerHTML = `<table class="data-table">
+        <thead><tr><th>Rule</th><th>Match Filter</th><th>Label</th><th>Mode</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    }
+  } catch (e) {
+    const msg = `<div class="muted-note">RSS API unavailable: ${esc(e.message || e)}</div>`;
+    feedHost.innerHTML = msg;
+    ruleHost.innerHTML = msg;
+  }
+}
+
+async function addRssFeed() {
+  const name = document.getElementById("rssFeedName").value.trim();
+  const url = document.getElementById("rssFeedUrl").value.trim();
+  const intervalSecs = Math.max(60, parseInt(document.getElementById("rssFeedInterval").value, 10) || 900);
+  if (!name || !url) { showToast("Enter RSS feed name and URL.", "warn"); return; }
+  const id = "feed-" + Date.now();
+  try {
+    await apiFetch("api/rss", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "feed",
+        feed: { id, name, url, interval_secs: intervalSecs, enabled: true }
+      })
+    });
+    document.getElementById("rssFeedName").value = "";
+    document.getElementById("rssFeedUrl").value = "";
+    showToast("RSS feed added: " + name, "ok");
+    await loadRssState();
+  } catch (e) {
+    showToast("Add RSS feed failed: " + (e.message || e), "err");
+  }
+}
+
+async function addRssRule() {
+  const name = document.getElementById("rssRuleName").value.trim();
+  const mustContain = document.getElementById("rssRuleMust").value.trim();
+  const mustNotContain = document.getElementById("rssRuleMustNot").value.trim();
+  const label = document.getElementById("rssRuleLabel").value.trim();
+  const downloadDir = document.getElementById("rssRuleDir").value.trim();
+  const useGlob = document.getElementById("rssRuleGlob").checked;
+  const paused = document.getElementById("rssRulePaused").checked;
+  if (!name) { showToast("Enter a rule name.", "warn"); return; }
+  const id = "rule-" + Date.now();
+  try {
+    await apiFetch("api/rss", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "rule",
+        rule: {
+          id,
+          name,
+          enabled: true,
+          feed_ids: [],
+          must_contain: mustContain,
+          must_not_contain: mustNotContain,
+          use_glob: useGlob,
+          download_dir: downloadDir,
+          label,
+          paused
+        }
+      })
+    });
+    document.getElementById("rssRuleName").value = "";
+    document.getElementById("rssRuleMust").value = "";
+    document.getElementById("rssRuleMustNot").value = "";
+    document.getElementById("rssRuleLabel").value = "";
+    document.getElementById("rssRuleDir").value = "";
+    document.getElementById("rssRuleGlob").checked = false;
+    document.getElementById("rssRulePaused").checked = false;
+    showToast("RSS rule added: " + name, "ok");
+    await loadRssState();
+  } catch (e) {
+    showToast("Add RSS rule failed: " + (e.message || e), "err");
+  }
+}
+
+async function deleteRssEntry(kind, idx) {
+  const list = kind === "rule" ? cachedRss.rules : cachedRss.feeds;
+  const entry = list[idx];
+  if (!entry) return;
+  const id = entry.id || entry.name || String(idx);
+  try {
+    await apiFetch("api/rss?kind=" + encodeURIComponent(kind) + "&id=" + encodeURIComponent(id), {
+      method: "DELETE"
+    });
+    showToast("Removed RSS " + kind + ": " + (entry.name || id), "ok");
+    await loadRssState();
+  } catch (e) {
+    showToast("Delete RSS " + kind + " failed: " + (e.message || e), "err");
+  }
+}
+
+async function pollRssNow() {
+  const btn = document.getElementById("rssPollBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("api/rss/poll", { method: "POST" });
+    const added = res.added !== undefined ? res.added : (res.torrents_added || 0);
+    const checked = res.feeds_polled !== undefined ? res.feeds_polled : (res.feeds || 0);
+    showToast("RSS poll complete (" + checked + " feed(s), " + added + " added).", "ok");
+    await loadRssState();
+    refresh(true);
+  } catch (e) {
+    showToast("RSS poll failed: " + (e.message || e), "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* Keyboard Shortcuts */
 document.addEventListener("keydown", ev => {
   const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
@@ -1703,7 +2430,10 @@ document.addEventListener("keydown", ev => {
     return;
   }
   if (ev.key === "Escape") {
-    if (document.getElementById("addModal").classList.contains("open")) closeAddModal();
+    if (document.getElementById("streamModal").classList.contains("open")) closeStreamPlayer();
+    else if (document.getElementById("createModal").classList.contains("open")) closeCreateModal();
+    else if (document.getElementById("searchRssModal").classList.contains("open")) closeSearchRssModal();
+    else if (document.getElementById("addModal").classList.contains("open")) closeAddModal();
     else if (document.getElementById("settingsModal").classList.contains("open")) closeSettingsModal();
     else if (document.getElementById("inspectorDrawer").classList.contains("open")) closeInspector();
   }
@@ -1715,7 +2445,8 @@ setInterval(() => refresh(false), 2000);
 </body>
 </html>
 """##
-    let step1 = std.text.replace(html_template, "__BITBLOOD_DEFAULT_RPC__", default_rpc)
+    let step0 = std.text.replace(html_template, "__BITBLOOD_DEFAULT_BASE__", norm)
+    let step1 = std.text.replace(step0, "__BITBLOOD_DEFAULT_RPC__", default_rpc)
     std.text.replace(step1, "__BITBLOOD_DEFAULT_EVENTS__", default_events)
 }
 

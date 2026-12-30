@@ -1,0 +1,839 @@
+namespace bitblood.auth
+
+@derive(Eq, Show)
+pub enum AuthError {
+    InvalidUsername { reason: str },
+    UserAlreadyExists { username: str },
+    UserNotFound { username: str },
+    CryptoError { reason: str },
+    Json { msg: str },
+    Io { err: std.sys.IoError },
+}
+
+pub fn AuthError.describe(err: AuthError) -> str {
+    match err {
+        AuthError.InvalidUsername { reason } => "invalid username: ${reason}",
+        AuthError.UserAlreadyExists { username } => "user already exists: ${username}",
+        AuthError.UserNotFound { username } => "user not found: ${username}",
+        AuthError.CryptoError { reason } => "auth crypto error: ${reason}",
+        AuthError.Json { msg } => "auth JSON error: ${msg}",
+        AuthError.Io { err: ioe } => "auth I/O error: ${ioe}",
+    }
+}
+
+/// Role assigned to a BitBlood user account.
+@derive(Copy, Eq, Show)
+pub enum UserRole {
+    Admin,
+    User,
+    ReadOnly,
+}
+
+pub fn UserRole.as_str(role: UserRole) -> str {
+    match role {
+        UserRole.Admin => "admin",
+        UserRole.User => "user",
+        UserRole.ReadOnly => "readonly",
+    }
+}
+
+pub fn parse_user_role(raw: str) -> Option<UserRole> {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "admin" { return .Some(UserRole.Admin) }
+    if lower == "user" { return .Some(UserRole.User) }
+    if lower == "readonly" || lower == "read_only" || lower == "read-only" {
+        return .Some(UserRole.ReadOnly)
+    }
+    .None
+}
+
+/// Coarse RBAC action checked via `role_allows`.
+@derive(Copy, Eq, Show)
+pub enum AuthAction {
+    Read,
+    WriteTorrents,
+    DeleteData,
+    AdminConfig,
+}
+
+/// Evaluate the RBAC matrix for `role` performing `action`:
+/// - `Admin`: all actions (`Read`, `WriteTorrents`, `DeleteData`, `AdminConfig`)
+/// - `User`: `Read`, `WriteTorrents`, `DeleteData` (denied `AdminConfig`)
+/// - `ReadOnly`: `Read` only
+pub fn role_allows(role: UserRole, action: AuthAction) -> bool {
+    match role {
+        UserRole.Admin => true,
+        UserRole.User => match action {
+            AuthAction.Read | AuthAction.WriteTorrents | AuthAction.DeleteData => true,
+            AuthAction.AdminConfig => false,
+        },
+        UserRole.ReadOnly => match action {
+            AuthAction.Read => true,
+            AuthAction.WriteTorrents | AuthAction.DeleteData | AuthAction.AdminConfig => false,
+        },
+    }
+}
+
+/// Authentication mechanism that authenticated an HTTP request.
+@derive(Copy, Eq, Show)
+pub enum AuthMethod {
+    ApiKey,
+    Bearer,
+    Basic,
+    TrustedProxy,
+}
+
+/// Outcome of `authenticate_request`.
+@derive(Eq, Show)
+pub enum AuthResult {
+    Authenticated {
+        username: str,
+        role: UserRole,
+        allowed_root: str,
+        method: AuthMethod,
+    },
+    Unauthenticated {
+        reason: str,
+    },
+    Forbidden {
+        reason: str,
+    },
+}
+
+pub fn AuthResult.is_authenticated(res: AuthResult) -> bool {
+    res is AuthResult.Authenticated { .. }
+}
+
+pub fn AuthResult.allows(res: AuthResult, action: AuthAction) -> bool {
+    match res {
+        AuthResult.Authenticated { role, .. } => role_allows(role, action),
+        _ => false,
+    }
+}
+
+/// Stored metadata + SHA-256 hash of a user's API key (plaintext key is never stored).
+@derive(Eq, Show)
+pub struct ApiKeyRecord {
+    pub id: str = "",
+    pub name: str = "",
+    pub key_prefix: str = "",
+    pub key_hash: str = "",
+    pub created_at: i64 = 0,
+}
+
+/// Persistent user account record stored in `<config_dir>/users.json`.
+@derive(Eq, Show)
+pub struct UserAccount {
+    pub username: str = "",
+    pub password_hash: str = "",
+    pub role: UserRole = UserRole.User,
+    pub api_keys: Vec<ApiKeyRecord> = [],
+    pub allowed_root: str = "",
+    pub enabled: bool = true,
+}
+
+/// Persistent multi-user authentication & RBAC store (`<config_dir>/users.json`).
+@derive(Eq, Show)
+pub struct AuthStore {
+    pub users: Vec<UserAccount> = [],
+}
+
+pub fn AuthStore.default() -> AuthStore {
+    AuthStore { users: [] }
+}
+
+// ============================================================================
+// Password & API Key Hashing (Constant-Time Verification)
+// ============================================================================
+
+/// Hash `plaintext` with an explicit `salt` as `sha256$<salt>$<64-hex-digest>`.
+pub fn hash_password_with_salt(plaintext: str, salt: str) -> str {
+    let material = "${salt}:${plaintext}"
+    let digest = std.crypto.sha256(std.bytes.of_str(material))
+    let hex = std.enc.hex_str(digest)
+    let out = std.bytes.Bytes.with_capacity(8 + salt.len() + hex.len())
+    out.push_str("sha256")
+    out.push_byte('$')
+    out.push_str(salt)
+    out.push_byte('$')
+    out.push_str(hex)
+    out.to_str() ?? ""
+}
+
+/// Hash `plaintext` with a fresh 16-byte CSPRNG salt (`sha256$<32-hex-salt>$<64-hex-digest>`).
+pub fn hash_password(plaintext: str) -> str needs { std.sys.Random } fails { AuthError } {
+    let salt_bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        err => fail AuthError.CryptoError { reason: "CSPRNG failure: ${err}" },
+    }
+    let salt_hex = std.enc.hex_str(salt_bytes)
+    hash_password_with_salt(plaintext, salt_hex)
+}
+
+/// Compute lowercase hex SHA-256 of an API key string.
+pub fn hash_api_key(raw_key: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(raw_key)))
+}
+
+/// Constant-time verification of `candidate` against `stored_hash`.
+///
+/// Supports:
+/// - Salted SHA-256: `sha256$<salt>$<64-hex-digest>`
+/// - Transmission salted SHA-1: `{<40-hex-sha1(pw+salt)><salt>}`
+/// - Unsalted `{sha1}<40-hex-sha1(pw)>`
+///
+/// Never accepts raw unhashed plaintext values in `stored_hash`.
+pub fn verify_password_hash(stored_hash: str, candidate: str) -> bool {
+    if stored_hash.is_empty() {
+        return false
+    }
+    // 1. Salted SHA-256: sha256$<salt>$<64-hex>
+    if stored_hash.starts_with("sha256") && stored_hash.len() > 7 && stored_hash.byte(6) == '$' {
+        let raw = std.bytes.of_str(stored_hash)
+        let second_opt = find_byte_from(raw, 7, '$')
+        let .Some(second) = second_opt else {
+            return false
+        }
+        let salt = std.text.from_utf8_lossy(raw[7..second])
+        let expected_hex = std.text.from_utf8_lossy(raw[(second + 1)..raw.len()])
+        if salt.is_empty() || expected_hex.len() != 64 || !is_hex_range(expected_hex, 0, 64) {
+            return false
+        }
+        let actual = hash_password_with_salt(candidate, salt)
+        let expected_norm = std.bytes.Bytes.with_capacity(stored_hash.len())
+        expected_norm.push_str("sha256")
+        expected_norm.push_byte('$')
+        expected_norm.push_str(salt)
+        expected_norm.push_byte('$')
+        expected_norm.push_str(std.text.ascii_lower_str(expected_hex))
+        let exp_str = expected_norm.to_str() ?? ""
+        return std.crypto.ct_eq(std.bytes.of_str(actual), std.bytes.of_str(exp_str))
+    }
+
+    // 2. Literal `{sha1}<40-hex>` format (case-insensitive `{sha1}` prefix).
+    if stored_hash.len() == 46 {
+        let raw = std.bytes.of_str(stored_hash)
+        let prefix = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..6]))
+        if prefix == "{sha1}" && is_hex_range(stored_hash, 6, 46) {
+            let expected_hex = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[6..46]))
+            let actual_hex = std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(candidate)))
+            return std.crypto.ct_eq(std.bytes.of_str(actual_hex), std.bytes.of_str(expected_hex))
+        }
+    }
+
+    // 3. Transmission salted SHA-1 format: `{<40-hex-digest><salt>}`.
+    if stored_hash.len() >= 41 && stored_hash.byte(0) == '{' && is_hex_range(stored_hash, 1, 41) {
+        return bitblood.config.verify_rpc_password(stored_hash, candidate)
+    }
+
+    false
+}
+
+// ============================================================================
+// User & API Key Management
+// ============================================================================
+
+/// Add a new user with a salted SHA-256 password hash (empty `password` creates an
+/// API-key / SSO-only account that cannot authenticate via Basic Auth).
+pub fn AuthStore.add_user(
+    mut store: AuthStore,
+    username: str,
+    password: str,
+    role: UserRole,
+    allowed_root: str,
+) -> UserAccount needs { std.sys.Random } fails { AuthError } {
+    validate_username(username)?
+    if store.find_user_index(username).is_some() {
+        fail AuthError.UserAlreadyExists { username: username.clone() }
+    }
+    let pw_hash = if password.is_empty() {
+        ""
+    } else {
+        hash_password(password)?
+    }
+    let acct = UserAccount {
+        username: username.clone(),
+        password_hash: pw_hash,
+        role: role,
+        api_keys: [],
+        allowed_root: allowed_root.clone(),
+        enabled: true,
+    }
+    store.users.push(acct.clone())
+    acct
+}
+
+pub fn add_user(
+    mut store: AuthStore,
+    username: str,
+    password: str,
+    role: UserRole,
+    allowed_root: str,
+) -> UserAccount needs { std.sys.Random } fails { AuthError } {
+    store.add_user(username, password, role, allowed_root)?
+}
+
+/// Add a pre-constructed `UserAccount` (for example with a Transmission `{sha1}` hash).
+pub fn AuthStore.add_user_account(
+    mut store: AuthStore,
+    acct: UserAccount,
+) fails { AuthError } {
+    validate_username(acct.username)?
+    if store.find_user_index(acct.username).is_some() {
+        fail AuthError.UserAlreadyExists { username: acct.username.clone() }
+    }
+    store.users.push(acct.clone())
+}
+
+/// Remove a user by exact username. Returns `true` if removed.
+pub fn AuthStore.remove_user(mut store: AuthStore, username: str) -> bool {
+    let .Some(idx) = store.find_user_index(username) else {
+        return false
+    }
+    match try store.users.remove(idx) {
+        .Ok(_) => true,
+        .Err(std.NotFound) => false,
+    }
+}
+
+pub fn remove_user(mut store: AuthStore, username: str) -> bool {
+    store.remove_user(username)
+}
+
+/// Enable or disable an existing user account. Returns `true` if the user existed.
+pub fn AuthStore.set_user_enabled(mut store: AuthStore, username: str, enabled: bool) -> bool {
+    let .Some(idx) = store.find_user_index(username) else {
+        return false
+    }
+    store.users[idx].enabled = enabled
+    true
+}
+
+/// Look up a user account by exact username (using constant-time equality).
+pub fn AuthStore.find_user(store: AuthStore, username: str) -> Option<UserAccount> {
+    let .Some(idx) = store.find_user_index(username) else {
+        return .None
+    }
+    .Some(store.users[idx].clone())
+}
+
+/// Verify `username` and `password` against `store` for an enabled account.
+pub fn AuthStore.verify_password(store: AuthStore, username: str, password: str) -> bool {
+    let .Some(idx) = store.find_user_index(username) else {
+        return false
+    }
+    let acct = store.users[idx]
+    if !acct.enabled {
+        return false
+    }
+    verify_password_hash(acct.password_hash, password)
+}
+
+pub fn verify_password(store: AuthStore, username: str, password: str) -> bool {
+    store.verify_password(username, password)
+}
+
+/// Generate a new 256-bit API key for `username`, storing only its SHA-256 hash and display
+/// prefix on the user record. Returns `(record, plaintext_key)`.
+pub fn AuthStore.create_api_key(
+    mut store: AuthStore,
+    username: str,
+    key_name: str,
+) -> (ApiKeyRecord, str) needs { std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let .Some(idx) = store.find_user_index(username) else {
+        fail AuthError.UserNotFound { username: username.clone() }
+    }
+    let id_bytes = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        err => fail AuthError.CryptoError { reason: "CSPRNG failure: ${err}" },
+    }
+    let secret_bytes = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail AuthError.CryptoError { reason: "CSPRNG failure: ${err}" },
+    }
+    let key_id = "key_${std.enc.hex_str(id_bytes)}"
+    let secret_hex = std.enc.hex_str(secret_bytes)
+    let plaintext = "bb_${secret_hex}"
+    let raw_pt = std.bytes.of_str(plaintext)
+    let prefix = std.text.from_utf8_lossy(raw_pt[0..11])
+    let now_s = std.sys.Clock.wall().ns / 1000000000
+
+    let rec = ApiKeyRecord {
+        id: key_id,
+        name: key_name.clone(),
+        key_prefix: prefix,
+        key_hash: hash_api_key(plaintext),
+        created_at: now_s,
+    }
+    store.users[idx].api_keys.push(rec.clone())
+    (rec, plaintext)
+}
+
+pub fn create_api_key(
+    mut store: AuthStore,
+    username: str,
+    key_name: str,
+) -> (ApiKeyRecord, str) needs { std.sys.Random, std.sys.Clock } fails { AuthError } {
+    store.create_api_key(username, key_name)?
+}
+
+/// Revoke a single API key by `key_id` for `username`. Returns `true` if removed.
+pub fn AuthStore.revoke_api_key(mut store: AuthStore, username: str, key_id: str) -> bool {
+    let .Some(u_idx) = store.find_user_index(username) else {
+        return false
+    }
+    for k_idx in 0..store.users[u_idx].api_keys.len() {
+        if store.users[u_idx].api_keys[k_idx].id == key_id {
+            return match try store.users[u_idx].api_keys.remove(k_idx) {
+                .Ok(_) => true,
+                .Err(std.NotFound) => false,
+            }
+        }
+    }
+    false
+}
+
+/// Constant-time API key verification against SHA-256 hashes stored across all accounts.
+/// Returns the matching enabled `UserAccount`, or `None` if invalid or disabled.
+pub fn AuthStore.verify_api_key(store: AuthStore, raw_key: str) -> Option<UserAccount> {
+    let key = std.text.trim(raw_key)
+    if key.is_empty() {
+        return .None
+    }
+    let cand_hash = hash_api_key(key)
+    let cand_bytes = std.bytes.of_str(cand_hash)
+    let matched_idx: Option<u64> = .None
+
+    for u_idx in 0..store.users.len() {
+        let user = store.users[u_idx]
+        for k_idx in 0..user.api_keys.len() {
+            let stored = std.text.ascii_lower_str(user.api_keys[k_idx].key_hash)
+            if stored.len() == 64 && std.crypto.ct_eq(cand_bytes, std.bytes.of_str(stored)) {
+                matched_idx = .Some(u_idx)
+            }
+        }
+    }
+
+    let .Some(idx) = matched_idx else {
+        return .None
+    }
+    if !store.users[idx].enabled {
+        return .None
+    }
+    .Some(store.users[idx].clone())
+}
+
+pub fn verify_api_key(store: AuthStore, raw_key: str) -> Option<UserAccount> {
+    store.verify_api_key(raw_key)
+}
+
+// ============================================================================
+// HTTP Request Authentication (Priority: API Key / Bearer -> Basic -> Trusted Proxy)
+// ============================================================================
+
+/// Authenticate an HTTP request against `store` in strict priority order:
+/// 1. `X-Api-Key` header (SHA-256 + `ct_eq`)
+/// 2. `Authorization: Bearer <token>` header (SHA-256 + `ct_eq`)
+/// 3. `Authorization: Basic <base64>` header (constant-time salted SHA-256 or `{sha1}`)
+/// 4. Trusted-proxy SSO header (`trusted_proxy_header`, e.g. `Remote-User`) **strictly ONLY
+///    when `trusted_proxy_enabled == true`**.
+pub fn AuthStore.authenticate_request(
+    store: AuthStore,
+    req: http.Request,
+    trusted_proxy_enabled: bool,
+    trusted_proxy_header: str,
+) -> AuthResult {
+    // 1. X-Api-Key header (highest priority; explicit invalid key fails immediately).
+    if req.header("x-api-key") is .Some(raw_api_key) {
+        let trimmed = std.text.trim(raw_api_key)
+        if !trimmed.is_empty() {
+            return match store.verify_api_key(trimmed) {
+                .Some(acct) => AuthResult.Authenticated {
+                    username: acct.username,
+                    role: acct.role,
+                    allowed_root: acct.allowed_root,
+                    method: AuthMethod.ApiKey,
+                },
+                .None => AuthResult.Unauthenticated { reason: "invalid API key" },
+            }
+        }
+    }
+
+    // 2. Authorization header (`Bearer` or `Basic`).
+    if req.header("authorization") is .Some(auth_hdr) {
+        let trimmed = std.text.trim(auth_hdr)
+        if !trimmed.is_empty() {
+            let raw = std.bytes.of_str(trimmed)
+            if trimmed.len() >= 7 {
+                let p7 = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..7]))
+                if p7 == "bearer " {
+                    let token = std.text.trim(std.text.from_utf8_lossy(raw[7..raw.len()]))
+                    return match store.verify_api_key(token) {
+                        .Some(acct) => AuthResult.Authenticated {
+                            username: acct.username,
+                            role: acct.role,
+                            allowed_root: acct.allowed_root,
+                            method: AuthMethod.Bearer,
+                        },
+                        .None => AuthResult.Unauthenticated { reason: "invalid bearer token" },
+                    }
+                }
+            }
+            if trimmed.len() >= 6 {
+                let p6 = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..6]))
+                if p6 == "basic " {
+                    let b64 = std.text.trim(std.text.from_utf8_lossy(raw[6..raw.len()]))
+                    return authenticate_basic_b64(store, b64)
+                }
+            }
+            return AuthResult.Unauthenticated { reason: "unsupported authorization scheme" }
+        }
+    }
+
+    // 3. Trusted-proxy SSO / OIDC header — strictly ONLY when `trusted_proxy_enabled == true`.
+    if trusted_proxy_enabled {
+        let hdr_name = std.text.trim(trusted_proxy_header)
+        if !hdr_name.is_empty() {
+            if req.header(hdr_name) is .Some(proxy_user_raw) {
+                let proxy_user = std.text.trim(proxy_user_raw)
+                if !proxy_user.is_empty() {
+                    if store.find_user_index(proxy_user) is .Some(idx) {
+                        let acct = store.users[idx]
+                        if !acct.enabled {
+                            return AuthResult.Forbidden { reason: "account disabled" }
+                        }
+                        return AuthResult.Authenticated {
+                            username: acct.username.clone(),
+                            role: acct.role,
+                            allowed_root: acct.allowed_root.clone(),
+                            method: AuthMethod.TrustedProxy,
+                        }
+                    }
+                    return AuthResult.Unauthenticated { reason: "unknown trusted-proxy user" }
+                }
+            }
+        }
+    }
+
+    AuthResult.Unauthenticated { reason: "authentication required" }
+}
+
+pub fn authenticate_request(
+    store: AuthStore,
+    req: http.Request,
+    trusted_proxy_enabled: bool,
+    trusted_proxy_header: str,
+) -> AuthResult {
+    store.authenticate_request(req, trusted_proxy_enabled, trusted_proxy_header)
+}
+
+// ============================================================================
+// JSON Serialization & Atomic Persistence (`<config_dir>/users.json`)
+// ============================================================================
+
+pub fn ApiKeyRecord.to_json(k: ApiKeyRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{")
+    out.push_str("\"id\":${std.json.encode(k.id)},")
+    out.push_str("\"name\":${std.json.encode(k.name)},")
+    out.push_str("\"key_prefix\":${std.json.encode(k.key_prefix)},")
+    out.push_str("\"key_hash\":${std.json.encode(k.key_hash)},")
+    out.push_str("\"created_at\":${k.created_at}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn UserAccount.to_json(u: UserAccount) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{")
+    out.push_str("\"username\":${std.json.encode(u.username)},")
+    out.push_str("\"password_hash\":${std.json.encode(u.password_hash)},")
+    out.push_str("\"role\":${std.json.encode(u.role.as_str())},")
+    out.push_str("\"api_keys\":[")
+    for i in 0..u.api_keys.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(u.api_keys[i].to_json())
+    }
+    out.push_str("],")
+    out.push_str("\"allowed_root\":${std.json.encode(u.allowed_root)},")
+    out.push_str("\"enabled\":${bool_json(u.enabled)}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn AuthStore.to_json(store: AuthStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\n  \"users\": [")
+    for i in 0..store.users.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\n    ")
+        out.push_str(store.users[i].to_json())
+    }
+    if store.users.len() > 0 { out.push_str("\n  ") }
+    out.push_str("]\n}\n")
+    out.to_str() ?? "{\"users\":[]}\n"
+}
+
+pub fn parse_auth_store_json(raw: str) -> AuthStore fails { AuthError } {
+    let root = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        err => fail AuthError.Json { msg: "${err}" },
+    }
+    if !root.is_object() {
+        fail AuthError.Json { msg: "users store root must be a JSON object" }
+    }
+    let store = AuthStore.default()
+    if root.get_view("users").is_some() {
+        let arr_res = try root.get("users")
+        if arr_res is .Ok(arr) {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    let elem_res = try arr.at(i)
+                    if elem_res is .Ok(elem) {
+                        if elem.is_object() {
+                            store.users.push(parse_user_value(elem))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    store
+}
+
+pub fn load_auth_store(config_dir: str) -> AuthStore needs { std.sys.Fs } {
+    if config_dir.is_empty() {
+        return AuthStore.default()
+    }
+    let path = std.path.join(config_dir, "users.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return AuthStore.default()
+    }
+    match try parse_auth_store_json(raw) {
+        .Ok(store) => store,
+        .Err(_) => AuthStore.default(),
+    }
+}
+
+pub fn save_auth_store(config_dir: str, store: AuthStore) needs { std.sys.Fs } fails { AuthError } {
+    if config_dir.is_empty() {
+        return
+    }
+    let path = std.path.join(config_dir, "users.json")
+    write_secret_json_atomic(path, store.to_json())?
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn AuthStore.find_user_index(store: AuthStore, username: str) -> Option<u64> {
+    if username.is_empty() {
+        return .None
+    }
+    let want = std.bytes.of_str(username)
+    let found: Option<u64> = .None
+    for i in 0..store.users.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(store.users[i].username), want) {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn authenticate_basic_b64(store: AuthStore, b64: str) -> AuthResult {
+    let decoded_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(
+            b64,
+            std.enc.Base64.Standard,
+            std.enc.Base64Mode.Lenient,
+        )?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(decoded) = decoded_opt else {
+        return AuthResult.Unauthenticated { reason: "malformed basic credentials" }
+    }
+    let creds_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(decoded)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(creds) = creds_opt else {
+        return AuthResult.Unauthenticated { reason: "malformed basic credentials" }
+    }
+    let creds_bytes = std.bytes.of_str(creds)
+    let colon_opt = find_byte_from(creds_bytes, 0, ':')
+    let .Some(ci) = colon_opt else {
+        return AuthResult.Unauthenticated { reason: "malformed basic credentials" }
+    }
+    let user = std.text.from_utf8_lossy(creds_bytes[0..ci])
+    let pass = std.text.from_utf8_lossy(creds_bytes[(ci + 1)..creds_bytes.len()])
+
+    let .Some(idx) = store.find_user_index(user) else {
+        return AuthResult.Unauthenticated { reason: "invalid credentials" }
+    }
+    let acct = store.users[idx]
+    if !verify_password_hash(acct.password_hash, pass) {
+        return AuthResult.Unauthenticated { reason: "invalid credentials" }
+    }
+    if !acct.enabled {
+        return AuthResult.Forbidden { reason: "account disabled" }
+    }
+    AuthResult.Authenticated {
+        username: acct.username.clone(),
+        role: acct.role,
+        allowed_root: acct.allowed_root.clone(),
+        method: AuthMethod.Basic,
+    }
+}
+
+priv fn validate_username(username: str) fails { AuthError } {
+    if username.is_empty() {
+        fail AuthError.InvalidUsername { reason: "username cannot be empty" }
+    }
+    if std.text.trim(username) != username {
+        fail AuthError.InvalidUsername { reason: "username cannot have leading or trailing whitespace" }
+    }
+    let raw = std.bytes.of_str(username)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == ':' {
+            fail AuthError.InvalidUsername { reason: "username contains forbidden characters" }
+        }
+    }
+}
+
+priv fn parse_api_key_value(v: std.json.Value) -> ApiKeyRecord {
+    ApiKeyRecord {
+        id: json_str_any(v, "id", "id") ?? "",
+        name: json_str_any(v, "name", "name") ?? "",
+        key_prefix: json_str_any(v, "key_prefix", "keyPrefix") ?? "",
+        key_hash: json_str_any(v, "key_hash", "keyHash") ?? "",
+        created_at: json_i64_any(v, "created_at", "createdAt") ?? 0,
+    }
+}
+
+priv fn parse_user_value(v: std.json.Value) -> UserAccount {
+    let role_str = json_str_any(v, "role", "role") ?? "readonly"
+    let role = parse_user_role(role_str) ?? UserRole.ReadOnly
+    let keys: Vec<ApiKeyRecord> = []
+    let keys_opt: Option<std.json.Value> = if v.get_view("api_keys").is_some() {
+        try { .Some(v.get("api_keys")?) } catch { std.NotFound => .None }
+    } else if v.get_view("apiKeys").is_some() {
+        try { .Some(v.get("apiKeys")?) } catch { std.NotFound => .None }
+    } else {
+        .None
+    }
+    if keys_opt is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                let elem_res = try arr.at(i)
+                if elem_res is .Ok(elem) {
+                    if elem.is_object() {
+                        keys.push(parse_api_key_value(elem))
+                    }
+                }
+            }
+        }
+    }
+    UserAccount {
+        username: json_str_any(v, "username", "username") ?? "",
+        password_hash: json_str_any(v, "password_hash", "passwordHash") ?? "",
+        role: role,
+        api_keys: keys,
+        allowed_root: json_str_any(v, "allowed_root", "allowedRoot") ?? "",
+        enabled: json_bool_any(v, "enabled", "enabled") ?? true,
+    }
+}
+
+priv fn write_secret_json_atomic(path: str, json_text: str) needs { std.sys.Fs } fails { AuthError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail AuthError.Io { err: err },
+            }
+        }
+    }
+    let tmp = try {
+        std.sys.AtomicFile.create(path, 0o600u32)?
+    } catch {
+        err => fail AuthError.Io { err: err },
+    }
+    let write_res = try tmp.write_all(std.bytes.of_str(json_text))
+    if write_res is .Err(e) {
+        std.sys.AtomicFile.abort(move tmp)
+        fail AuthError.Io { err: e }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail AuthError.Io { err: err },
+    }
+}
+
+priv fn find_byte_from(bytes: [u8], start: u64, target: u8) -> Option<u64> {
+    for i in start..bytes.len() {
+        if bytes[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_hex_range(s: str, start: u64, end: u64) -> bool {
+    if end > s.len() || start >= end {
+        return false
+    }
+    for i in start..end {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn json_str_any(root: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if root.get_view(k1) is .Some(v) { return v.as_str() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_str() }
+    }
+    .None
+}
+
+priv fn json_bool_any(root: std.json.Value, k1: str, k2: str) -> Option<bool> {
+    if root.get_view(k1) is .Some(v) { return v.as_bool() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_bool() }
+    }
+    .None
+}
+
+priv fn json_i64_any(root: std.json.Value, k1: str, k2: str) -> Option<i64> {
+    if root.get_view(k1) is .Some(v) { return v.as_i64() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_i64() }
+    }
+    .None
+}

@@ -1,0 +1,493 @@
+namespace bitblood.stream
+
+/// Maximum number of bytes served in a single HTTP streaming response (2 MiB).
+/// Keeps buffered `http.Response` allocations bounded while browsers and media players
+/// (VLC, mpv, HTML5 `<video>`/`<audio>`) seamlessly seek via `206 Partial Content`.
+pub const MAX_STREAM_CHUNK_BYTES: u64 = 2097152
+
+/// Inclusive byte range `[start, end]` parsed from an RFC 7233 `Range: bytes=...` header.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Number of bytes covered by `r` (`r.end - r.start + 1`).
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end < r.start {
+        0
+    } else {
+        (r.end - r.start) + 1
+    }
+}
+
+/// Error returned by `parse_http_range` for malformed or out-of-bounds `Range` headers.
+/// All variants map to HTTP `416 Range Not Satisfiable`.
+@derive(Copy, Eq, Show)
+pub enum RangeError {
+    InvalidSyntax,
+    UnsupportedUnit,
+    MultiRangeUnsupported,
+    Unsatisfiable { total_len: u64 },
+}
+
+pub fn RangeError.http_status(_err: RangeError) -> u16 {
+    416u16
+}
+
+/// Parse an RFC 7233 single byte range (`Range: bytes=...`) against a resource of `total_len` bytes.
+///
+/// Supports:
+/// - Explicit range: `bytes=start-end` (clamps `end` to `total_len - 1` when `end >= total_len`)
+/// - Open-ended range: `bytes=start-` (`start..=(total_len - 1)`)
+/// - Suffix range: `bytes=-suffix` (last `min(suffix, total_len)` bytes; rejects `suffix == 0`)
+///
+/// Fails with `RangeError` (`416 Range Not Satisfiable`) when `total_len == 0`, the unit is not
+/// `bytes`, syntax is invalid, multi-range is requested, or the range is out of bounds.
+pub fn parse_http_range(header: str, total_len: u64) -> ByteRange fails { RangeError } {
+    let trimmed = std.text.trim(header)
+    if trimmed.len() < 6 {
+        fail RangeError.InvalidSyntax
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let eq_opt = find_byte_from(raw, 0, '=')
+    let .Some(eq) = eq_opt else {
+        fail RangeError.InvalidSyntax
+    }
+    let unit = std.text.ascii_lower_str(std.text.trim(std.text.from_utf8_lossy(raw[0..eq])))
+    if unit != "bytes" {
+        fail RangeError.UnsupportedUnit
+    }
+    let spec = std.text.trim(std.text.from_utf8_lossy(raw[(eq + 1)..raw.len()]))
+    if spec.is_empty() {
+        fail RangeError.InvalidSyntax
+    }
+    if spec.contains(",") {
+        fail RangeError.MultiRangeUnsupported
+    }
+    let spec_bytes = std.bytes.of_str(spec)
+    let dash_opt = find_byte_from(spec_bytes, 0, '-')
+    let .Some(dash) = dash_opt else {
+        fail RangeError.InvalidSyntax
+    }
+    // Reject extra dashes (e.g. negative numbers or `1-2-3`).
+    if find_byte_from(spec_bytes, dash + 1, '-').is_some() {
+        fail RangeError.InvalidSyntax
+    }
+
+    let left = std.text.trim(std.text.from_utf8_lossy(spec_bytes[0..dash]))
+    let right = std.text.trim(std.text.from_utf8_lossy(spec_bytes[(dash + 1)..spec_bytes.len()]))
+
+    if left.is_empty() && right.is_empty() {
+        fail RangeError.InvalidSyntax
+    }
+
+    if total_len == 0 {
+        fail RangeError.Unsatisfiable { total_len: 0 }
+    }
+
+    if left.is_empty() {
+        // Suffix range: bytes=-<suffix>
+        let .Some(suffix) = parse_strict_u64(right) else {
+            fail RangeError.InvalidSyntax
+        }
+        if suffix == 0 {
+            fail RangeError.Unsatisfiable { total_len: total_len }
+        }
+        let start = if suffix >= total_len { 0 } else { total_len - suffix }
+        return ByteRange { start: start, end: total_len - 1 }
+    }
+
+    let .Some(start) = parse_strict_u64(left) else {
+        fail RangeError.InvalidSyntax
+    }
+
+    if right.is_empty() {
+        // Open-ended range: bytes=<start>-
+        if start >= total_len {
+            fail RangeError.Unsatisfiable { total_len: total_len }
+        }
+        return ByteRange { start: start, end: total_len - 1 }
+    }
+
+    // Closed range: bytes=<start>-<end>
+    let .Some(end_req) = parse_strict_u64(right) else {
+        fail RangeError.InvalidSyntax
+    }
+    if start >= total_len || start > end_req {
+        fail RangeError.Unsatisfiable { total_len: total_len }
+    }
+    let end = if end_req >= total_len { total_len - 1 } else { end_req }
+    ByteRange { start: start, end: end }
+}
+
+/// Map a media filename or path to its HTTP `Content-Type` MIME value (case-insensitive).
+pub fn media_content_type(path: str) -> str {
+    let lower = std.text.ascii_lower_str(std.text.trim(path))
+    if lower.ends_with(".mp4") { return "video/mp4" }
+    if lower.ends_with(".m4v") { return "video/x-m4v" }
+    if lower.ends_with(".mkv") { return "video/x-matroska" }
+    if lower.ends_with(".webm") { return "video/webm" }
+    if lower.ends_with(".avi") { return "video/x-msvideo" }
+    if lower.ends_with(".mov") { return "video/quicktime" }
+    if lower.ends_with(".ts") { return "video/mp2t" }
+    if lower.ends_with(".mp3") { return "audio/mpeg" }
+    if lower.ends_with(".flac") { return "audio/flac" }
+    if lower.ends_with(".ogg") { return "audio/ogg" }
+    if lower.ends_with(".opus") { return "audio/opus" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    if lower.ends_with(".aac") { return "audio/aac" }
+    if lower.ends_with(".srt") { return "application/x-subrip; charset=utf-8" }
+    if lower.ends_with(".vtt") { return "text/vtt; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// Serve an rqbit-style HTTP Range streaming request (`GET` / `HEAD`) for `file_index` inside
+/// `torrent_id`, capping single response chunks to `MAX_STREAM_CHUNK_BYTES` (2 MiB).
+pub fn handle_stream_request(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    torrent_id: i64,
+    file_index: u64,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    handle_stream_request_with_cap(engine, torrent_id, file_index, req, MAX_STREAM_CHUNK_BYTES)
+}
+
+/// Same as `handle_stream_request` with an explicit chunk cap (clamped to `[1, MAX_STREAM_CHUNK_BYTES]`).
+pub fn handle_stream_request_with_cap(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    torrent_id: i64,
+    file_index: u64,
+    req: http.Request,
+    max_chunk_bytes: u64,
+) -> http.Response needs { std.sys.Fs } {
+    let method = req.method()
+    if method != http.Method.Get && method != http.Method.Head {
+        return http.Response.text(405u16, "{\"error\":\"method_not_allowed\"}")
+            .with_header("Content-Type", "application/json; charset=utf-8")
+            .with_header("Allow", "GET, HEAD")
+    }
+
+    let eff_cap = if max_chunk_bytes == 0 || max_chunk_bytes > MAX_STREAM_CHUNK_BYTES {
+        MAX_STREAM_CHUNK_BYTES
+    } else {
+        max_chunk_bytes
+    }
+
+    // Snapshot torrent metadata, active storage location, and piece availability under the lock.
+    let snap_opt: Option<(
+        bitblood_proto.metainfo.Metainfo,
+        bitblood_proto.metainfo.FileEntry,
+        str,
+        bool,
+        bool,
+        bitblood_proto.bitfield.Bitfield,
+    )> = std.sync.Shared.with_mutex(engine) { eng =>
+        let .Some(idx) = eng.find_by_id(torrent_id) else {
+            return .None
+        }
+        let .Some(meta) = eng.torrents[idx].meta else {
+            return .None
+        }
+        if file_index >= meta.files.len() {
+            return .None
+        }
+        let f = meta.files[file_index].clone()
+        let (base_dir, use_part) = eng.torrents[idx].active_dir(eng.config)
+        let have_bf = if eng.torrents[idx].picker is .Some(p) {
+            p.have.clone()
+        } else {
+            bitblood_proto.bitfield.Bitfield.new(meta.piece_count())
+        }
+        .Some((meta.clone(), f, base_dir, use_part, eng.torrents[idx].finalized, have_bf))
+    }
+
+    let .Some((meta, file_entry, base_dir, use_part_suffix, was_finalized, have_bf)) = snap_opt else {
+        return http.Response.text(404u16, "{\"error\":\"not_found\"}")
+            .with_header("Content-Type", "application/json; charset=utf-8")
+    }
+
+    let total_len = file_entry.length
+    let filename = leaf_file_name(meta, file_entry)
+    let content_type = media_content_type(filename)
+    let disposition = build_inline_disposition(filename)
+    let range_hdr_opt = req.header("range")
+
+    // Parse optional `Range` header.
+    let has_range = false
+    let serve_start: u64 = 0
+    let serve_end: u64 = 0
+    let is_partial = false
+
+    if range_hdr_opt is .Some(range_hdr) {
+        if !std.text.trim(range_hdr).is_empty() {
+            has_range = true
+            let parsed_res = try parse_http_range(range_hdr, total_len)
+            match parsed_res {
+                .Ok(br) => {
+                    serve_start = br.start
+                    serve_end = if br.end - br.start >= eff_cap {
+                        br.start + (eff_cap - 1)
+                    } else {
+                        br.end
+                    }
+                    is_partial = true
+                }
+                .Err(_) => {
+                    return http.Response.text(
+                        416u16,
+                        "{\"error\":\"range_not_satisfiable\",\"total_bytes\":${total_len}}",
+                    )
+                        .with_header("Content-Type", "application/json; charset=utf-8")
+                        .with_header("Accept-Ranges", "bytes")
+                        .with_header("Content-Range", "bytes */${total_len}")
+                }
+            }
+        }
+    }
+
+    // Handle `HEAD` without reading file bytes from disk.
+    if method == http.Method.Head {
+        if is_partial {
+            let range_len = (serve_end - serve_start) + 1
+            let resp = http.Response {
+                status: 206u16,
+                content_type: content_type,
+                headers: "",
+                body: http.Body.SizedEmpty(range_len),
+            }
+            return resp
+                .with_header("Content-Length", "${range_len}")
+                .with_header("Accept-Ranges", "bytes")
+                .with_header("Content-Range", "bytes ${serve_start}-${serve_end}/${total_len}")
+                .with_header("Content-Disposition", disposition)
+                .with_header("X-Content-Type-Options", "nosniff")
+        }
+        let resp = http.Response {
+            status: 200u16,
+            content_type: content_type,
+            headers: "",
+            body: http.Body.SizedEmpty(total_len),
+        }
+        return resp
+            .with_header("Content-Length", "${total_len}")
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("Content-Disposition", disposition)
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
+
+    // Empty file (`total_len == 0`) without Range header -> 200 OK with empty payload.
+    if !has_range && total_len == 0 {
+        let empty: Vec<u8> = []
+        return http.Response.bytes(200u16, move empty)
+            .with_header("Content-Type", content_type)
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("Content-Disposition", disposition)
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
+
+    // Non-Range `GET`: serve full file as `200 OK` if within chunk cap, otherwise cap as `206`.
+    if !has_range {
+        serve_start = 0
+        if total_len <= eff_cap {
+            serve_end = total_len - 1
+            is_partial = false
+        } else {
+            serve_end = eff_cap - 1
+            is_partial = true
+        }
+    }
+
+    let serve_len = (serve_end - serve_start) + 1
+    let global_start = file_entry.offset + serve_start
+    let global_end = file_entry.offset + serve_end
+
+    // Verify all pieces covering `[global_start, global_end]` are downloaded & verified.
+    if meta.piece_length == 0 || meta.piece_count() == 0 {
+        return http.Response.text(500u16, "{\"error\":\"invalid_metainfo\"}")
+            .with_header("Content-Type", "application/json; charset=utf-8")
+    }
+    let first_piece = global_start / meta.piece_length
+    let last_piece_raw = global_end / meta.piece_length
+    let last_piece = std.num.min(last_piece_raw, meta.piece_count() - 1)
+
+    let missing_opt: Option<u64> = .None
+    for p in first_piece..(last_piece + 1) {
+        if !have_bf.has(p) {
+            missing_opt = .Some(p)
+            break
+        }
+    }
+
+    if missing_opt is .Some(missing_piece) {
+        // Auto-enable sequential download + first/last piece priority so the stream buffers rapidly.
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            eng.set_sequential(torrent_id, true, true)
+        }
+        return http.Response.text(
+            503u16,
+            "{\"error\":\"piece_not_ready\",\"missing_piece\":${missing_piece},\"torrent_id\":${torrent_id},\"file_index\":${file_index}}",
+        )
+            .with_header("Content-Type", "application/json; charset=utf-8")
+            .with_header("Retry-After", "1")
+            .with_header("Accept-Ranges", "bytes")
+    }
+
+    // Read the exact byte slice through `bitblood.storage` (confined, no-symlink).
+    let read_res = read_confined_slice(meta, base_dir, use_part_suffix, global_start, serve_len)
+    let data = match read_res {
+        .Ok(bytes) => bytes,
+        .Err(err) => {
+            // Handle rare concurrent finalization moving the file from incomplete -> download_dir.
+            let retry_loc: Option<(str, bool)> = if !was_finalized {
+                std.sync.Shared.with_mutex(engine) { eng =>
+                    if eng.find_by_id(torrent_id) is .Some(idx) {
+                        let (b2, p2) = eng.torrents[idx].active_dir(eng.config)
+                        if b2 != base_dir || p2 != use_part_suffix {
+                            .Some((b2, p2))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            } else {
+                .None
+            }
+            if retry_loc is .Some((b2, p2)) {
+                match read_confined_slice(meta, b2, p2, global_start, serve_len) {
+                    .Ok(bytes2) => bytes2,
+                    .Err(err2) => return storage_error_response(err2),
+                }
+            } else {
+                return storage_error_response(err)
+            }
+        }
+    }
+
+    let status: u16 = if is_partial { 206u16 } else { 200u16 }
+    let resp = http.Response.bytes(status, move data)
+        .with_header("Content-Type", content_type)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Content-Disposition", disposition)
+        .with_header("X-Content-Type-Options", "nosniff")
+    if is_partial {
+        resp.with_header("Content-Range", "bytes ${serve_start}-${serve_end}/${total_len}")
+    } else {
+        resp
+    }
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn read_confined_slice(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    global_start: u64,
+    length: u64,
+) -> Result<Vec<u8>, bitblood.storage.StorageError> needs { std.sys.Fs } {
+    let start_piece = (global_start / meta.piece_length).to_u32()
+    let start_off = (global_start % meta.piece_length).to_u32()
+    let cache = bitblood.storage.FdCache.new(8)
+    defer bitblood.storage.FdCache.close(move cache)
+    try bitblood.storage.read_block_cached(
+        mut cache,
+        meta,
+        base_dir,
+        use_part_suffix,
+        start_piece,
+        start_off,
+        length.to_u32(),
+    )
+}
+
+priv fn storage_error_response(err: bitblood.storage.StorageError) -> http.Response {
+    match err {
+        bitblood.storage.StorageError.SymlinkRejected { .. } | bitblood.storage.StorageError.UnsafePath { .. } => {
+            http.Response.text(403u16, "{\"error\":\"unsafe_path\"}")
+                .with_header("Content-Type", "application/json; charset=utf-8")
+        }
+        bitblood.storage.StorageError.Io { err: ioe } => {
+            if ioe.kind == std.sys.IoKind.NotFound {
+                http.Response.text(404u16, "{\"error\":\"file_missing_on_disk\"}")
+                    .with_header("Content-Type", "application/json; charset=utf-8")
+            } else {
+                http.Response.text(500u16, "{\"error\":\"storage_io_error\"}")
+                    .with_header("Content-Type", "application/json; charset=utf-8")
+            }
+        }
+        _ => {
+            http.Response.text(500u16, "{\"error\":\"storage_read_failed\"}")
+                .with_header("Content-Type", "application/json; charset=utf-8")
+        }
+    }
+}
+
+priv fn leaf_file_name(
+    meta: bitblood_proto.metainfo.Metainfo,
+    file_entry: bitblood_proto.metainfo.FileEntry,
+) -> str {
+    if file_entry.path.len() > 0 {
+        file_entry.path[file_entry.path.len() - 1].clone()
+    } else {
+        meta.name.clone()
+    }
+}
+
+/// Build a safe single-line `Content-Disposition: inline; filename="..."` header value,
+/// stripping control characters and escaping/replacing quotes and path separators.
+priv fn build_inline_disposition(filename: str) -> str {
+    let raw = std.bytes.of_str(filename)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 24)
+    out.push_str("inline; filename=\"")
+    let wrote: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            continue
+        }
+        if b == '"' || b == '\\' || b == '/' || b == ';' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        wrote += 1
+    }
+    if wrote == 0 {
+        out.push_str("stream.bin")
+    }
+    out.push_byte('"')
+    out.to_str() ?? "inline; filename=\"stream.bin\""
+}
+
+priv fn find_byte_from(bytes: [u8], start: u64, target: u8) -> Option<u64> {
+    for i in start..bytes.len() {
+        if bytes[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_strict_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}

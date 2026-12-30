@@ -1,0 +1,497 @@
+namespace bitblood.blocklist
+
+// IPv4 Blocklist Engine & Subscription Fetcher
+// Supports P2P / PeerGuardian (`Description:start_ip-end_ip`), bare `start_ip-end_ip`,
+// CIDR (`1.2.3.0/24`), and single IPv4 (`1.2.3.4`) formats with O(log N) binary-search lookups.
+
+pub const MAX_BLOCKLIST_BYTES: u64 = 16777216 // 16 MiB cap
+pub const DEFAULT_BLOCKLIST_TIMEOUT_MS: u64 = 30000
+
+@derive(Copy, Eq, Ord, Show)
+pub struct IpRange4 {
+    pub start: u32,
+    pub end: u32,
+}
+
+@derive(Eq, Show)
+pub enum BlocklistError {
+    InvalidUrl { url: str, reason: str },
+    Http { status: u16, reason: str },
+    ResponseTooLarge { limit: u64, actual: u64 },
+    Io { err: std.sys.IoError },
+}
+
+pub fn BlocklistError.describe(err: BlocklistError) -> str {
+    match err {
+        BlocklistError.InvalidUrl { url, reason } => "invalid blocklist URL '${url}': ${reason}",
+        BlocklistError.Http { status, reason } => {
+            if status > 0u16 {
+                "blocklist HTTP ${status}: ${reason}"
+            } else {
+                reason.clone()
+            }
+        }
+        BlocklistError.ResponseTooLarge { limit, actual } => {
+            "blocklist response too large (${actual} > ${limit} bytes)"
+        }
+        BlocklistError.Io { err: ioe } => "blocklist I/O error: ${ioe}",
+    }
+}
+
+/// Sorted, merged IPv4 blocklist supporting O(log N) binary-search membership checks.
+@derive(Eq, Show)
+pub struct IpBlocklist {
+    pub ranges: Vec<IpRange4>,
+    pub parsed_entries: u64,
+}
+
+/// Convert a 4-byte IPv4 address into a host-order big-endian `u32`.
+pub fn ipv4_to_u32(ip: [u8; 4]) -> u32 {
+    (ip[0].to_u32() << 24u32)
+        | (ip[1].to_u32() << 16u32)
+        | (ip[2].to_u32() << 8u32)
+        | ip[3].to_u32()
+}
+
+/// Convert a `u32` IPv4 value back into 4 octets.
+pub fn u32_to_ipv4(v: u32) -> [u8; 4] {
+    [
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+}
+
+/// Return an empty blocklist.
+pub fn IpBlocklist.empty() -> IpBlocklist {
+    IpBlocklist {
+        ranges: [],
+        parsed_entries: 0,
+    }
+}
+
+/// Build an `IpBlocklist` from raw `IpRange4` intervals, sorting and merging all
+/// overlapping and directly adjacent intervals.
+pub fn IpBlocklist.from_ranges(raw_ranges: Vec<IpRange4>) -> IpBlocklist {
+    let parsed_count = raw_ranges.len()
+    if raw_ranges.len() == 0 {
+        return IpBlocklist.empty()
+    }
+    let sorted = raw_ranges.clone()
+    sorted.sort()
+
+    let merged: Vec<IpRange4> = Vec.with_capacity(sorted.len())
+    let cur = sorted[0]
+    for i in 1..sorted.len() {
+        let next = sorted[i]
+        // Use u64 addition so `cur.end == 0xFFFFFFFFu32` never overflows.
+        if next.start.to_u64() <= cur.end.to_u64() + 1u64 {
+            if next.end > cur.end {
+                cur.end = next.end
+            }
+        } else {
+            merged.push(cur)
+            cur = next
+        }
+    }
+    merged.push(cur)
+
+    IpBlocklist {
+        ranges: move merged,
+        parsed_entries: parsed_count,
+    }
+}
+
+/// Parse text containing P2P / PeerGuardian lines (`Description:start-end`),
+/// bare ranges (`start-end`), CIDR blocks (`a.b.c.d/prefix`), or single IPv4 addresses.
+/// Blank lines and `#` comments are ignored. Invalid lines are skipped safely.
+pub fn IpBlocklist.parse(text: str) -> IpBlocklist {
+    let raw: Vec<IpRange4> = []
+    let bytes = std.bytes.of_str(text)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            let line = std.text.from_utf8_lossy(bytes[start..i])
+            if parse_blocklist_line(line) is .Some(r) {
+                raw.push(r)
+            }
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        let line = std.text.from_utf8_lossy(bytes[start..bytes.len()])
+        if parse_blocklist_line(line) is .Some(r) {
+            raw.push(r)
+        }
+    }
+    IpBlocklist.from_ranges(raw)
+}
+
+/// Return the number of merged IPv4 ranges currently stored in the blocklist.
+pub fn IpBlocklist.entry_count(bl: IpBlocklist) -> u64 {
+    bl.ranges.len()
+}
+
+/// Return `true` when the blocklist contains no IPv4 ranges.
+pub fn IpBlocklist.is_empty(bl: IpBlocklist) -> bool {
+    bl.ranges.len() == 0
+}
+
+/// Return the total count of distinct IPv4 addresses covered by all merged ranges.
+pub fn IpBlocklist.total_blocked_ips(bl: IpBlocklist) -> u64 {
+    let total: u64 = 0
+    for i in 0..bl.ranges.len() {
+        let r = bl.ranges[i]
+        total += (r.end.to_u64() - r.start.to_u64()) + 1u64
+    }
+    total
+}
+
+/// O(log N) binary-search lookup for a `u32` IPv4 value.
+pub fn IpBlocklist.is_blocked_u32(bl: IpBlocklist, ip_val: u32) -> bool {
+    let n = bl.ranges.len()
+    if n == 0 {
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let r = bl.ranges[mid]
+        if ip_val < r.start {
+            hi = mid
+        } else if ip_val > r.end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// O(log N) binary-search lookup for a 4-byte IPv4 address.
+pub fn IpBlocklist.is_blocked_v4(bl: IpBlocklist, ip: [u8; 4]) -> bool {
+    bl.is_blocked_u32(ipv4_to_u32(ip))
+}
+
+/// Parse an IPv4 string and check if it is blocked. Non-IPv4 / malformed strings return `false`.
+pub fn IpBlocklist.is_blocked_ip_str(bl: IpBlocklist, ip: str) -> bool {
+    let trimmed = std.text.trim(ip)
+    let .Some(octets) = bitblood_proto.tracker.parse_ipv4(trimmed) else {
+        return false
+    }
+    bl.is_blocked_v4(octets)
+}
+
+/// Load and parse a blocklist from a local file, enforcing the 16 MiB size cap.
+pub fn load_blocklist_file(path: str) -> IpBlocklist needs { std.sys.Fs } fails { BlocklistError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail BlocklistError.Io { err: err },
+    }
+    if st.len > MAX_BLOCKLIST_BYTES {
+        fail BlocklistError.ResponseTooLarge {
+            limit: MAX_BLOCKLIST_BYTES,
+            actual: st.len,
+        }
+    }
+    let raw_bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail BlocklistError.Io { err: err },
+    }
+    if raw_bytes.len() > MAX_BLOCKLIST_BYTES {
+        fail BlocklistError.ResponseTooLarge {
+            limit: MAX_BLOCKLIST_BYTES,
+            actual: raw_bytes.len(),
+        }
+    }
+    let text = std.text.from_utf8_lossy(raw_bytes)
+    IpBlocklist.parse(text)
+}
+
+/// Load a blocklist file if present and valid, or return an empty blocklist on missing/error.
+pub fn load_blocklist_file_or_empty(path: str) -> IpBlocklist needs { std.sys.Fs } {
+    if path.is_empty() {
+        return IpBlocklist.empty()
+    }
+    match try load_blocklist_file(path) {
+        .Ok(bl) => bl,
+        .Err(_) => IpBlocklist.empty(),
+    }
+}
+
+/// Fetch a blocklist subscription over HTTP/HTTPS with a bounded timeout and size cap
+/// (default/maximum 16 MiB), atomically persist the downloaded payload to `cache_path`
+/// via `std.sys.Fs.write_atomic` (when `cache_path` is non-empty), and return the parsed `IpBlocklist`.
+pub fn fetch_blocklist_url(
+    url: str,
+    cache_path: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> IpBlocklist
+needs { http.Client, std.sys.Fs }
+fails { BlocklistError } {
+    validate_blocklist_url(url)?
+
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_BLOCKLIST_TIMEOUT_MS }
+    let eff_max = if max_bytes == 0 || max_bytes > MAX_BLOCKLIST_BYTES {
+        MAX_BLOCKLIST_BYTES
+    } else {
+        max_bytes
+    }
+
+    let opts = http.RequestOptions {
+        headers: [
+            ("User-Agent", "BitBlood/0.1.0"),
+            ("Accept", "text/plain, */*"),
+        ],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_timeout,
+            headers_ms: eff_timeout,
+            total_ms: eff_timeout,
+            idle_ms: eff_timeout,
+        }),
+        max_response_bytes: .Some(eff_max),
+    }
+
+    let resp = try {
+        http.Client.get(url, opts)?
+    } catch {
+        err => match err {
+            http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { seen, max }, .. } => {
+                fail BlocklistError.ResponseTooLarge { limit: max, actual: seen }
+            }
+            http.ClientError.Response { status, .. } => {
+                fail BlocklistError.Http { status: status, reason: err.describe() }
+            }
+            _ => fail BlocklistError.Http { status: 0u16, reason: err.describe() },
+        }
+    }
+
+    if !resp.is_ok() {
+        fail BlocklistError.Http {
+            status: resp.status,
+            reason: "blocklist returned HTTP status ${resp.status}",
+        }
+    }
+
+    let raw_bytes = resp.bytes()
+    if raw_bytes.len() > eff_max {
+        fail BlocklistError.ResponseTooLarge {
+            limit: eff_max,
+            actual: raw_bytes.len(),
+        }
+    }
+
+    if !cache_path.is_empty() {
+        write_cache_atomic(cache_path, raw_bytes)?
+    }
+
+    let text = std.text.from_utf8_lossy(raw_bytes)
+    IpBlocklist.parse(text)
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+/// Parse a single blocklist line in P2P (`Desc:start-end`), bare range (`start-end`),
+/// CIDR (`ip/prefix`), or single IPv4 (`ip`) format.
+priv fn parse_blocklist_line(raw_line: str) -> Option<IpRange4> {
+    let trimmed = std.text.trim(raw_line)
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+
+    // 1. P2P / PeerGuardian format: `Description:start_ip-end_ip`
+    // Split on the LAST `:` because descriptions frequently contain colons.
+    let bytes = std.bytes.of_str(trimmed)
+    let last_colon: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            last_colon = .Some(i)
+        }
+    }
+    if last_colon is .Some(colon_idx) {
+        let rhs = std.text.trim(std.text.from_utf8_lossy(bytes[(colon_idx + 1)..bytes.len()]))
+        if parse_ip_dash_range(rhs) is .Some(r) {
+            return .Some(r)
+        }
+    }
+
+    // Strip any trailing inline `# comment` for CIDR / single-IP / bare-range lines.
+    let effective = strip_inline_comment(trimmed)
+    if effective.is_empty() {
+        return .None
+    }
+
+    // 2. Bare `start_ip-end_ip` range without description.
+    if effective.contains("-") {
+        if parse_ip_dash_range(effective) is .Some(r) {
+            return .Some(r)
+        }
+    }
+
+    // 3. CIDR format: `a.b.c.d/prefix`
+    if effective.contains("/") {
+        return parse_cidr4(effective)
+    }
+
+    // 4. Single IPv4: `a.b.c.d`
+    if bitblood_proto.tracker.parse_ipv4(effective) is .Some(octets) {
+        let v = ipv4_to_u32(octets)
+        return .Some(IpRange4 { start: v, end: v })
+    }
+
+    .None
+}
+
+priv fn parse_ip_dash_range(spec: str) -> Option<IpRange4> {
+    let bytes = std.bytes.of_str(spec)
+    let dash_idx: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '-' {
+            dash_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(di) = dash_idx else {
+        return .None
+    }
+    let left_str = std.text.trim(std.text.from_utf8_lossy(bytes[0..di]))
+    let right_str = std.text.trim(std.text.from_utf8_lossy(bytes[(di + 1)..bytes.len()]))
+    let .Some(left_ip) = bitblood_proto.tracker.parse_ipv4(left_str) else {
+        return .None
+    }
+    let .Some(right_ip) = bitblood_proto.tracker.parse_ipv4(right_str) else {
+        return .None
+    }
+    let start = ipv4_to_u32(left_ip)
+    let end = ipv4_to_u32(right_ip)
+    if start > end {
+        return .None
+    }
+    .Some(IpRange4 { start: start, end: end })
+}
+
+priv fn parse_cidr4(spec: str) -> Option<IpRange4> {
+    let bytes = std.bytes.of_str(spec)
+    let slash_idx: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            if slash_idx.is_some() {
+                return .None
+            }
+            slash_idx = .Some(i)
+        }
+    }
+    let .Some(si) = slash_idx else {
+        return .None
+    }
+    let ip_str = std.text.trim(std.text.from_utf8_lossy(bytes[0..si]))
+    let prefix_str = std.text.trim(std.text.from_utf8_lossy(bytes[(si + 1)..bytes.len()]))
+    let .Some(octets) = bitblood_proto.tracker.parse_ipv4(ip_str) else {
+        return .None
+    }
+    if prefix_str.is_empty() || prefix_str.len() > 2 {
+        return .None
+    }
+    let prefix_opt: Option<u64> = try {
+        .Some(std.text.parse_u64(prefix_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+    let .Some(prefix) = prefix_opt else {
+        return .None
+    }
+    if prefix > 32 {
+        return .None
+    }
+    let ip_u32 = ipv4_to_u32(octets)
+    if prefix == 0 {
+        return .Some(IpRange4 { start: 0u32, end: 0xFFFFFFFFu32 })
+    }
+    if prefix == 32 {
+        return .Some(IpRange4 { start: ip_u32, end: ip_u32 })
+    }
+    let shift = 32 - prefix
+    let mask = ((0xFFFFFFFFu64 << shift) & 0xFFFFFFFFu64).to_u32()
+    let start = ip_u32 & mask
+    let end = start | (mask ^ 0xFFFFFFFFu32)
+    .Some(IpRange4 { start: start, end: end })
+}
+
+priv fn strip_inline_comment(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' {
+            return std.text.trim(std.text.from_utf8_lossy(bytes[0..i]))
+        }
+    }
+    s.clone()
+}
+
+priv fn validate_blocklist_url(url: str) fails { BlocklistError } {
+    if url.is_empty() {
+        fail BlocklistError.InvalidUrl { url: url.clone(), reason: "URL is empty" }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail BlocklistError.InvalidUrl {
+                url: url.clone(),
+                reason: "URL contains whitespace or control characters",
+            }
+        }
+    }
+    let rest_start: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else {
+        fail BlocklistError.InvalidUrl {
+            url: url.clone(),
+            reason: "URL must start with http:// or https://",
+        }
+    }
+    if rest_start >= url.len() {
+        fail BlocklistError.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+    let host_end = url.len()
+    for i in rest_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= rest_start {
+        fail BlocklistError.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+}
+
+priv fn write_cache_atomic(path: str, raw_bytes: [u8]) needs { std.sys.Fs } fails { BlocklistError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail BlocklistError.Io { err: err },
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, raw_bytes)?
+    } catch {
+        err => fail BlocklistError.Io { err: err },
+    }
+}
