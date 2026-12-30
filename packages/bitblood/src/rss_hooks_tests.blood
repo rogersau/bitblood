@@ -1,0 +1,640 @@
+namespace bitblood.rss_hooks_tests
+
+// ============================================================================
+// Loopback HTTP Fixture Layers for Live RSS & Webhook Integration Tests
+// ============================================================================
+
+priv const ROUTE_RSS_OK: u32 = 1u32
+priv const ROUTE_RSS_ERR: u32 = 2u32
+priv const ROUTE_RSS_HUGE: u32 = 3u32
+priv const ROUTE_WEBHOOK_OK: u32 = 4u32
+priv const ROUTE_WEBHOOK_FAIL: u32 = 5u32
+
+priv struct WebhookCapture {
+    pub calls: u64 = 0,
+    pub content_type: str = "",
+    pub body: str = "",
+}
+
+priv layer RssWebhookFixtureApp(
+    feed_xml: std.sync.Shared<std.sync.Mutex<str>>,
+    capture: std.sync.Shared<std.sync.Mutex<WebhookCapture>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/feed.xml", ROUTE_RSS_OK)?
+        b.add(http.Method.Get, "/broken.xml", ROUTE_RSS_ERR)?
+        b.add(http.Method.Get, "/huge.xml", ROUTE_RSS_HUGE)?
+        b.add(http.Method.Post, "/webhook", ROUTE_WEBHOOK_OK)?
+        b.add(http.Method.Post, "/webhook-fail", ROUTE_WEBHOOK_FAIL)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_RSS_OK {
+            let xml = std.sync.Shared.with_mutex(feed_xml) { s => s.clone() }
+            return http.Response.text(200u16, xml)
+                .with_header("Content-Type", "application/rss+xml; charset=utf-8")
+        }
+        if rid == ROUTE_RSS_ERR {
+            return http.Response.text(503u16, "upstream feed unavailable")
+        }
+        if rid == ROUTE_RSS_HUGE {
+            let big = std.text.repeat("A", 16384)
+            return http.Response.text(200u16, "<rss><channel><item><title>${big}</title></item></channel></rss>")
+        }
+        if rid == ROUTE_WEBHOOK_OK {
+            let body_str = std.text.from_utf8_lossy(req.body_bytes())
+            let ct = req.header("Content-Type") ?? ""
+            std.sync.Shared.with_mutex(capture) { c =>
+                c.calls += 1
+                c.content_type = ct
+                c.body = body_str
+            }
+            return http.Response.text(200u16, "{\"received\":true}")
+                .with_header("Content-Type", "application/json")
+        }
+        if rid == ROUTE_WEBHOOK_FAIL {
+            return http.Response.text(500u16, "downstream webhook failure")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateTrunc, 0o755u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn write_non_exec_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+// ============================================================================
+// 1. RSS 2.0 & Atom XML Parsing Tests
+// ============================================================================
+
+test "parse RSS 2.0 XML with CDATA, enclosures, magnets, entities, comments, and torrent size" {
+    let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>BitBlood Test Feed</title>
+    <!-- <item><title>Commented Out Should Be Ignored</title></item> -->
+    <item>
+      <title><![CDATA[Ubuntu 24.04 &amp; Friends [1080p]]]></title>
+      <guid isPermaLink="false">guid-ubuntu-2404</guid>
+      <link>https://releases.example.org/ubuntu-24.04</link>
+      <enclosure url="https://releases.example.org/dl.php?id=42&amp;token=abc" length="4294967296" type="application/x-bittorrent" />
+      <pubDate>Mon, 30 Dec 2026 10:00:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>Tom &amp; Jerry &#39;Classic&#x27; &lt;2160p&gt; &quot;HDR&quot;</title>
+      <guid>guid-magnet-item</guid>
+      <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Tom+and+Jerry</link>
+      <torrent>
+        <contentLength>9876543210</contentLength>
+      </torrent>
+      <pubDate>Mon, 30 Dec 2026 11:00:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>Torznab.Release.S02E05.1080p</title>
+      <link>https://indexer.example.org/details/99</link>
+      <torznab:attr name="size" value="123456789" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&amp;dn=Torznab" />
+    </item>
+  </channel>
+</rss>
+"""
+
+    let items = bitblood.rss.parse_feed_xml(xml)
+    assert items.len() == 3
+
+    // Item 0: CDATA preserved literally (entities inside CDATA are NOT decoded), enclosure URL entity-decoded.
+    assert items[0].title == "Ubuntu 24.04 &amp; Friends [1080p]"
+    assert items[0].guid == "guid-ubuntu-2404"
+    assert items[0].link == "https://releases.example.org/ubuntu-24.04"
+    assert items[0].torrent_url == "https://releases.example.org/dl.php?id=42&token=abc"
+    assert items[0].size_bytes == 4294967296
+    assert items[0].pub_date == "Mon, 30 Dec 2026 10:00:00 +0000"
+
+    // Item 1: named + decimal + hex entities decoded, magnet link + <torrent><contentLength> parsed.
+    assert items[1].title == "Tom & Jerry 'Classic' <2160p> \"HDR\""
+    assert items[1].guid == "guid-magnet-item"
+    assert items[1].torrent_url == "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Tom+and+Jerry"
+    assert items[1].size_bytes == 9876543210
+
+    // Item 2: Torznab attrs extracted and GUID falls back to torrent_url when <guid> omitted.
+    assert items[2].title == "Torznab.Release.S02E05.1080p"
+    assert items[2].torrent_url == "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=Torznab"
+    assert items[2].size_bytes == 123456789
+    assert items[2].guid == items[2].torrent_url
+}
+
+test "parse Atom XML feed with entries, enclosure links, magnet links, and entities" {
+    let xml = """
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Linux ISO Atom Feed</title>
+  <entry>
+    <id>urn:uuid:atom-entry-1</id>
+    <title>Arch Linux &amp; Utils 2026.12</title>
+    <link rel="alternate" type="text/html" href="https://arch.example.org/rel/1" />
+    <link rel="enclosure" type="application/x-bittorrent" length="1073741824" href="https://arch.example.org/arch-2026.12.iso.torrent?sig=1&amp;v=2" />
+    <updated>2026-12-30T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:atom-entry-2</id>
+    <title><![CDATA[Debian 13.0 NetInst]]></title>
+    <link rel="alternate" href="https://debian.example.org/13" />
+    <link href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Debian13" />
+    <published>2026-12-29T08:30:00Z</published>
+    <size>700000000</size>
+  </entry>
+</feed>
+"""
+
+    let items = bitblood.rss.parse_feed_xml(xml)
+    assert items.len() == 2
+
+    assert items[0].guid == "urn:uuid:atom-entry-1"
+    assert items[0].title == "Arch Linux & Utils 2026.12"
+    assert items[0].link == "https://arch.example.org/rel/1"
+    assert items[0].torrent_url == "https://arch.example.org/arch-2026.12.iso.torrent?sig=1&v=2"
+    assert items[0].size_bytes == 1073741824
+    assert items[0].pub_date == "2026-12-30T12:00:00Z"
+
+    assert items[1].guid == "urn:uuid:atom-entry-2"
+    assert items[1].title == "Debian 13.0 NetInst"
+    assert items[1].link == "https://debian.example.org/13"
+    assert items[1].torrent_url == "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Debian13"
+    assert items[1].size_bytes == 700000000
+    assert items[1].pub_date == "2026-12-29T08:30:00Z"
+}
+
+// ============================================================================
+// 2. Rule Matching, Seen-GUID Deduplication & Atomic Persistence Tests
+// ============================================================================
+
+test "RSS rule matching supports case-insensitivity, OR patterns, exclusions, globs, and feed filters" {
+    let item_1080 = bitblood.rss.RssItem {
+        guid: "g1",
+        title: "My.Show.S01E04.1080p.WEB-DL.x265",
+        torrent_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+    }
+    let item_2160 = bitblood.rss.RssItem {
+        guid: "g2",
+        title: "My.Show.S01E05.2160P.HDR",
+        torrent_url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+    }
+    let item_cam = bitblood.rss.RssItem {
+        guid: "g3",
+        title: "My.Show.S01E06.1080p.CAM",
+        torrent_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+    }
+    let item_ts = bitblood.rss.RssItem {
+        guid: "g4",
+        title: "My.Show.S01E07.2160p.TS",
+        torrent_url: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444",
+    }
+
+    // Substring + OR alternatives + exclusion + feed_ids filter.
+    let rule_hd = bitblood.rss.RssRule {
+        id: "r1",
+        name: "HD Shows",
+        enabled: true,
+        feed_ids: ["feed-tv"],
+        must_contain: "1080p|2160p",
+        must_not_contain: "CAM|TS",
+        use_glob: false,
+        download_dir: "/data/tv",
+        label: "tv",
+        paused: false,
+    }
+
+    assert bitblood.rss.matches_rule("feed-tv", item_1080, rule_hd)
+    assert bitblood.rss.matches_rule("feed-tv", item_2160, rule_hd)
+    assert !bitblood.rss.matches_rule("feed-tv", item_cam, rule_hd)
+    assert !bitblood.rss.matches_rule("feed-tv", item_ts, rule_hd)
+    assert !bitblood.rss.matches_rule("feed-movies", item_1080, rule_hd)
+
+    // Disabled rule never matches.
+    let rule_disabled = bitblood.rss.RssRule {
+        id: "r-off",
+        enabled: false,
+        must_contain: "1080p",
+    }
+    assert !bitblood.rss.matches_rule("feed-tv", item_1080, rule_disabled)
+
+    // Glob rule with `*` and `?` + OR alternatives + empty feed_ids (matches any feed).
+    let rule_glob = bitblood.rss.RssRule {
+        id: "r-glob",
+        name: "Season 1 Glob",
+        enabled: true,
+        feed_ids: [],
+        must_contain: "my.show.s01e??.*1080p*|my.show.s01e??.*2160p*",
+        must_not_contain: "CAM|TS",
+        use_glob: true,
+    }
+    assert bitblood.rss.matches_rule("any-feed", item_1080, rule_glob)
+    assert bitblood.rss.matches_rule("any-feed", item_2160, rule_glob)
+    assert !bitblood.rss.matches_rule("any-feed", item_cam, rule_glob)
+
+    let item_s02 = bitblood.rss.RssItem {
+        guid: "g5",
+        title: "My.Show.S02E01.1080p.WEB-DL",
+        torrent_url: "magnet:?xt=urn:btih:5555555555555555555555555555555555555555",
+    }
+    assert !bitblood.rss.matches_rule("any-feed", item_s02, rule_glob)
+
+    // Literal `?` when use_glob is false does not act as a wildcard.
+    let rule_literal_q = bitblood.rss.RssRule {
+        id: "r-lit",
+        enabled: true,
+        must_contain: "S01E??",
+        use_glob: false,
+    }
+    assert !bitblood.rss.matches_rule("any-feed", item_1080, rule_literal_q)
+}
+
+test "RssConfig and RssSeenStore atomic persistence and bounded FIFO eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rss_store_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cfg = bitblood.rss.RssConfig {
+            feeds: [
+                bitblood.rss.RssFeed {
+                    id: "f1",
+                    name: "Linux Distros",
+                    url: "https://example.org/rss.xml",
+                    enabled: true,
+                    interval_secs: 600,
+                    last_fetched_at: 1700000000,
+                    last_error: "",
+                },
+            ],
+            rules: [
+                bitblood.rss.RssRule {
+                    id: "r1",
+                    name: "Ubuntu ISO",
+                    enabled: true,
+                    feed_ids: ["f1"],
+                    must_contain: "ubuntu|debian",
+                    must_not_contain: "alpha|beta",
+                    use_glob: false,
+                    download_dir: "/data/isos",
+                    label: "linux",
+                    paused: true,
+                },
+            ],
+        }
+
+        bitblood.rss.save_rss_config(tmp.path(), cfg)?
+        let loaded_cfg = bitblood.rss.load_rss_config(tmp.path())
+        assert loaded_cfg == cfg
+
+        // Seen store bounded FIFO eviction: cap=3, insert 5 -> g1, g2 evicted; g3, g4, g5 kept.
+        let seen = bitblood.rss.RssSeenStore.new(3)
+        assert seen.mark_seen("g1")
+        assert !seen.mark_seen("g1") // duplicate returns false
+        assert seen.mark_seen("g2")
+        assert seen.mark_seen("g3")
+        assert seen.mark_seen("g4")
+        assert seen.mark_seen("g5")
+        assert seen.len() == 3
+        assert !seen.contains("g1")
+        assert !seen.contains("g2")
+        assert seen.contains("g3")
+        assert seen.contains("g4")
+        assert seen.contains("g5")
+
+        bitblood.rss.save_rss_seen(tmp.path(), seen)?
+        let loaded_seen = bitblood.rss.load_rss_seen_with_cap(tmp.path(), 3)
+        assert loaded_seen.len() == 3
+        assert !loaded_seen.contains("g1")
+        assert loaded_seen.contains("g3")
+        assert loaded_seen.contains("g4")
+        assert loaded_seen.contains("g5")
+    }
+}
+
+// ============================================================================
+// 3. Live Loopback HTTP RSS Feed Polling & Webhook Tests
+// ============================================================================
+
+test "live loopback HTTP RSS polling, deduplication, interval gating, size cap, and webhook POST" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let initial_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Live Loopback Feed</title>
+    <item>
+      <title>Cosmos.S01E01.1080p.WEB-DL</title>
+      <guid>cosmos-s01e01</guid>
+      <enclosure url="magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&amp;dn=Cosmos.S01E01" length="1500000000" type="application/x-bittorrent" />
+    </item>
+    <item>
+      <title>Cosmos.S01E02.1080p.CAM</title>
+      <guid>cosmos-s01e02-cam</guid>
+      <enclosure url="magnet:?xt=urn:btih:2234567890abcdef1234567890abcdef12345678&amp;dn=Cosmos.S01E02.CAM" length="500000000" type="application/x-bittorrent" />
+    </item>
+  </channel>
+</rss>
+"""
+        let feed_xml = std.sync.Shared.new_mutex(initial_xml)
+        defer std.sync.Shared.release_mutex(move feed_xml)
+        let capture = std.sync.Shared.new_mutex(WebhookCapture {})
+        defer std.sync.Shared.release_mutex(move capture)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let fx = feed_xml.share()
+                defer std.sync.Shared.release_mutex(move fx)
+                let cap = capture.share()
+                defer std.sync.Shared.release_mutex(move cap)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+
+                let opts = http.ServeOptions { tick_ms: .Some(40), drain_ms: 200 }
+                provide { RssWebhookFixtureApp(fx, cap) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // 1. Direct fetch_feed parses both items over loopback HTTP.
+            let direct_items = bitblood.rss.fetch_feed(
+                "http://127.0.0.1:${port}/feed.xml",
+                5000,
+                bitblood.rss.MAX_RSS_RESPONSE_BYTES,
+            )?
+            assert direct_items.len() == 2
+
+            // 2. Response size cap rejects oversized responses.
+            let huge_res = try bitblood.rss.fetch_feed("http://127.0.0.1:${port}/huge.xml", 5000, 1024)
+            assert huge_res is .Err(_)
+
+            // 3. poll_due_feeds matches eligible items, records errors on broken feeds, and deduplicates.
+            let cfg = bitblood.rss.RssConfig {
+                feeds: [
+                    bitblood.rss.RssFeed {
+                        id: "live-ok",
+                        name: "Live Feed",
+                        url: "http://127.0.0.1:${port}/feed.xml",
+                        enabled: true,
+                        interval_secs: 300,
+                        last_fetched_at: 0,
+                        last_error: "",
+                    },
+                    bitblood.rss.RssFeed {
+                        id: "live-err",
+                        name: "Broken Feed",
+                        url: "http://127.0.0.1:${port}/broken.xml",
+                        enabled: true,
+                        interval_secs: 300,
+                        last_fetched_at: 0,
+                        last_error: "",
+                    },
+                ],
+                rules: [
+                    bitblood.rss.RssRule {
+                        id: "rule-cosmos",
+                        name: "Cosmos HD",
+                        enabled: true,
+                        feed_ids: ["live-ok"],
+                        must_contain: "1080p|2160p",
+                        must_not_contain: "CAM|TS",
+                        use_glob: false,
+                        download_dir: "/data/cosmos",
+                        label: "sci-fi",
+                        paused: false,
+                    },
+                ],
+            }
+            let seen = bitblood.rss.RssSeenStore.new(100)
+
+            let matches1 = bitblood.rss.poll_due_feeds(mut cfg, mut seen, 10000, 5000)
+            assert matches1.len() == 1
+            assert matches1[0].feed_id == "live-ok"
+            assert matches1[0].rule_id == "rule-cosmos"
+            assert matches1[0].item.guid == "cosmos-s01e01"
+            assert matches1[0].download_dir == "/data/cosmos"
+            assert matches1[0].label == "sci-fi"
+            assert cfg.feeds[0].last_fetched_at == 10000
+            assert cfg.feeds[0].last_error.is_empty()
+            assert cfg.feeds[1].last_fetched_at == 10000
+            assert cfg.feeds[1].last_error.contains("503")
+            assert seen.contains("cosmos-s01e01")
+
+            // Poll again before interval elapses: nothing due.
+            let matches_too_soon = bitblood.rss.poll_due_feeds(mut cfg, mut seen, 10100, 5000)
+            assert matches_too_soon.len() == 0
+
+            // Poll again after interval elapses with same feed: already seen -> 0 matches.
+            let matches_dedup = bitblood.rss.poll_due_feeds(mut cfg, mut seen, 10400, 5000)
+            assert matches_dedup.len() == 0
+
+            // 4. Live completion webhook POST verification!
+            let ev = bitblood.hooks.CompletedTorrentEvent {
+                id: 42,
+                name: "Ubuntu.24.04.Server.iso",
+                download_dir: "/data/completed",
+                info_hash_hex: "0123456789abcdef0123456789abcdef01234567",
+                labels: ["linux", "iso"],
+                total_size: 2147483648,
+                completed_at_unix: 1767096000,
+            }
+            let wh_ok = bitblood.hooks.send_completion_webhook("http://127.0.0.1:${port}/webhook", ev, 5000)
+            assert wh_ok.ok
+            assert wh_ok.http_status == .Some(200u16)
+            assert !wh_ok.timed_out
+            assert wh_ok.stdout_summary.contains("received")
+
+            let (calls, ct, body) = std.sync.Shared.with_mutex(capture) { c =>
+                (c.calls, c.content_type.clone(), c.body.clone())
+            }
+            assert calls == 1
+            assert ct.contains("application/json")
+            let parsed = std.json.decode<std.json.Value>(body)?
+            assert parsed.get("event")?.as_str() == .Some("torrent.completed")
+            assert parsed.get("id")?.as_i64() == .Some(42)
+            assert parsed.get("name")?.as_str() == .Some("Ubuntu.24.04.Server.iso")
+            assert parsed.get("downloadDir")?.as_str() == .Some("/data/completed")
+            assert parsed.get("infoHash")?.as_str() == .Some("0123456789abcdef0123456789abcdef01234567")
+            assert parsed.get("labels")?.len() == 2
+            assert parsed.get("labels")?.at(0)?.as_str() == .Some("linux")
+            assert parsed.get("labels")?.at(1)?.as_str() == .Some("iso")
+            assert parsed.get("totalSize")?.as_u64() == .Some(2147483648)
+            assert parsed.get("completedAt")?.as_i64() == .Some(1767096000)
+
+            // Non-2xx webhook response reports failure cleanly.
+            let wh_fail = bitblood.hooks.send_completion_webhook("http://127.0.0.1:${port}/webhook-fail", ev, 5000)
+            assert !wh_fail.ok
+            assert wh_fail.http_status == .Some(500u16)
+            assert wh_fail.error.contains("500")
+
+            // Invalid scheme rejected before making network calls.
+            let wh_bad_scheme = bitblood.hooks.send_completion_webhook("file:///etc/passwd", ev, 5000)
+            assert !wh_bad_scheme.ok
+            assert wh_bad_scheme.http_status.is_none()
+            assert wh_bad_scheme.error.contains("http://")
+
+            // 5. End-to-end dispatch_completion_hooks firing BOTH script and live webhook!
+            let tmp = std.r#test.TempDir.with_prefix("bitblood_dispatch_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let disp_script = tmp.join("dispatch_done.sh")?
+            write_executable_script(disp_script, "#!/bin/sh\necho \"dispatched-$$TR_TORRENT_ID\"\n")?
+            let disp_both = bitblood.hooks.dispatch_completion_hooks_with_timeout(
+                true,
+                disp_script,
+                "http://127.0.0.1:${port}/webhook",
+                ev,
+                5000,
+            )
+            assert disp_both.script_result is .Some(sr) && sr.ok && sr.stdout_summary == "dispatched-42"
+            assert disp_both.webhook_result is .Some(wr) && wr.ok && wr.http_status == .Some(200u16)
+            let calls_after = std.sync.Shared.with_mutex(capture) { c => c.calls }
+            assert calls_after == 2
+        }
+    }
+}
+
+// ============================================================================
+// 4. Completion Script Execution, Env Vars, Timeout & Security Rejection Tests
+// ============================================================================
+
+test "run_torrent_done_script passes TR_* env vars without shell interpolation, enforces timeout, and rejects unsafe paths" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_hooks_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let out_file = tmp.join("env_dump.txt")?
+        let pwn_file = tmp.join("pwned.txt")?
+        let good_script = tmp.join("on_complete.sh")?
+        let script_body = "#!/bin/sh\nprintf 'APP=%s\\nTIME=%s\\nID=%s\\nNAME=%s\\nDIR=%s\\nHASH=%s\\nLABELS=%s\\n' \"$$TR_APP_VERSION\" \"$$TR_TIME_LOCALTIME\" \"$$TR_TORRENT_ID\" \"$$TR_TORRENT_NAME\" \"$$TR_TORRENT_DIR\" \"$$TR_TORRENT_HASH\" \"$$TR_TORRENT_LABELS\" > \"${out_file}\"\necho \"hook-ok\"\n"
+        write_executable_script(good_script, script_body)?
+
+        // Include shell metacharacters in torrent name to verify zero shell interpolation.
+        let tricky_name = "Movie $$(touch ${pwn_file}); `echo pwn`"
+        let ev = bitblood.hooks.CompletedTorrentEvent {
+            id: 77,
+            name: tricky_name.clone(),
+            download_dir: "/data/movies",
+            info_hash_hex: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            labels: ["movies", "4k"],
+            total_size: 4096,
+            completed_at_unix: 1767096000,
+        }
+
+        let res = bitblood.hooks.run_torrent_done_script(good_script, ev, 5000)
+        assert res.ok
+        assert res.exit_code == .Some(0i32)
+        assert !res.timed_out
+        assert res.stdout_summary == "hook-ok"
+
+        // Ensure command-substitution metacharacters were never executed by a shell.
+        assert !std.sys.Fs.exists(pwn_file)?
+
+        let dumped = std.sys.Fs.read_text(out_file)?
+        assert dumped.contains("APP=${bitblood.hooks.TR_APP_VERSION_VALUE}\n")
+        assert dumped.contains("TIME=20")
+        assert dumped.contains("ID=77\n")
+        assert dumped.contains("NAME=${tricky_name}\n")
+        assert dumped.contains("DIR=/data/movies\n")
+        assert dumped.contains("HASH=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n")
+        assert dumped.contains("LABELS=movies,4k\n")
+
+        // Non-zero exit code & stderr capture.
+        let fail_script = tmp.join("fail.sh")?
+        write_executable_script(fail_script, "#!/bin/sh\necho 'boom stderr' >&2\nexit 7\n")?
+        let fail_res = bitblood.hooks.run_torrent_done_script(fail_script, ev, 5000)
+        assert !fail_res.ok
+        assert fail_res.exit_code == .Some(7i32)
+        assert fail_res.stderr_summary.contains("boom stderr")
+
+        // Timeout enforcement.
+        let slow_script = tmp.join("slow.sh")?
+        write_executable_script(slow_script, "#!/bin/sh\nsleep 5\n")?
+        let timeout_res = bitblood.hooks.run_torrent_done_script(slow_script, ev, 150)
+        assert !timeout_res.ok
+        assert timeout_res.timed_out
+
+        // Security checks: relative path rejected.
+        let rel_res = bitblood.hooks.run_torrent_done_script("./on_complete.sh", ev, 5000)
+        assert !rel_res.ok
+        assert rel_res.error.contains("absolute")
+
+        // Security checks: `..` traversal rejected.
+        let trav_path = "${tmp.path()}/../on_complete.sh"
+        let trav_res = bitblood.hooks.run_torrent_done_script(trav_path, ev, 5000)
+        assert !trav_res.ok
+        assert trav_res.error.contains("..")
+
+        // Security checks: symlink rejected.
+        let link_script = tmp.join("link_complete.sh")?
+        std.sys.Fs.symlink(good_script, link_script)?
+        let sym_res = bitblood.hooks.run_torrent_done_script(link_script, ev, 5000)
+        assert !sym_res.ok
+        assert sym_res.error.contains("symlink")
+
+        // Security checks: directory rejected.
+        let dir_res = bitblood.hooks.run_torrent_done_script(tmp.path(), ev, 5000)
+        assert !dir_res.ok
+        assert dir_res.error.contains("regular file")
+
+        // Security checks: non-executable regular file rejected.
+        let noexec_script = tmp.join("noexec.sh")?
+        write_non_exec_file(noexec_script, "#!/bin/sh\necho nope\n")?
+        let noexec_res = bitblood.hooks.run_torrent_done_script(noexec_script, ev, 5000)
+        assert !noexec_res.ok
+        assert noexec_res.error.contains("executable")
+
+        // dispatch_completion_hooks with script enabled and webhook disabled.
+        let disp = bitblood.hooks.dispatch_completion_hooks(true, good_script, "", ev)
+        assert disp.script_result is .Some(sr) && sr.ok
+        assert disp.webhook_result.is_none()
+
+        // dispatch_completion_hooks with both disabled.
+        let disp_none = bitblood.hooks.dispatch_completion_hooks(false, good_script, "   ", ev)
+        assert disp_none.script_result.is_none()
+        assert disp_none.webhook_result.is_none()
+    }
+}
