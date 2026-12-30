@@ -1,15 +1,89 @@
 namespace bitblood.storage_tests
 
+priv fn build_multi_file_torrent(
+    root_name: str,
+    files: [(Vec<str>, Vec<u8>)],
+    piece_length: u64,
+) -> Vec<u8> {
+    let concat = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        concat.push_bytes(files[i].1)
+    }
+    let all_bytes = concat.into_vec()
+
+    let pieces_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < all_bytes.len() {
+        let end = std.num.min(offset + piece_length, all_bytes.len())
+        let h = std.crypto.sha1(all_bytes[offset..end])
+        pieces_buf.push_bytes(h)
+        offset = end
+    }
+    if all_bytes.len() == 0 {
+        pieces_buf.push_bytes(std.crypto.sha1(all_bytes))
+    }
+
+    let file_vals: Vec<bitblood_proto.bencode.Value> = []
+    for i in 0..files.len() {
+        let path_vals: Vec<bitblood_proto.bencode.Value> = []
+        for j in 0..files[i].0.len() {
+            path_vals.push(bitblood_proto.bencode.Value.from_str(files[i].0[j]))
+        }
+        let f_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(files[i].1.len().to_i64()),
+            },
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("path"),
+                value: bitblood_proto.bencode.Value.from_list(move path_vals),
+            },
+        ]
+        file_vals.push(bitblood_proto.bencode.Value.from_dict(move f_entries))
+    }
+
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list(move file_vals),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(root_name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces_buf.into_vec()),
+        },
+    ]
+
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}
+
+priv fn make_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        b.push_byte(((i * 31 + seed * 17 + 7) % 251).to_u8())
+    }
+    b.into_vec()
+}
+
 test "storage write_block, verify_piece, verify_all, and finalize_completed" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bitblood_storage_")?
         defer std.r#test.TempDir.close(move tmp)?
 
-        let payload = std.bytes.Bytes.with_capacity(40000)
-        for i in 0..40000 {
-            payload.push_byte(((i * 31 + 7) % 251).to_u8())
-        }
-        let data = payload.into_vec()
+        let data = make_pattern(40000, 0)
         let raw_torrent = bitblood_proto.metainfo.build_single_file_torrent("demo.bin", data, 16384, .None)
         let meta = bitblood_proto.metainfo.parse_torrent(raw_torrent)?
 
@@ -34,5 +108,530 @@ test "storage write_block, verify_piece, verify_all, and finalize_completed" {
         assert bf_done.is_complete()
         assert !std.sys.Fs.exists(tmp.join("incomplete/demo.bin.part")?)?
         assert std.sys.Fs.exists(tmp.join("completed/demo.bin")?)?
+    }
+}
+
+test "storage multi-file write, verify, finalize, move, and delete with empty-dir cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_multifile_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Cross-file-boundary pieces (piece_length = 16384) + nested subdirs + 0-byte file.
+        let f0 = make_pattern(10000, 1)
+        let f1 = make_pattern(20000, 2)
+        let f2: Vec<u8> = []
+        let f3 = make_pattern(15000, 3)
+
+        let raw = build_multi_file_torrent(
+            "album",
+            [
+                (["cd1", "track1.bin"], f0.clone()),
+                (["cd1", "track2.bin"], f1.clone()),
+                (["notes", "empty.txt"], f2.clone()),
+                (["cd2", "deep", "track3.bin"], f3.clone()),
+            ],
+            16384,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+        assert meta.is_multi_file
+        assert meta.files.len() == 4
+        assert meta.total_length == 45000
+
+        let combined = std.bytes.Bytes.with_capacity(45000)
+        combined.push_bytes(f0)
+        combined.push_bytes(f1)
+        combined.push_bytes(f3)
+        let all_data = combined.into_vec()
+
+        let inc_dir = tmp.join("incomplete")?
+        let done_dir = tmp.join("completed")?
+        let moved_dir = tmp.join("moved")?
+
+        // Write blocks out of order across piece & file boundaries (including 8 KiB sub-blocks).
+        bitblood.storage.write_block(meta, inc_dir, true, 2u32, 0u32, all_data[32768..45000])?
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 8192u32, all_data[8192..16384])?
+        bitblood.storage.write_block(meta, inc_dir, true, 0u32, 0u32, all_data[0..8192])?
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, all_data[16384..32768])?
+
+        assert bitblood.storage.verify_all(meta, inc_dir, true).is_complete()
+
+        // Finalize: moves all files to completed/, creates the 0-byte file, and cleans up empty subdirs in incomplete/.
+        bitblood.storage.finalize_completed(meta, inc_dir, done_dir, true)?
+        assert bitblood.storage.verify_all(meta, done_dir, false).is_complete()
+        assert std.sys.Fs.exists(tmp.join("completed/album/cd1/track1.bin")?)?
+        assert std.sys.Fs.exists(tmp.join("completed/album/cd1/track2.bin")?)?
+        assert std.sys.Fs.exists(tmp.join("completed/album/notes/empty.txt")?)?
+        assert std.sys.Fs.exists(tmp.join("completed/album/cd2/deep/track3.bin")?)?
+
+        // Empty parent dirs inside incomplete/ must be pruned, while incomplete/ itself remains.
+        assert !std.sys.Fs.exists(tmp.join("incomplete/album")?)?
+        assert std.sys.Fs.exists(inc_dir)?
+
+        // Move torrent data to a new location (torrent-set-location move: true).
+        bitblood.storage.move_torrent_data(meta, done_dir, moved_dir, false)?
+        assert bitblood.storage.verify_all(meta, moved_dir, false).is_complete()
+        assert !std.sys.Fs.exists(tmp.join("completed/album")?)?
+        assert std.sys.Fs.exists(done_dir)?
+
+        // Verify read_block across file boundaries in moved location.
+        let cross = bitblood.storage.read_block(meta, moved_dir, false, 0u32, 9500u32, 1000u32)?
+        assert cross == all_data[9500..10500].to_vec()
+
+        // Add an unrelated user file inside moved/album/keep.nfo: delete_torrent_data must clean
+        // empty cd1/cd2/deep/notes subdirs, keep album/ because of keep.nfo, and never delete moved_dir.
+        let keep_file = tmp.join("moved/album/keep.nfo")?
+        std.sys.Fs.write(keep_file, std.bytes.of_str("keep me"))?
+
+        bitblood.storage.delete_torrent_data(meta, moved_dir, false)?
+        assert !std.sys.Fs.exists(tmp.join("moved/album/cd1")?)?
+        assert !std.sys.Fs.exists(tmp.join("moved/album/cd2")?)?
+        assert !std.sys.Fs.exists(tmp.join("moved/album/notes")?)?
+        assert std.sys.Fs.exists(keep_file)?
+        assert std.sys.Fs.exists(moved_dir)?
+
+        // Now remove keep.nfo and run cleanup_empty_parent_dirs -> album/ goes away, moved_dir stays!
+        std.sys.Fs.remove(keep_file)?
+        bitblood.storage.cleanup_empty_parent_dirs(moved_dir, tmp.join("moved/album")?)?
+        assert !std.sys.Fs.exists(tmp.join("moved/album")?)?
+        assert std.sys.Fs.exists(moved_dir)?
+    }
+}
+
+test "storage move_torrent_data handles partial multi-file downloads cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_partial_move_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let f0 = make_pattern(16384, 11)
+        let f1 = make_pattern(16384, 12)
+        let raw = build_multi_file_torrent(
+            "partial_pkg",
+            [(["a", "one.bin"], f0.clone()), (["b", "two.bin"], f1.clone())],
+            16384,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+
+        let src_dir = tmp.join("src")?
+        let dst_dir = tmp.join("dst")?
+
+        // Only piece 0 (file 0) has been written so far; file 1 does not exist yet.
+        bitblood.storage.write_block(meta, src_dir, true, 0u32, 0u32, f0)?
+        bitblood.storage.move_torrent_data(meta, src_dir, dst_dir, true)?
+
+        assert bitblood.storage.verify_piece(meta, dst_dir, true, 0u32)
+        assert !bitblood.storage.verify_piece(meta, dst_dir, true, 1u32)
+        assert !std.sys.Fs.exists(tmp.join("src/partial_pkg")?)?
+        assert std.sys.Fs.exists(src_dir)?
+    }
+}
+
+test "storage copy_file_crash_safe handles multi-chunk copy, overwrite, and explicit errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_atomic_copy_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let src_dir = tmp.join("src")?
+        let dst_dir = tmp.join("dst")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        // 300 KiB > COPY_CHUNK_BYTES (256 KiB) to exercise multi-chunk streaming.
+        let payload = make_pattern(307200, 42)
+        let src_file = std.path.join(src_dir, "big.bin")
+        let dst_file = std.path.join(dst_dir, "big.bin")
+        std.sys.Fs.write(src_file, payload.clone())?
+
+        bitblood.storage.copy_file_crash_safe(src_file, dst_file)?
+        assert std.sys.Fs.read(dst_file)? == payload
+
+        // No leftover temporary files in dst_dir.
+        let dst_entries = std.sys.Fs.list(dst_dir)?
+        assert dst_entries.len() == 1
+        assert dst_entries[0].name == "big.bin"
+
+        // Overwrite existing dst atomically with new contents.
+        let payload2 = make_pattern(4096, 99)
+        std.sys.Fs.write(src_file, payload2.clone())?
+        bitblood.storage.copy_file_crash_safe(src_file, dst_file)?
+        assert std.sys.Fs.read(dst_file)? == payload2
+
+        // Missing source in finalize_completed must return an explicit error (never swallowed).
+        let raw = bitblood_proto.metainfo.build_single_file_torrent("missing.bin", payload2, 4096, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+        let fin_res = try bitblood.storage.finalize_completed(meta, src_dir, dst_dir, true)
+        assert fin_res is .Err(.Io { .. })
+    }
+}
+
+test "storage rejects symlink escapes and unsafe path segments on read, write, finalize, move, delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_symlink_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let outside_dir = tmp.join("outside")?
+        let dl_dir = tmp.join("downloads")?
+        let dst_dir = tmp.join("dest")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+
+        let secret_path = std.path.join(outside_dir, "secret.txt")
+        let secret_bytes = std.bytes.of_str("DO_NOT_OVERWRITE_SECRET")
+        std.sys.Fs.write(secret_path, secret_bytes.clone())?
+
+        // Case 1: Target file itself is a pre-existing symlink pointing outside download_dir.
+        let payload = make_pattern(1024, 5)
+        let raw_single = bitblood_proto.metainfo.build_single_file_torrent("evil.bin", payload, 1024, .None)
+        let meta_single = bitblood_proto.metainfo.parse_torrent(raw_single)?
+
+        let link_file = std.path.join(dl_dir, "evil.bin")
+        std.sys.Fs.symlink(secret_path, link_file)?
+
+        let wr_res = try bitblood.storage.write_block(meta_single, dl_dir, false, 0u32, 0u32, payload)
+        assert wr_res is .Err(.SymlinkRejected { .. })
+        // Outside file MUST be completely untouched.
+        assert std.sys.Fs.read(secret_path)? == secret_bytes
+
+        let rd_res = try bitblood.storage.read_block(meta_single, dl_dir, false, 0u32, 0u32, 16u32)
+        assert rd_res is .Err(.SymlinkRejected { .. })
+
+        let fin_res = try bitblood.storage.finalize_completed(meta_single, dl_dir, dst_dir, false)
+        assert fin_res is .Err(.SymlinkRejected { .. })
+
+        let mv_res = try bitblood.storage.move_torrent_data(meta_single, dl_dir, dst_dir, false)
+        assert mv_res is .Err(.SymlinkRejected { .. })
+
+        let del_res = try bitblood.storage.delete_torrent_data(meta_single, dl_dir, false)
+        assert del_res is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.exists(secret_path)?
+
+        // copy_file_crash_safe must also reject symlink source or destination.
+        let cp_src_res = try bitblood.storage.copy_file_crash_safe(link_file, std.path.join(dl_dir, "copy.bin"))
+        assert cp_src_res is .Err(.SymlinkRejected { .. })
+        let real_src = std.path.join(dl_dir, "real.bin")
+        std.sys.Fs.write(real_src, payload.clone())?
+        let cp_dst_res = try bitblood.storage.copy_file_crash_safe(real_src, link_file)
+        assert cp_dst_res is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read(secret_path)? == secret_bytes
+
+        // Case 2: Intermediate parent directory component is a symlink pointing outside download_dir.
+        let raw_multi = build_multi_file_torrent("pkg", [(["sub", "escape.bin"], payload.clone())], 1024)
+        let meta_multi = bitblood_proto.metainfo.parse_torrent(raw_multi)?
+        std.sys.Fs.make_dir_all(std.path.join(dl_dir, "pkg"))?
+        std.sys.Fs.symlink(outside_dir, std.path.join(std.path.join(dl_dir, "pkg"), "sub"))?
+
+        let wr_parent = try bitblood.storage.write_block(meta_multi, dl_dir, false, 0u32, 0u32, payload)
+        assert wr_parent is .Err(.SymlinkRejected { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "escape.bin"))?
+
+        let rd_parent = try bitblood.storage.read_block(meta_multi, dl_dir, false, 0u32, 0u32, 16u32)
+        assert rd_parent is .Err(.SymlinkRejected { .. })
+
+        let del_parent = try bitblood.storage.delete_torrent_data(meta_multi, dl_dir, false)
+        assert del_parent is .Err(.SymlinkRejected { .. })
+
+        // Case 3: Base directory itself is a symlink.
+        let symlink_root = tmp.join("root_link")?
+        std.sys.Fs.symlink(outside_dir, symlink_root)?
+        let wr_root = try bitblood.storage.write_block(meta_single, symlink_root, false, 0u32, 0u32, payload)
+        assert wr_root is .Err(.SymlinkRejected { .. })
+
+        // Case 4: Pre-existing symlink in destination directory must block finalize & move.
+        let good_src_dir = tmp.join("good_src")?
+        let poisoned_dst_dir = tmp.join("poisoned_dst")?
+        std.sys.Fs.make_dir_all(poisoned_dst_dir)?
+        bitblood.storage.write_block(meta_single, good_src_dir, true, 0u32, 0u32, payload)?
+        std.sys.Fs.symlink(secret_path, std.path.join(poisoned_dst_dir, "evil.bin"))?
+        let fin_poison = try bitblood.storage.finalize_completed(meta_single, good_src_dir, poisoned_dst_dir, true)
+        assert fin_poison is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read(secret_path)? == secret_bytes
+
+        std.sys.Fs.symlink(secret_path, std.path.join(poisoned_dst_dir, "evil.bin.part"))?
+        let mv_poison = try bitblood.storage.move_torrent_data(meta_single, good_src_dir, poisoned_dst_dir, true)
+        assert mv_poison is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read(secret_path)? == secret_bytes
+
+        // Case 5: Crafted Metainfo with traversal segment (`..`) is rejected at storage layer.
+        let bad_meta = bitblood_proto.metainfo.parse_torrent(raw_single)?
+        bad_meta.name = ".."
+        let bad_res = try bitblood.storage.write_block(bad_meta, dl_dir, false, 0u32, 0u32, payload)
+        assert bad_res is .Err(.UnsafePath { .. })
+
+        let bad_multi = bitblood_proto.metainfo.parse_torrent(raw_multi)?
+        bad_multi.files[0].path = ["..", "escape.bin"]
+        let bad_multi_res = try bitblood.storage.resolve_safe_file_path(bad_multi, dl_dir, 0, false)
+        assert bad_multi_res is .Err(.UnsafePath { .. })
+    }
+}
+
+test "storage FdCache bounds open FDs, upgrades RO to RW, and invalidates cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_fdcache_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let f0 = make_pattern(4096, 21)
+        let f1 = make_pattern(4096, 22)
+        let f2 = make_pattern(4096, 23)
+        let f3 = make_pattern(4096, 24)
+        let raw = build_multi_file_torrent(
+            "cached",
+            [
+                (["f0.bin"], f0.clone()),
+                (["f1.bin"], f1.clone()),
+                (["f2.bin"], f2.clone()),
+                (["f3.bin"], f3.clone()),
+            ],
+            4096,
+        )
+        let meta = bitblood_proto.metainfo.parse_torrent(raw)?
+        let base_dir = tmp.join("dl")?
+
+        let cache = bitblood.storage.FdCache.new(2)
+        defer bitblood.storage.FdCache.close(move cache)
+
+        // Write 4 distinct files with cache bound = 2.
+        bitblood.storage.write_block_cached(mut cache, meta, base_dir, false, 0u32, 0u32, f0)?
+        assert cache.len() == 1
+        bitblood.storage.write_block_cached(mut cache, meta, base_dir, false, 1u32, 0u32, f1)?
+        assert cache.len() == 2
+        bitblood.storage.write_block_cached(mut cache, meta, base_dir, false, 2u32, 0u32, f2)?
+        assert cache.len() == 2
+        bitblood.storage.write_block_cached(mut cache, meta, base_dir, false, 3u32, 0u32, f3)?
+        assert cache.len() == 2
+
+        let bf = bitblood.storage.verify_all_cached(mut cache, meta, base_dir, false)
+        assert bf.is_complete()
+        assert cache.len() <= 2
+
+        // Test single-path invalidation, prefix invalidation, clear, and RO -> RW upgrade.
+        let p0 = bitblood.storage.resolve_safe_file_path(meta, base_dir, 0, false)?
+        cache.invalidate(p0)
+        assert cache.len() <= 2
+        cache.invalidate_under(base_dir)
+        assert cache.len() == 0
+
+        let rd = bitblood.storage.read_block_cached(mut cache, meta, base_dir, false, 0u32, 0u32, 4096u32)?
+        assert rd == f0
+        assert cache.len() == 1
+        bitblood.storage.write_block_cached(mut cache, meta, base_dir, false, 0u32, 0u32, f0)?
+        assert cache.len() == 1
+        assert bitblood.storage.verify_piece_cached(mut cache, meta, base_dir, false, 0u32)
+        cache.clear()
+        assert cache.len() == 0
+    }
+}
+
+test "storage free_space reports real filesystem space and parses df outputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_freespace_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let fs = bitblood.storage.free_space(tmp.path())?
+        assert fs.total_bytes > 0
+        assert fs.free_bytes > 0
+        assert fs.free_bytes <= fs.total_bytes
+
+        // Non-existent path must fail explicitly.
+        let missing = try bitblood.storage.free_space(tmp.join("nonexistent_dir_xyz")?)
+        assert missing is .Err(_)
+
+        // Unit-test GNU byte parser and POSIX -k -P parser (including spaces in fs/mount).
+        let gnu_out = "      Avail    1B-blocks\n79139303424 105089261568\n"
+        let parsed_gnu = bitblood.storage.parse_df_bytes_output(gnu_out)
+        assert parsed_gnu == .Some(bitblood.storage.FreeSpace {
+            free_bytes: 79139303424u64,
+            total_bytes: 105089261568u64,
+        })
+
+        let posix_out = "Filesystem 1024-blocks Used Available Capacity Mounted on\nMy Disk Device 10000 4000 6000 40% /mnt/my media drive\n"
+        let parsed_posix = bitblood.storage.parse_df_posix_k_output(posix_out)
+        assert parsed_posix == .Some(bitblood.storage.FreeSpace {
+            free_bytes: 6000u64 * 1024u64,
+            total_bytes: 10000u64 * 1024u64,
+        })
+    }
+}
+
+test "state persists finalized, incremental persist_progress, and cumulative stats" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_state_ext_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("bitblood.db")?
+        let raw_info: Vec<u8> = [0x64u8, 0x31u8, 0x32u8, 0x65u8]
+
+        // 1. Insert torrent with finalized = false, update progress incrementally, then finalize.
+        let id: i64 = 0
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+
+            // Fresh DB has zero cumulative stats.
+            let initial_stats = store.load_cumulative_stats()?
+            assert initial_stats == bitblood.state.CumulativeStats.empty()
+
+            let row = bitblood.state.SavedTorrent {
+                id: 0,
+                info_hash_hex: "0123456789abcdef0123456789abcdef01234567",
+                name: "ubuntu.iso",
+                status: 4,
+                download_dir: "/data/completed",
+                raw_info: raw_info.clone(),
+                trackers: ["http://tracker.example/announce"],
+                labels: ["linux"],
+                bitfield: [0x00u8],
+                total_size: 65536,
+                uploaded: 0,
+                downloaded: 0,
+                added_at: 1700000000,
+                done_at: 0,
+                queue_position: 0,
+                is_private: false,
+                error_string: "",
+                finalized: false,
+            }
+            id = store.insert_torrent(row)?
+            assert id > 0
+
+            // Fast incremental progress update mid-download.
+            store.persist_progress(id, [0xA0u8], 32768u64, 8192u64)?
+        }
+
+        // Reopen DB and verify incremental progress persisted while raw_info & finalized stayed intact.
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+
+            let rows = store.load_all()?
+            assert rows.len() == 1
+            assert rows[0].id == id
+            assert rows[0].bitfield == [0xA0u8]
+            assert rows[0].downloaded == 32768
+            assert rows[0].uploaded == 8192
+            assert rows[0].raw_info == raw_info
+            assert !rows[0].finalized
+
+            // Mark finalized via fast helper.
+            store.set_finalized(id, true, 1700000500)?
+
+            // Save and accumulate session stats.
+            let s1 = store.add_cumulative_stats(1000u64, 5000u64, 2u64, 120u64, true)?
+            assert s1.uploaded_bytes == 1000
+            assert s1.downloaded_bytes == 5000
+            assert s1.files_added == 2
+            assert s1.session_count == 1
+            assert s1.seconds_active == 120
+        }
+
+        // Reopen again to verify finalized & cumulative stats survive restart and accumulate further.
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+
+            let rows = store.load_all()?
+            assert rows.len() == 1
+            assert rows[0].finalized
+            assert rows[0].done_at == 1700000500
+
+            // Test save_torrent preserves finalized field round-trip.
+            let updated = rows[0]
+            updated.finalized = false
+            store.save_torrent(updated)?
+            let rows2 = store.load_all()?
+            assert !rows2[0].finalized
+
+            let s2 = store.add_cumulative_stats(500u64, 2500u64, 1u64, 80u64, true)?
+            assert s2.uploaded_bytes == 1500
+            assert s2.downloaded_bytes == 7500
+            assert s2.files_added == 3
+            assert s2.session_count == 2
+            assert s2.seconds_active == 200
+        }
+
+        // Final reopen confirms cumulative stats match persisted totals, plus direct save_cumulative_stats test.
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+            let loaded = store.load_cumulative_stats()?
+            assert loaded == bitblood.state.CumulativeStats {
+                uploaded_bytes: 1500u64,
+                downloaded_bytes: 7500u64,
+                files_added: 3u64,
+                session_count: 2u64,
+                seconds_active: 200u64,
+            }
+            let explicit = bitblood.state.CumulativeStats {
+                uploaded_bytes: 9999u64,
+                downloaded_bytes: 88888u64,
+                files_added: 12u64,
+                session_count: 5u64,
+                seconds_active: 3600u64,
+            }
+            store.save_cumulative_stats(explicit)?
+            assert store.load_cumulative_stats()? == explicit
+        }
+    }
+}
+
+test "state safely migrates legacy DB missing finalized column" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_legacy_db_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db_path = tmp.join("legacy.db")?
+
+        // Create a legacy database using the old schema WITHOUT the `finalized` column.
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let legacy_sql = """
+CREATE TABLE torrents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    info_hash TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    status INTEGER NOT NULL DEFAULT 4,
+    download_dir TEXT NOT NULL,
+    raw_info BLOB NOT NULL,
+    trackers_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    bitfield BLOB NOT NULL,
+    total_size INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT 0,
+    done_at INTEGER NOT NULL DEFAULT 0,
+    queue_position INTEGER NOT NULL DEFAULT 0,
+    is_private INTEGER NOT NULL DEFAULT 0,
+    error_string TEXT NOT NULL DEFAULT ''
+)
+"""
+            let _ = db.exec(legacy_sql)?
+            let _ = db.exec(
+                "INSERT INTO torrents (info_hash, name, download_dir, raw_info, bitfield, total_size) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'legacy.bin', '/data', X'0102', X'ff', 1024)",
+            )?
+        }
+
+        // Open with StateStore: must safely migrate via ALTER TABLE without error.
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+
+            let rows = store.load_all()?
+            assert rows.len() == 1
+            assert rows[0].name == "legacy.bin"
+            assert !rows[0].finalized
+
+            store.set_finalized(rows[0].id, true, 1700000999)?
+        }
+
+        // Reopen again to confirm migration is idempotent when `finalized` already exists.
+        {
+            let store = bitblood.state.StateStore.open(db_path)?
+            defer bitblood.state.StateStore.close(move store)
+
+            let rows = store.load_all()?
+            assert rows.len() == 1
+            assert rows[0].finalized
+            assert rows[0].done_at == 1700000999
+        }
     }
 }

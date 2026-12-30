@@ -5,7 +5,22 @@ pub enum StorageError {
     Io { err: std.sys.IoError },
     OutOfBounds { offset: u64, length: u64, total: u64 },
     ShortRead { got: u64, want: u64 },
+    UnsafePath { path: str, reason: str },
+    SymlinkRejected { path: str },
+    InvalidFileIndex { index: u64, count: u64 },
+    FreeSpaceFailed { path: str, msg: str },
 }
+
+/// Filesystem capacity returned by `free_space`.
+@derive(Copy, Eq, Show)
+pub struct FreeSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+const COPY_CHUNK_BYTES: u64 = 262144
+const DEFAULT_FD_CACHE_CAPACITY: u64 = 32
+const DF_TIMEOUT_NS: u64 = 5000000000
 
 /// Resolve the on-disk path for `file_index` inside `base_dir`.
 /// Multi-file torrents live under `<base_dir>/<meta.name>/<rel_path...>`;
@@ -35,7 +50,326 @@ pub fn resolve_file_path(
     }
 }
 
+/// Strictly validate path containment and reject symlinks (in `base_dir`, every intermediate
+/// parent component, and the final target path) before returning the resolved file path.
+pub fn resolve_safe_file_path(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    file_index: u64,
+    use_part_suffix: bool,
+) -> str needs { std.sys.Fs } fails { StorageError } {
+    validate_and_resolve_path(meta, base_dir, file_index, use_part_suffix, false)?
+}
+
+/// Bounded LRU cache of open file descriptors to avoid open/close churn per 16 KiB block.
+/// Callers MUST call `FdCache.close(move cache)` when done and `FdCache.invalidate_under`
+/// (or `clear`) before renaming, finalizing, moving, or deleting files in a directory.
+priv linear struct CachedFd {
+    path: str,
+    writable: bool,
+    last_used: u64,
+    fd: std.os.Fd,
+}
+
+pub linear struct FdCache {
+    priv entries: Vec<CachedFd>,
+    priv max_entries: u64,
+    priv tick: u64,
+}
+
+pub fn FdCache.new(max_entries: u64) -> FdCache {
+    let cap = if max_entries == 0 { DEFAULT_FD_CACHE_CAPACITY } else { max_entries }
+    FdCache {
+        entries: Vec.new_linear<CachedFd>(),
+        max_entries: cap,
+        tick: 0,
+    }
+}
+
+pub fn FdCache.len(cache: FdCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn FdCache.close(move cache: FdCache) needs { std.sys.Fs } {
+    let FdCache { entries, max_entries: _, tick: _ } = move cache
+    std.Vec.drain_with(move entries) { move item =>
+        let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+pub fn FdCache.clear(mut cache: FdCache) needs { std.sys.Fs } {
+    while cache.entries.len() > 0 {
+        let popped = try cache.entries.pop_linear()
+        match move popped {
+            .Ok(item) => {
+                let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(_) => (),
+        }
+    }
+}
+
+pub fn FdCache.invalidate(mut cache: FdCache, path: str) needs { std.sys.Fs } {
+    let target = std.path.normalize(path)
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].path == target {
+            evict_cache_index(mut cache, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn FdCache.invalidate_under(mut cache: FdCache, base_dir: str) needs { std.sys.Fs } {
+    let root = std.path.normalize(base_dir)
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].path == root || is_strictly_under(cache.entries[i].path, root) {
+            evict_cache_index(mut cache, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn evict_cache_index(mut cache: FdCache, idx: u64) needs { std.sys.Fs } {
+    let removed = try cache.entries.swap_remove(idx)
+    match move removed {
+        .Ok(item) => {
+            let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn FdCache.ensure_open(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    file_index: u64,
+    use_part_suffix: bool,
+    writable: bool,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    // Always enforce lexical segment/containment validation even on cache hits.
+    let segs = validated_rel_segments(meta, base_dir, file_index, use_part_suffix)?
+    let base_norm = std.path.normalize(base_dir)
+    let candidate = build_checked_lexical_path(base_norm, segs)?
+
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].path == candidate {
+            if !writable || cache.entries[i].writable {
+                cache.tick += 1
+                cache.entries[i].last_used = cache.tick
+                return i
+            }
+            // Upgrade read-only FD to read-write by evicting and reopening.
+            evict_cache_index(mut cache, i)
+            break
+        }
+        i += 1
+    }
+
+    // Cache miss: enforce full on-disk symlink + canonical containment validation before open.
+    let full_path = validate_and_resolve_path(meta, base_dir, file_index, use_part_suffix, writable)?
+    let fd = open_regular_nofollow(full_path, writable)?
+
+    if cache.entries.len() >= cache.max_entries {
+        let lru_idx: u64 = 0
+        let lru_tick = cache.entries[0].last_used
+        for j in 1..cache.entries.len() {
+            if cache.entries[j].last_used < lru_tick {
+                lru_tick = cache.entries[j].last_used
+                lru_idx = j
+            }
+        }
+        evict_cache_index(mut cache, lru_idx)
+    }
+
+    cache.tick += 1
+    let idx = cache.entries.len()
+    cache.entries.push_linear(CachedFd {
+        path: full_path,
+        writable: writable,
+        last_used: cache.tick,
+        fd: move fd,
+    })
+    idx
+}
+
+/// Write a block using a bounded `FdCache` to avoid opening/closing FDs on every 16 KiB block.
+pub fn write_block_cached(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    data: [u8],
+) needs { std.sys.Fs } fails { StorageError } {
+    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
+    let data_len = data.len()
+    if global_start + data_len > meta.total_length {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: data_len,
+            total: meta.total_length,
+        }
+    }
+    let remaining = data_len
+    let buf_pos: u64 = 0
+    let cur_global = global_start
+
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let to_write = std.num.min(remaining, avail)
+        let idx = cache.ensure_open(meta, base_dir, i, use_part_suffix, true)?
+
+        let written_total: u64 = 0
+        while written_total < to_write {
+            let chunk = data[(buf_pos + written_total)..(buf_pos + to_write)]
+            let write_res = try std.sys.Fs.write_at(cache.entries[idx].fd, file_off + written_total, chunk)
+            match write_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        evict_cache_index(mut cache, idx)
+                        fail StorageError.ShortRead { got: written_total, want: to_write }
+                    }
+                    written_total += n
+                }
+                .Err(err) => {
+                    evict_cache_index(mut cache, idx)
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+
+        cur_global += to_write
+        buf_pos += to_write
+        remaining -= to_write
+    }
+}
+
+/// Read a block using a bounded `FdCache`.
+pub fn read_block_cached(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    length: u32,
+) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
+    let want_len = length.to_u64()
+    if global_start + want_len > meta.total_length {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: want_len,
+            total: meta.total_length,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    let remaining = want_len
+    let cur_global = global_start
+
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let to_read = std.num.min(remaining, avail)
+        let idx = cache.ensure_open(meta, base_dir, i, use_part_suffix, false)?
+
+        let read_total: u64 = 0
+        while read_total < to_read {
+            let read_res = try std.sys.Fs.read_at(
+                cache.entries[idx].fd,
+                file_off + read_total,
+                to_read - read_total,
+                mut out,
+            )
+            match read_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        fail StorageError.ShortRead { got: read_total, want: to_read }
+                    }
+                    read_total += n
+                }
+                .Err(err) => {
+                    evict_cache_index(mut cache, idx)
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+
+        cur_global += to_read
+        remaining -= to_read
+    }
+
+    out.into_vec()
+}
+
+pub fn verify_piece_cached(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+) -> bool needs { std.sys.Fs } {
+    let idx = piece.to_u64()
+    if idx >= meta.pieces.len() {
+        return false
+    }
+    let sz = meta.piece_size(idx)
+    if sz == 0 {
+        return true
+    }
+    let data = try {
+        read_block_cached(mut cache, meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32())?
+    } catch {
+        _ => return false,
+    }
+    let actual = std.crypto.sha1(data)
+    actual == meta.pieces[idx]
+}
+
+pub fn verify_all_cached(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+) -> bitblood_proto.bitfield.Bitfield needs { std.sys.Fs } {
+    let bf = bitblood_proto.bitfield.Bitfield.new(meta.piece_count())
+    for i in 0..meta.piece_count() {
+        if verify_piece_cached(mut cache, meta, base_dir, use_part_suffix, i.to_u32()) {
+            let _ = bf.set(i)
+        }
+    }
+    bf
+}
+
 /// Compute the byte slices across torrent files overlapping `[global_offset, global_offset + length)`.
+/// Enforces strict path containment and rejects symlinks in parent and target components.
 pub fn write_block(
     meta: bitblood_proto.metainfo.Metainfo,
     base_dir: str,
@@ -69,14 +403,9 @@ pub fn write_block(
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_write = std.num.min(remaining, avail)
-        let full_path = resolve_file_path(meta, base_dir, i, use_part_suffix)
-        ensure_parent_dir(full_path)?
+        let full_path = validate_and_resolve_path(meta, base_dir, i, use_part_suffix, true)?
 
-        let fd = try {
-            std.sys.Fs.open(full_path, std.sys.OpenHow.ReadWriteCreate)?
-        } catch {
-            err => fail StorageError.Io { err: err },
-        }
+        let fd = open_regular_nofollow(full_path, true)?
         defer std.sys.Fs.close_quiet(move fd)
 
         let written_total: u64 = 0
@@ -132,13 +461,9 @@ pub fn read_block(
         let file_off = cur_global - f.offset
         let avail = f_end - cur_global
         let to_read = std.num.min(remaining, avail)
-        let full_path = resolve_file_path(meta, base_dir, i, use_part_suffix)
+        let full_path = validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?
 
-        let fd = try {
-            std.sys.Fs.open(full_path, std.sys.OpenHow.Read)?
-        } catch {
-            err => fail StorageError.Io { err: err },
-        }
+        let fd = open_regular_nofollow(full_path, false)?
         defer std.sys.Fs.close_quiet(move fd)
 
         let read_total: u64 = 0
@@ -178,9 +503,7 @@ pub fn verify_piece(
     let data = try {
         read_block(meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32())?
     } catch {
-        StorageError.Io { .. } => return false,
-        StorageError.ShortRead { .. } => return false,
-        StorageError.OutOfBounds { .. } => return false,
+        _ => return false,
     }
     let actual = std.crypto.sha1(data)
     actual == meta.pieces[idx]
@@ -191,60 +514,875 @@ pub fn verify_all(
     base_dir: str,
     use_part_suffix: bool,
 ) -> bitblood_proto.bitfield.Bitfield needs { std.sys.Fs } {
-    let bf = bitblood_proto.bitfield.Bitfield.new(meta.piece_count())
-    for i in 0..meta.piece_count() {
-        if verify_piece(meta, base_dir, use_part_suffix, i.to_u32()) {
-            let _ = bf.set(i)
+    let cache = FdCache.new(DEFAULT_FD_CACHE_CAPACITY)
+    defer FdCache.close(move cache)
+    verify_all_cached(mut cache, meta, base_dir, use_part_suffix)
+}
+
+/// Crash-safe copy of a regular file `src` into `dst`:
+/// writes into a temp file in `dst`'s directory (`std.sys.AtomicFile`), syncs it
+/// (`SyncMode.Ordered`), closes it, atomically renames into `dst`, and syncs `dst`'s parent dir.
+/// Refuses symlinks at both `src` and `dst`.
+pub fn copy_file_crash_safe(
+    src: str,
+    dst: str,
+) needs { std.sys.Fs } fails { StorageError } {
+    let src_st = try {
+        std.sys.Fs.lstat(src)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+    if src_st.kind == std.sys.FileKind.Symlink {
+        fail StorageError.SymlinkRejected { path: src.clone() }
+    }
+    if src_st.kind != std.sys.FileKind.File {
+        fail StorageError.UnsafePath { path: src.clone(), reason: "source is not a regular file" }
+    }
+
+    let dst_st_res = try std.sys.Fs.lstat(dst)
+    if dst_st_res is .Ok(dst_st) {
+        if dst_st.kind == std.sys.FileKind.Symlink {
+            fail StorageError.SymlinkRejected { path: dst.clone() }
+        }
+        if dst_st.kind == std.sys.FileKind.Dir {
+            fail StorageError.UnsafePath { path: dst.clone(), reason: "destination is a directory" }
+        }
+    } else if dst_st_res is .Err(err) {
+        if err.kind != std.sys.IoKind.NotFound {
+            fail StorageError.Io { err: err }
         }
     }
-    bf
+
+    let src_fd = open_regular_nofollow(src, false)?
+    defer std.sys.Fs.close_quiet(move src_fd)
+
+    let tmp = try {
+        std.sys.AtomicFile.create(dst, 0o644u32)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK_BYTES)
+    let offset: u64 = 0
+    let copy_err: Option<std.sys.IoError> = .None
+    while true {
+        buf.clear()
+        let read_res = try std.sys.Fs.read_at(src_fd, offset, COPY_CHUNK_BYTES, mut buf)
+        match read_res {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                let write_res = try tmp.write_all(buf.view_of())
+                if write_res is .Err(e) {
+                    copy_err = .Some(e)
+                    break
+                }
+                offset += n
+            }
+            .Err(e) => {
+                copy_err = .Some(e)
+                break
+            }
+        }
+    }
+
+    if copy_err is .Some(e) {
+        std.sys.AtomicFile.abort(move tmp)
+        fail StorageError.Io { err: e }
+    }
+
+    try {
+        std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
 }
 
 /// Move all files from `incomplete_dir` (stripping `.part` if enabled) into `completed_dir`.
-/// Falls back to copy + remove if `incomplete_dir` and `completed_dir` span filesystems.
+/// Uses atomic same-FS rename with a crash-safe cross-FS fallback (temp file in destination
+/// directory + durable sync + atomic rename + remove source), enforces strict path containment
+/// and symlink rejection, and cleans up empty directories left under `incomplete_dir`.
 pub fn finalize_completed(
     meta: bitblood_proto.metainfo.Metainfo,
     incomplete_dir: str,
     completed_dir: str,
     had_part_suffix: bool,
 ) needs { std.sys.Fs } fails { StorageError } {
+    // Fail-fast: validate all source and destination paths before mutating any files.
     for i in 0..meta.files.len() {
-        let src = resolve_file_path(meta, incomplete_dir, i, had_part_suffix)
-        let dst = resolve_file_path(meta, completed_dir, i, false)
+        let _ = validate_and_resolve_path(meta, incomplete_dir, i, had_part_suffix, false)?
+        let _ = validate_and_resolve_path(meta, completed_dir, i, false, false)?
+    }
+
+    let moved_parents: Vec<str> = []
+    for i in 0..meta.files.len() {
+        let src = validate_and_resolve_path(meta, incomplete_dir, i, had_part_suffix, false)?
+        let dst = validate_and_resolve_path(meta, completed_dir, i, false, true)?
         if src == dst {
             continue
         }
-        ensure_parent_dir(dst)?
-        let renamed = try {
-            std.sys.Fs.rename(src, dst)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
+        let src_st_res = try std.sys.Fs.lstat(src)
+        match src_st_res {
+            .Ok(_) => {
+                move_file_safe(src, dst)?
+            }
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.NotFound && meta.files[i].length == 0 {
+                    // 0-byte files in multi-file torrents may never receive a write_block call.
+                    create_empty_file_atomic(dst)?
+                } else {
+                    fail StorageError.Io { err: err }
+                }
+            }
         }
-        if !renamed {
-            try {
-                let _ = std.sys.Fs.copy_file(src, dst)?
-                std.sys.Fs.remove(src)?
+        if parent_dir_opt(src) is .Some(p) {
+            if !moved_parents.contains(p) {
+                moved_parents.push(p)
+            }
+        }
+    }
+
+    if std.path.normalize(incomplete_dir) != std.path.normalize(completed_dir) {
+        for i in 0..moved_parents.len() {
+            cleanup_empty_parent_dirs(incomplete_dir, moved_parents[i])?
+        }
+    }
+}
+
+/// Move torrent data from `src_dir` to `dst_dir` (for Transmission `torrent-set-location` with
+/// `move: true`). Supports both single-file and multi-file torrents, atomic rename + crash-safe
+/// cross-FS copy+sync+rename+cleanup, strict path containment / symlink rejection, and cleans
+/// up empty parent directories left behind in `src_dir` without removing `src_dir` itself.
+/// Files that have not been created yet on disk (e.g. partial downloads) are skipped cleanly.
+pub fn move_torrent_data(
+    meta: bitblood_proto.metainfo.Metainfo,
+    src_dir: str,
+    dst_dir: str,
+    use_part_suffix: bool,
+) needs { std.sys.Fs } fails { StorageError } {
+    // Validate all paths up front before moving anything.
+    for i in 0..meta.files.len() {
+        let _ = validate_and_resolve_path(meta, src_dir, i, use_part_suffix, false)?
+        let _ = validate_and_resolve_path(meta, dst_dir, i, use_part_suffix, false)?
+    }
+
+    if std.path.normalize(src_dir) == std.path.normalize(dst_dir) {
+        return
+    }
+
+    let moved_parents: Vec<str> = []
+    for i in 0..meta.files.len() {
+        let src = validate_and_resolve_path(meta, src_dir, i, use_part_suffix, false)?
+        let src_st_res = try std.sys.Fs.lstat(src)
+        match src_st_res {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail StorageError.SymlinkRejected { path: src }
+                }
+                if st.kind != std.sys.FileKind.File {
+                    fail StorageError.UnsafePath { path: src, reason: "source is not a regular file" }
+                }
+                let dst = validate_and_resolve_path(meta, dst_dir, i, use_part_suffix, true)?
+                if src != dst {
+                    move_file_safe(src, dst)?
+                    if parent_dir_opt(src) is .Some(p) {
+                        if !moved_parents.contains(p) {
+                            moved_parents.push(p)
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.kind != std.sys.IoKind.NotFound {
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+    }
+
+    for i in 0..moved_parents.len() {
+        cleanup_empty_parent_dirs(src_dir, moved_parents[i])?
+    }
+}
+
+/// Safely delete all files belonging to `meta` under `base_dir`, enforcing path containment
+/// and rejecting symlinks, then prune any empty parent directories left behind strictly inside
+/// `base_dir` (never deleting `base_dir` itself).
+pub fn delete_torrent_data(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+) needs { std.sys.Fs } fails { StorageError } {
+    // Validate every file path before unlinking anything.
+    let paths: Vec<str> = Vec.with_capacity(meta.files.len())
+    for i in 0..meta.files.len() {
+        paths.push(validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?)
+    }
+
+    let parent_dirs: Vec<str> = []
+    for i in 0..paths.len() {
+        let fp = paths[i]
+        let st_res = try std.sys.Fs.lstat(fp)
+        match st_res {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail StorageError.SymlinkRejected { path: fp.clone() }
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    fail StorageError.UnsafePath { path: fp.clone(), reason: "refusing to delete directory as torrent file" }
+                }
+                try {
+                    std.sys.Fs.remove(fp)?
+                } catch {
+                    err => fail StorageError.Io { err: err },
+                }
+            }
+            .Err(err) => {
+                if err.kind != std.sys.IoKind.NotFound {
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+        if parent_dir_opt(fp) is .Some(p) {
+            if !parent_dirs.contains(p) {
+                parent_dirs.push(p)
+            }
+        }
+    }
+
+    for i in 0..parent_dirs.len() {
+        cleanup_empty_parent_dirs(base_dir, parent_dirs[i])?
+    }
+}
+
+/// Prune empty directories starting at `start_dir` walking upward toward `root_dir`,
+/// stopping strictly before `root_dir` (never removes `root_dir` itself, and refuses symlinks).
+pub fn cleanup_empty_parent_dirs(
+    root_dir: str,
+    start_dir: str,
+) needs { std.sys.Fs } fails { StorageError } {
+    validate_base_dir_str(root_dir)?
+    let root_norm = std.path.normalize(root_dir)
+    let cur = std.path.normalize(start_dir)
+
+    while cur != root_norm && is_strictly_under(cur, root_norm) {
+        let st_res = try std.sys.Fs.lstat(cur)
+        let should_try_remove = match st_res {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail StorageError.SymlinkRejected { path: cur.clone() }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    break
+                }
+                true
+            }
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.NotFound {
+                    false
+                } else {
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+
+        if should_try_remove {
+            let entries = try {
+                std.sys.Fs.list(cur)?
             } catch {
                 err => fail StorageError.Io { err: err },
+            }
+            if entries.len() > 0 {
+                break
+            }
+            // Directory is verified non-symlink and empty; remove it.
+            let rem_res = try std.sys.Fs.remove(cur)
+            if rem_res is .Err(err) {
+                if err.kind == std.sys.IoKind.NotEmpty {
+                    break
+                }
+                if err.kind != std.sys.IoKind.NotFound {
+                    fail StorageError.Io { err: err }
+                }
+            }
+        }
+
+        let next_opt = parent_dir_opt(cur)
+        let .Some(next) = next_opt else {
+            break
+        }
+        let next_norm = std.path.normalize(next)
+        if next_norm == cur {
+            break
+        }
+        cur = next_norm
+    }
+}
+
+/// Query real filesystem free and total bytes for `path`.
+///
+/// Mechanism: Blood 0.0.27's `std.sys.Fs` / `std.os` do not expose `statvfs`/`statfs` without
+/// custom C FFI, and `bitblood` is FFI-free. Since `std.sys.Host` provides `std.sys.Process`,
+/// this invokes the OS `df` utility directly via argv (no shell, `--` option terminator,
+/// 5-second timeout):
+/// 1. First attempts GNU coreutils `df -B1 --output=avail,size -- <path>` for exact byte counts.
+/// 2. Falls back to POSIX `df -k -P -- <path>` (multiplying 1024-byte blocks by 1024) for
+///    macOS / BusyBox / non-GNU environments, safely handling spaces in mount/device names.
+pub fn free_space(path: str) -> FreeSpace needs { std.sys.Fs, std.sys.Process } fails { StorageError } {
+    validate_base_dir_str(path)?
+    // Ensure the target path actually exists before invoking df.
+    let _ = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+
+    // Attempt 1: GNU df with exact 1-byte units.
+    let cmd1 = std.sys.command("df")
+    std.sys.arg(mut cmd1, "-B1")
+    std.sys.arg(mut cmd1, "--output=avail,size")
+    std.sys.arg(mut cmd1, "--")
+    std.sys.arg(mut cmd1, path)
+    cmd1.stdout = std.sys.Stream.Capture
+    cmd1.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd1, DF_TIMEOUT_NS)
+
+    let res1 = try std.sys.Process.run_status(cmd1)
+    if res1 is .Ok(out1) {
+        if !out1.timed_out && out1.status == (std.sys.Exit.Code { code: 0u8 }) {
+            if parse_df_bytes_output(out1.stdout) is .Some(fs) {
+                return fs
+            }
+        }
+    }
+
+    // Attempt 2: POSIX portable `df -k -P -- <path>`.
+    let cmd2 = std.sys.command("df")
+    std.sys.arg(mut cmd2, "-k")
+    std.sys.arg(mut cmd2, "-P")
+    std.sys.arg(mut cmd2, "--")
+    std.sys.arg(mut cmd2, path)
+    cmd2.stdout = std.sys.Stream.Capture
+    cmd2.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd2, DF_TIMEOUT_NS)
+
+    let out2 = try {
+        std.sys.Process.run_status(cmd2)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+    if out2.timed_out {
+        fail StorageError.FreeSpaceFailed {
+            path: path.clone(),
+            msg: "df timed out",
+        }
+    }
+    if out2.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail StorageError.FreeSpaceFailed {
+            path: path.clone(),
+            msg: out2.stderr.trim(),
+        }
+    }
+    if parse_df_posix_k_output(out2.stdout) is .Some(fs) {
+        return fs
+    }
+    fail StorageError.FreeSpaceFailed {
+        path: path.clone(),
+        msg: "unable to parse df output",
+    }
+}
+
+/// Parse output of `df -B1 --output=avail,size -- <path>`.
+pub fn parse_df_bytes_output(stdout: str) -> Option<FreeSpace> {
+    let lines = stdout.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let toks = split_ascii_ws(trimmed)
+        if toks.len() == 2 {
+            let avail_opt = (try std.num.parse_u64(toks[0])).ok()
+            let total_opt = (try std.num.parse_u64(toks[1])).ok()
+            if avail_opt is .Some(avail) {
+                if total_opt is .Some(total) {
+                    return .Some(FreeSpace { free_bytes: avail, total_bytes: total })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse output of POSIX `df -k -P -- <path>`.
+/// Anchors on the `%` capacity token so filesystem names and mount points containing spaces work.
+pub fn parse_df_posix_k_output(stdout: str) -> Option<FreeSpace> {
+    let lines = stdout.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let toks = split_ascii_ws(trimmed)
+        if toks.len() < 5 {
+            continue
+        }
+        // Find the capacity token (ends with '%' or is '-' on special filesystems)
+        // preceded by 3 integer columns: <1024-blocks> <Used> <Available>.
+        for idx in 3..toks.len() {
+            let tok = toks[idx]
+            let looks_cap = tok.ends_with("%") || tok == "-"
+            if !looks_cap {
+                continue
+            }
+            let total_k_opt = (try std.num.parse_u64(toks[idx - 3])).ok()
+            let used_k_opt = (try std.num.parse_u64(toks[idx - 2])).ok()
+            let avail_k_opt = (try std.num.parse_u64(toks[idx - 1])).ok()
+            if total_k_opt is .Some(total_k) {
+                if used_k_opt is .Some(_) {
+                    if avail_k_opt is .Some(avail_k) {
+                        return .Some(FreeSpace {
+                            free_bytes: saturating_mul_1024(avail_k),
+                            total_bytes: saturating_mul_1024(total_k),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn saturating_mul_1024(blocks: u64) -> u64 {
+    let limit = std.u64.MAX / 1024u64
+    if blocks > limit {
+        std.u64.MAX
+    } else {
+        blocks * 1024u64
+    }
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn move_file_safe(src: str, dst: str) needs { std.sys.Fs } fails { StorageError } {
+    if src == dst {
+        return
+    }
+    let src_st = try {
+        std.sys.Fs.lstat(src)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+    if src_st.kind == std.sys.FileKind.Symlink {
+        fail StorageError.SymlinkRejected { path: src.clone() }
+    }
+    if src_st.kind != std.sys.FileKind.File {
+        fail StorageError.UnsafePath { path: src.clone(), reason: "source is not a regular file" }
+    }
+
+    let dst_st_res = try std.sys.Fs.lstat(dst)
+    if dst_st_res is .Ok(dst_st) {
+        if dst_st.kind == std.sys.FileKind.Symlink {
+            fail StorageError.SymlinkRejected { path: dst.clone() }
+        }
+        if dst_st.kind == std.sys.FileKind.Dir {
+            fail StorageError.UnsafePath { path: dst.clone(), reason: "destination is a directory" }
+        }
+    } else if dst_st_res is .Err(err) {
+        if err.kind != std.sys.IoKind.NotFound {
+            fail StorageError.Io { err: err }
+        }
+    }
+
+    let rename_res = try std.sys.Fs.rename(src, dst)
+    match rename_res {
+        .Ok(_) => {
+            sync_parent_dir_best_effort(dst)
+        }
+        .Err(err) => {
+            // Do not mask non-cross-FS errors such as missing source, permission denied, or dir collision.
+            if err.kind == std.sys.IoKind.NotFound
+                || err.kind == std.sys.IoKind.Denied
+                || err.kind == std.sys.IoKind.IsDir
+                || err.kind == std.sys.IoKind.NotDir
+            {
+                fail StorageError.Io { err: err }
+            }
+            // Cross-FS fallback: crash-safe write to temp in destination dir + fsync + atomic rename,
+            // then remove original source file.
+            copy_file_crash_safe(src, dst)?
+            try {
+                std.sys.Fs.remove(src)?
+            } catch {
+                rm_err => fail StorageError.Io { err: rm_err },
             }
         }
     }
 }
 
-priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { StorageError } {
-    let parent_opt: Option<str> = try {
+priv fn create_empty_file_atomic(dst: str) needs { std.sys.Fs } fails { StorageError } {
+    let tmp = try {
+        std.sys.AtomicFile.create(dst, 0o644u32)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
+}
+
+priv fn sync_parent_dir_best_effort(file_path: str) needs { std.sys.Fs } {
+    if parent_dir_opt(file_path) is .Some(dir) {
+        if !dir.is_empty() {
+            let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+        }
+    }
+}
+
+priv fn open_regular_nofollow(
+    full_path: str,
+    writable: bool,
+) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    let how = if writable {
+        std.sys.OpenHow.ReadWriteCreateNoFollow
+    } else {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    }
+    let fd = try {
+        std.sys.Fs.open(full_path, how)?
+    } catch {
+        err => {
+            // Re-check with lstat so ELOOP surfaces as explicit SymlinkRejected.
+            if (try std.sys.Fs.lstat(full_path)) is .Ok(st) {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail StorageError.SymlinkRejected { path: full_path.clone() }
+                }
+            }
+            fail StorageError.Io { err: err }
+        }
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                std.sys.Fs.close_quiet(move fd)
+                fail StorageError.UnsafePath {
+                    path: full_path.clone(),
+                    reason: "opened path is not a regular file",
+                }
+            }
+            fd
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail StorageError.Io { err: err }
+        }
+    }
+}
+
+priv fn validate_base_dir_str(base_dir: str) fails { StorageError } {
+    if base_dir.is_empty() {
+        fail StorageError.UnsafePath { path: base_dir.clone(), reason: "empty base directory" }
+    }
+    for i in 0..base_dir.len() {
+        if base_dir.byte(i) == 0u8 {
+            fail StorageError.UnsafePath { path: base_dir.clone(), reason: "NUL byte in path" }
+        }
+    }
+}
+
+priv fn validate_path_segment(seg: str) fails { StorageError } {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        fail StorageError.UnsafePath { path: seg.clone(), reason: "unsafe relative path segment" }
+    }
+    if seg.contains("/") || seg.contains("\\") {
+        fail StorageError.UnsafePath { path: seg.clone(), reason: "path separator inside segment" }
+    }
+    for i in 0..seg.len() {
+        if seg.byte(i) == 0u8 {
+            fail StorageError.UnsafePath { path: seg.clone(), reason: "NUL byte in segment" }
+        }
+    }
+}
+
+priv fn validated_rel_segments(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    file_index: u64,
+    use_part_suffix: bool,
+) -> Vec<str> fails { StorageError } {
+    validate_base_dir_str(base_dir)?
+    if file_index >= meta.files.len() {
+        fail StorageError.InvalidFileIndex {
+            index: file_index,
+            count: meta.files.len(),
+        }
+    }
+    validate_path_segment(meta.name)?
+
+    let segs: Vec<str> = []
+    if meta.is_multi_file {
+        segs.push(meta.name.clone())
+        let entry = meta.files[file_index]
+        if entry.path.len() == 0 {
+            fail StorageError.UnsafePath { path: meta.name.clone(), reason: "empty multi-file path" }
+        }
+        for i in 0..entry.path.len() {
+            let seg = entry.path[i]
+            validate_path_segment(seg)?
+            if i + 1 == entry.path.len() && use_part_suffix {
+                let leaf = seg.clone()
+                leaf.push(".part")
+                segs.push(leaf)
+            } else {
+                segs.push(seg.clone())
+            }
+        }
+    } else {
+        let leaf = meta.name.clone()
+        if use_part_suffix {
+            leaf.push(".part")
+        }
+        segs.push(leaf)
+    }
+    segs
+}
+
+priv fn build_checked_lexical_path(base_norm: str, segs: Vec<str>) -> str fails { StorageError } {
+    let cur = base_norm.clone()
+    for i in 0..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let cur_norm = std.path.normalize(cur)
+        if !is_strictly_under(cur_norm, base_norm) {
+            fail StorageError.UnsafePath {
+                path: cur_norm,
+                reason: "path escapes base directory",
+            }
+        }
+        cur = cur_norm
+    }
+    cur
+}
+
+/// Validate strict containment under `base_dir` and reject symlinks at `base_dir`, every
+/// intermediate parent directory, and the final target path. When `create_parents` is true,
+/// missing `base_dir` and intermediate parent directories are created step-by-step after
+/// verifying each existing ancestor is a real directory.
+priv fn validate_and_resolve_path(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    file_index: u64,
+    use_part_suffix: bool,
+    create_parents: bool,
+) -> str needs { std.sys.Fs } fails { StorageError } {
+    let segs = validated_rel_segments(meta, base_dir, file_index, use_part_suffix)?
+    let base_norm = std.path.normalize(base_dir)
+
+    // Verify base_dir itself is not a symlink (and create it when writing if missing).
+    let base_exists = false
+    let base_st_res = try std.sys.Fs.lstat(base_norm)
+    match base_st_res {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail StorageError.SymlinkRejected { path: base_norm.clone() }
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail StorageError.UnsafePath {
+                    path: base_norm.clone(),
+                    reason: "base_dir is not a directory",
+                }
+            }
+            base_exists = true
+        }
+        .Err(err) => {
+            if err.kind == std.sys.IoKind.NotFound {
+                if create_parents {
+                    try {
+                        std.sys.Fs.make_dir_all(base_norm)?
+                    } catch {
+                        mk_err => fail StorageError.Io { err: mk_err },
+                    }
+                    let created_st = try {
+                        std.sys.Fs.lstat(base_norm)?
+                    } catch {
+                        st_err => fail StorageError.Io { err: st_err },
+                    }
+                    if created_st.kind == std.sys.FileKind.Symlink {
+                        fail StorageError.SymlinkRejected { path: base_norm.clone() }
+                    }
+                    if created_st.kind != std.sys.FileKind.Dir {
+                        fail StorageError.UnsafePath {
+                            path: base_norm.clone(),
+                            reason: "base_dir is not a directory",
+                        }
+                    }
+                    base_exists = true
+                }
+            } else {
+                fail StorageError.Io { err: err }
+            }
+        }
+    }
+
+    let base_real_opt: Option<str> = if base_exists {
+        try {
+            .Some(std.path.normalize(std.sys.Fs.resolve(base_norm)?))
+        } catch {
+            err => fail StorageError.Io { err: err },
+        }
+    } else {
+        .None
+    }
+
+    let cur = base_norm.clone()
+    let parent_missing = !base_exists
+    let last_idx = segs.len() - 1
+
+    for i in 0..segs.len() {
+        cur = std.path.normalize(std.path.join(cur, segs[i]))
+        if !is_strictly_under(cur, base_norm) {
+            fail StorageError.UnsafePath {
+                path: cur.clone(),
+                reason: "path escapes base directory",
+            }
+        }
+
+        if parent_missing {
+            continue
+        }
+
+        if i < last_idx {
+            // Intermediate directory component.
+            let st_res = try std.sys.Fs.lstat(cur)
+            match st_res {
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        fail StorageError.SymlinkRejected { path: cur.clone() }
+                    }
+                    if st.kind != std.sys.FileKind.Dir {
+                        fail StorageError.UnsafePath {
+                            path: cur.clone(),
+                            reason: "parent component is not a directory",
+                        }
+                    }
+                    verify_canonical_under(cur, base_real_opt)?
+                }
+                .Err(err) => {
+                    if err.kind == std.sys.IoKind.NotFound {
+                        if create_parents {
+                            let mk_res = try std.sys.Fs.create_dir(cur)
+                            if mk_res is .Err(mk_err) {
+                                if mk_err.kind != std.sys.IoKind.Exists {
+                                    fail StorageError.Io { err: mk_err }
+                                }
+                            }
+                            let post_st = try {
+                                std.sys.Fs.lstat(cur)?
+                            } catch {
+                                post_err => fail StorageError.Io { err: post_err },
+                            }
+                            if post_st.kind == std.sys.FileKind.Symlink {
+                                fail StorageError.SymlinkRejected { path: cur.clone() }
+                            }
+                            if post_st.kind != std.sys.FileKind.Dir {
+                                fail StorageError.UnsafePath {
+                                    path: cur.clone(),
+                                    reason: "parent component is not a directory",
+                                }
+                            }
+                            verify_canonical_under(cur, base_real_opt)?
+                        } else {
+                            parent_missing = true
+                        }
+                    } else {
+                        fail StorageError.Io { err: err }
+                    }
+                }
+            }
+        } else {
+            // Final target file component.
+            let st_res = try std.sys.Fs.lstat(cur)
+            match st_res {
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        fail StorageError.SymlinkRejected { path: cur.clone() }
+                    }
+                    if st.kind == std.sys.FileKind.Dir {
+                        fail StorageError.UnsafePath {
+                            path: cur.clone(),
+                            reason: "target path is a directory",
+                        }
+                    }
+                    verify_canonical_under(cur, base_real_opt)?
+                }
+                .Err(err) => {
+                    if err.kind != std.sys.IoKind.NotFound {
+                        fail StorageError.Io { err: err }
+                    }
+                }
+            }
+        }
+    }
+
+    cur
+}
+
+priv fn verify_canonical_under(
+    existing_path: str,
+    base_real_opt: Option<str>,
+) needs { std.sys.Fs } fails { StorageError } {
+    if base_real_opt is .Some(base_real) {
+        let resolved = try {
+            std.path.normalize(std.sys.Fs.resolve(existing_path)?)
+        } catch {
+            err => fail StorageError.Io { err: err },
+        }
+        if !is_strictly_under(resolved, base_real) {
+            fail StorageError.UnsafePath {
+                path: existing_path.clone(),
+                reason: "canonical path escapes base directory",
+            }
+        }
+    }
+}
+
+priv fn is_strictly_under(candidate: str, root: str) -> bool {
+    let c = std.path.normalize(candidate)
+    let r = std.path.normalize(root)
+    if c == r {
+        return false
+    }
+    std.path.is_under_in(std.path.host_flavor(), c, r)
+}
+
+priv fn parent_dir_opt(file_path: str) -> Option<str> {
+    try {
         .Some(std.path.parent(file_path)?)
     } catch {
         NotFound => .None,
-    }
-    if parent_opt is .Some(dir) {
-        if !dir.is_empty() {
-            try {
-                std.sys.Fs.make_dir_all(dir)?
-            } catch {
-                err => fail StorageError.Io { err: err },
-            }
-        }
     }
 }
