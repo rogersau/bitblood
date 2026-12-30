@@ -209,17 +209,8 @@ priv fn run_peer_session(
         return
     }
 
-    if remote_hs.supports_extensions() {
-        let ext_payload = bitblood_proto.wire.encode_ext_handshake(listen_port, meta_size_opt, allow_pex)
-        let ext_msg = bitblood_proto.wire.Message.Extended { ext_id: 0u8, payload: move ext_payload }
-        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(ext_msg))? } catch { _ => return }
-    }
-    if bitfield_opt is .Some(bf_bytes) {
-        let bf_msg = bitblood_proto.wire.Message.Bitfield { bytes: move bf_bytes }
-        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bf_msg))? } catch { _ => return }
-    }
-
     // Start choked; `bitblood_proto.choker` decides unchoke transitions based on interest & upload slots.
+    // Register cleanup defer BEFORE any initial socket sends so early send failures never leak PeerSessionInfo.
     let peer_bf = bitblood_proto.bitfield.Bitfield.new(piece_count)
     let received_bitfield = false
     let pending_bitfield: Option<Vec<u8>> = .None
@@ -248,6 +239,16 @@ priv fn run_peer_session(
             }
             eng.unregister_peer_session(torrent_id, session_id, now_s)
         }
+    }
+
+    if remote_hs.supports_extensions() {
+        let ext_payload = bitblood_proto.wire.encode_ext_handshake(listen_port, meta_size_opt, allow_pex)
+        let ext_msg = bitblood_proto.wire.Message.Extended { ext_id: 0u8, payload: move ext_payload }
+        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(ext_msg))? } catch { _ => return }
+    }
+    if bitfield_opt is .Some(bf_bytes) {
+        let bf_msg = bitblood_proto.wire.Message.Bitfield { bytes: move bf_bytes }
+        try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bf_msg))? } catch { _ => return }
     }
 
     while !is_stopped(stop) {
@@ -485,8 +486,29 @@ priv fn run_peer_session(
                                     bitblood.engine.persist_saved_torrent(db_path, saved)
                                 }
                                 if just_completed {
-                                    try {
+                                    let fin_err_opt: Option<str> = try {
                                         bitblood.storage.finalize_completed(meta, base, done_dir, use_part)?
+                                        .None
+                                    } catch {
+                                        err => .Some("finalize_completed failed: ${err}"),
+                                    }
+                                    if fin_err_opt is .Some(err_msg) {
+                                        let err_persist: Option<(str, bitblood.state.SavedTorrent)> =
+                                            std.sync.Shared.with_mutex(engine) { mut eng =>
+                                                let .Some(idx) = eng.find_by_id(torrent_id) else {
+                                                    return .None
+                                                }
+                                                eng.torrents[idx].error_string = err_msg.clone()
+                                                if eng.db_path.is_empty() {
+                                                    .None
+                                                } else {
+                                                    .Some((eng.db_path.clone(), eng.torrents[idx].to_saved()))
+                                                }
+                                            }
+                                        if err_persist is .Some((db_path, saved)) {
+                                            bitblood.engine.persist_saved_torrent(db_path, saved)
+                                        }
+                                    } else {
                                         let fin_persist: Option<(str, bitblood.state.SavedTorrent)> =
                                             std.sync.Shared.with_mutex(engine) { mut eng =>
                                                 let .Some(idx) = eng.find_by_id(torrent_id) else {
@@ -494,6 +516,7 @@ priv fn run_peer_session(
                                                 }
                                                 let done_now = bitblood.engine.now_unix_secs()
                                                 eng.torrents[idx].finalized = true
+                                                eng.torrents[idx].error_string = ""
                                                 eng.torrents[idx].done_at = done_now
                                                 eng.torrents[idx].eta = -1
                                                 eng.torrents[idx].dirty_pieces = 0
@@ -514,8 +537,6 @@ priv fn run_peer_session(
                                         if fin_persist is .Some((db_path, saved)) {
                                             bitblood.engine.persist_saved_torrent(db_path, saved)
                                         }
-                                    } catch {
-                                        _ => (),
                                     }
                                 }
                             }

@@ -1484,12 +1484,15 @@ pub fn process_verify_queue_unlocked(
         let bf = bitblood.storage.verify_all(meta, base, use_part)
         let complete = bf.is_complete()
         let finalized_now = was_finalized
+        let fin_err_opt: Option<str> = .None
         if complete && !was_finalized {
             try {
                 bitblood.storage.finalize_completed(meta, base, download_dir, use_part)?
                 finalized_now = true
             } catch {
-                _ => (),
+                err => {
+                    fin_err_opt = .Some("finalize_completed failed: ${err}")
+                },
             }
         }
 
@@ -1504,8 +1507,11 @@ pub fn process_verify_queue_unlocked(
                     meta.piece_length,
                     move bf,
                 ))
-                if finalized_now {
+                if fin_err_opt is .Some(err_msg) {
+                    eng.torrents[idx].error_string = err_msg.clone()
+                } else if finalized_now {
                     eng.torrents[idx].finalized = true
+                    eng.torrents[idx].error_string = ""
                     if eng.torrents[idx].done_at == 0 {
                         eng.torrents[idx].done_at = now
                     }
