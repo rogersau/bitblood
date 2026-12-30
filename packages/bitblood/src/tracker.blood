@@ -1,5 +1,8 @@
 namespace bitblood.tracker
 
+pub const DEFAULT_UDP_MAX_RETRIES: u32 = 2u32
+pub const MAX_HTTP_TRACKER_RESPONSE_BYTES: u64 = 262144 // 256 KiB
+
 @derive(Eq, Show)
 pub enum LiveTrackerError {
     Proto { err: bitblood_proto.tracker.TrackerError },
@@ -8,6 +11,13 @@ pub enum LiveTrackerError {
     Dns { host: str },
     Timeout,
     UnsupportedScheme { url: str },
+}
+
+pub fn LiveTrackerError.failure_reason(err: LiveTrackerError) -> Option<str> {
+    match err {
+        LiveTrackerError.Proto { err: pe } => pe.failure_reason(),
+        _ => .None,
+    }
 }
 
 /// Wait up to `timeout_ms` milliseconds for `fd` to become readable using `std.sys.Poll`.
@@ -19,7 +29,8 @@ pub fn wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Pol
     let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1000000))?
+    let clamped_ms = std.num.min(timeout_ms, 3600000)
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(clamped_ms * 1000000))?
     n > 0
 }
 
@@ -47,10 +58,10 @@ pub fn announce(
     req: bitblood_proto.tracker.AnnounceRequest,
     timeout_ms: u64,
 ) -> bitblood_proto.tracker.AnnounceResponse
-needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random }
+needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
     if url.starts_with("http://") || url.starts_with("https://") {
-        announce_http(url, req)?
+        announce_http_with_timeout(url, req, timeout_ms)?
     } else if url.starts_with("udp://") {
         announce_udp(url, req, timeout_ms)?
     } else {
@@ -64,14 +75,47 @@ pub fn announce_http(
 ) -> bitblood_proto.tracker.AnnounceResponse
 needs { http.Client }
 fails { LiveTrackerError } {
+    announce_http_with_timeout(url, req, 15000)?
+}
+
+pub fn announce_http_with_timeout(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { http.Client }
+fails { LiveTrackerError } {
     let full_url = bitblood_proto.tracker.build_http_announce_url(url, req)
+    let eff_ms = if timeout_ms > 0 { timeout_ms } else { 15000 }
+    let opts = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_ms,
+            headers_ms: eff_ms,
+            total_ms: eff_ms,
+            idle_ms: eff_ms,
+        }),
+        max_response_bytes: .Some(MAX_HTTP_TRACKER_RESPONSE_BYTES),
+    }
     let resp = try {
-        http.Client.get(full_url)?
+        http.Client.get(full_url, opts)?
     } catch {
         err => fail LiveTrackerError.Http { reason: err.describe() },
     }
     if !resp.is_ok() {
-        fail LiveTrackerError.Http { reason: "tracker returned non-2xx HTTP status" }
+        // Some trackers return a bencoded `failure reason` alongside a 4xx/5xx status.
+        let body_err: Option<bitblood_proto.tracker.TrackerError> = try {
+            let _ = bitblood_proto.tracker.parse_http_announce_response(resp.bytes())?
+            .None
+        } catch {
+            err => match err {
+                bitblood_proto.tracker.TrackerError.TrackerFailure { .. } => .Some(err),
+                _ => .None,
+            },
+        }
+        if body_err is .Some(tf) {
+            fail LiveTrackerError.Proto { err: tf }
+        }
+        fail LiveTrackerError.Http { reason: "tracker returned HTTP status ${resp.status}" }
     }
     try {
         bitblood_proto.tracker.parse_http_announce_response(resp.bytes())?
@@ -85,7 +129,7 @@ pub fn announce_udp(
     req: bitblood_proto.tracker.AnnounceRequest,
     timeout_ms: u64,
 ) -> bitblood_proto.tracker.AnnounceResponse
-needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random }
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
     let (host, port) = try {
         bitblood_proto.tracker.parse_udp_tracker_url(url)?
@@ -101,7 +145,20 @@ pub fn announce_udp_addr(
     req: bitblood_proto.tracker.AnnounceRequest,
     timeout_ms: u64,
 ) -> bitblood_proto.tracker.AnnounceResponse
-needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { LiveTrackerError } {
+    announce_udp_addr_with_retries(target, req, timeout_ms, DEFAULT_UDP_MAX_RETRIES)?
+}
+
+/// Perform a BEP 15 UDP connect + announce exchange against `target` with strict
+/// source-address validation and bounded retry/timeout hygiene within `timeout_ms`.
+pub fn announce_udp_addr_with_retries(
+    target: std.sys.SocketAddr,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+    max_retries: u32,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
     let sock = try {
         std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -110,63 +167,193 @@ fails { LiveTrackerError } {
     }
     defer std.sys.Net.close_quiet(move sock)
 
-    let tx_id = random_u32()
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    try {
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        err => fail LiveTrackerError.Io { err: err },
+    }
+
+    let attempts: u64 = max_retries.to_u64() + 1
     let key = random_u32()
 
-    // Step 1: BEP 15 connect
-    let conn_pkt = bitblood_proto.tracker.encode_udp_connect(tx_id)
-    try {
-        let _ = std.sys.Net.send_to(sock, target, conn_pkt)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
-    }
-    let ready1 = try {
-        wait_readable(sock, timeout_ms)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
-    }
-    if !ready1 {
-        fail LiveTrackerError.Timeout
-    }
-    let rx1 = std.bytes.Bytes.with_capacity(2048)
-    let _ = try {
-        std.sys.Net.recv_from(sock, mut rx1, 2048)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
-    }
-    let conn_id = try {
-        bitblood_proto.tracker.decode_udp_connect(rx1.view_of(), tx_id)?
-    } catch {
-        err => fail LiveTrackerError.Proto { err: err },
-    }
+    // Step 1: BEP 15 connect (with source-address validation and bounded retries).
+    let tx_id1 = random_u32()
+    let conn_pkt = bitblood_proto.tracker.encode_udp_connect(tx_id1)
+    let conn_id = udp_connect_with_retries(sock, mut poller, target, conn_pkt, tx_id1, timeout_ms, attempts)?
 
-    // Step 2: BEP 15 announce
+    // Step 2: BEP 15 announce (with source-address validation and bounded retries).
     let tx_id2 = random_u32()
     let ann_pkt = bitblood_proto.tracker.encode_udp_announce(conn_id, tx_id2, key, req)
-    try {
-        let _ = std.sys.Net.send_to(sock, target, ann_pkt)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
+    udp_announce_with_retries(sock, mut poller, target, ann_pkt, tx_id2, timeout_ms, attempts)?
+}
+
+priv fn udp_connect_with_retries(
+    sock: std.os.Fd,
+    mut poller: std.sys.Poller,
+    target: std.sys.SocketAddr,
+    pkt: [u8],
+    expected_tx: u32,
+    timeout_ms: u64,
+    attempts: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LiveTrackerError } {
+    let total_start = now_mono_ms()
+    let total_deadline = total_start + timeout_ms
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    for attempt in 0..attempts {
+        try {
+            let _ = std.sys.Net.send_to(sock, target, pkt)?
+        } catch {
+            err => fail LiveTrackerError.Io { err: err },
+        }
+
+        let now = now_mono_ms()
+        let rem_total = if now < total_deadline { total_deadline - now } else { 0 }
+        let left_attempts = attempts - attempt
+        let slice_ms = if left_attempts <= 1 {
+            rem_total
+        } else if rem_total == 0 {
+            0
+        } else {
+            std.num.max(1, rem_total / left_attempts)
+        }
+        let attempt_deadline = now + slice_ms
+        let ignored: u64 = 0
+
+        while ignored < 64 {
+            let cur = now_mono_ms()
+            if cur >= attempt_deadline && slice_ms > 0 {
+                break
+            }
+            let wait_ms = if cur < attempt_deadline { std.num.min(attempt_deadline - cur, 60000) } else { 0 }
+            events.clear()
+            let n = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
+            } catch {
+                err => fail LiveTrackerError.Io { err: err },
+            }
+            if n == 0 {
+                break
+            }
+            let rx = std.bytes.Bytes.with_capacity(2048)
+            let dinfo = try {
+                std.sys.Net.recv_from(sock, mut rx, 2048)?
+            } catch {
+                err => fail LiveTrackerError.Io { err: err },
+            }
+            if !sockaddr_eq(dinfo.addr, target) {
+                ignored += 1
+                continue
+            }
+            try {
+                return bitblood_proto.tracker.decode_udp_connect(rx.view_of(), expected_tx)?
+            } catch {
+                bitblood_proto.tracker.TrackerError.TxMismatch => {
+                    ignored += 1
+                    continue
+                },
+                err => fail LiveTrackerError.Proto { err: err },
+            }
+        }
     }
-    let ready2 = try {
-        wait_readable(sock, timeout_ms)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
+    fail LiveTrackerError.Timeout
+}
+
+priv fn udp_announce_with_retries(
+    sock: std.os.Fd,
+    mut poller: std.sys.Poller,
+    target: std.sys.SocketAddr,
+    pkt: [u8],
+    expected_tx: u32,
+    timeout_ms: u64,
+    attempts: u64,
+) -> bitblood_proto.tracker.AnnounceResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LiveTrackerError } {
+    let total_start = now_mono_ms()
+    let total_deadline = total_start + timeout_ms
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    for attempt in 0..attempts {
+        try {
+            let _ = std.sys.Net.send_to(sock, target, pkt)?
+        } catch {
+            err => fail LiveTrackerError.Io { err: err },
+        }
+
+        let now = now_mono_ms()
+        let rem_total = if now < total_deadline { total_deadline - now } else { 0 }
+        let left_attempts = attempts - attempt
+        let slice_ms = if left_attempts <= 1 {
+            rem_total
+        } else if rem_total == 0 {
+            0
+        } else {
+            std.num.max(1, rem_total / left_attempts)
+        }
+        let attempt_deadline = now + slice_ms
+        let ignored: u64 = 0
+
+        while ignored < 64 {
+            let cur = now_mono_ms()
+            if cur >= attempt_deadline && slice_ms > 0 {
+                break
+            }
+            let wait_ms = if cur < attempt_deadline { std.num.min(attempt_deadline - cur, 60000) } else { 0 }
+            events.clear()
+            let n = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
+            } catch {
+                err => fail LiveTrackerError.Io { err: err },
+            }
+            if n == 0 {
+                break
+            }
+            let rx = std.bytes.Bytes.with_capacity(4096)
+            let dinfo = try {
+                std.sys.Net.recv_from(sock, mut rx, 4096)?
+            } catch {
+                err => fail LiveTrackerError.Io { err: err },
+            }
+            if !sockaddr_eq(dinfo.addr, target) {
+                ignored += 1
+                continue
+            }
+            try {
+                return bitblood_proto.tracker.decode_udp_announce(rx.view_of(), expected_tx)?
+            } catch {
+                bitblood_proto.tracker.TrackerError.TxMismatch => {
+                    ignored += 1
+                    continue
+                },
+                err => fail LiveTrackerError.Proto { err: err },
+            }
+        }
     }
-    if !ready2 {
-        fail LiveTrackerError.Timeout
+    fail LiveTrackerError.Timeout
+}
+
+/// Check whether two `SocketAddr` endpoints have identical IP address and UDP/TCP port.
+pub fn sockaddr_eq(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false
     }
-    let rx2 = std.bytes.Bytes.with_capacity(4096)
-    let _ = try {
-        std.sys.Net.recv_from(sock, mut rx2, 4096)?
-    } catch {
-        err => fail LiveTrackerError.Io { err: err },
+    match (a.ip(), b.ip()) {
+        (std.sys.IpAddr.V4(ip1), std.sys.IpAddr.V4(ip2)) => ip1.bits() == ip2.bits(),
+        (std.sys.IpAddr.V6(_), std.sys.IpAddr.V6(_)) => a.ip().text() == b.ip().text(),
+        _ => false,
     }
-    try {
-        bitblood_proto.tracker.decode_udp_announce(rx2.view_of(), tx_id2)?
-    } catch {
-        err => fail LiveTrackerError.Proto { err: err },
-    }
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
 }
 
 pub fn random_u32() -> u32 needs { std.sys.Random } {

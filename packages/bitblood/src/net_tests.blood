@@ -1,6 +1,14 @@
 namespace bitblood.net_tests
 
-test "DHT two-node loopback ping, announce_peer, and get_peers" {
+priv fn recv_dht_packet(sock: std.os.Fd, timeout_ms: u64) -> bitblood_proto.dht.DhtPacket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, bitblood_proto.dht.DhtError } {
+    let ready = bitblood.tracker.wait_readable(sock, timeout_ms)?
+    assert ready
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let _ = std.sys.Net.recv_from(sock, mut buf, 2048)?
+    bitblood_proto.dht.decode_packet(buf.view_of())?
+}
+
+test "DHT loopback ping, get_peers, announce_peer token validation, rotating secrets, and implied_port" {
     provide { std.sys.Host } {
         let node_a = bitblood.dht.DhtNode.bind(0u16)?
         defer bitblood.dht.DhtNode.close(move node_a)
@@ -8,35 +16,344 @@ test "DHT two-node loopback ping, announce_peer, and get_peers" {
         let node_b = bitblood.dht.DhtNode.bind(0u16)?
         defer bitblood.dht.DhtNode.close(move node_b)
 
-        // Seed node_b into node_a's routing table.
-        let b_peer = bitblood_proto.wire.PeerAddr {
-            ip: [127u8, 0u8, 0u8, 1u8],
-            port: node_b.port,
-        }
-        let _ = node_a.table.insert(bitblood_proto.dht.CompactNode {
-            id: node_b.table.self_id,
-            addr: b_peer,
-        })
+        let b_addr = std.sys.SocketAddr.localhost(node_b.port)
 
-        // Pre-store a peer on node_b for a target info_hash.
+        // 1. Live loopback ping.
+        let ping_pkt = bitblood_proto.dht.encode_ping(b"p1", node_a.table.self_id)
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, ping_pkt)?
+        let _ = node_b.pump_for(30, .None)
+
+        let ping_reply = recv_dht_packet(node_a.sock, 200)?
+        if ping_reply is bitblood_proto.dht.DhtPacket.Response { tx_id, sender_id, .. } {
+            assert tx_id == b"p1".to_vec()
+            assert sender_id == node_b.table.self_id
+        } else {
+            assert false
+        }
+
+        // 2. get_peers returns a BEP 5 token bound to requester's IP.
         let ih: [u8; 20] = [0x99u8; 20]
+        let gp_pkt = bitblood_proto.dht.encode_get_peers(b"g1", node_a.table.self_id, ih)
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, gp_pkt)?
+        let _ = node_b.pump_for(30, .None)
+
+        let gp_reply = recv_dht_packet(node_a.sock, 200)?
+        let tok_opt: Option<Vec<u8>> = if gp_reply is bitblood_proto.dht.DhtPacket.Response { token, .. } {
+            token
+        } else {
+            .None
+        }
+        let .Some(valid_token) = tok_opt else {
+            assert false
+            return
+        }
+        assert valid_token.len() > 0
+
+        // 3. announce_peer with bogus token MUST be rejected with BEP 5 protocol error (203)
+        //    and MUST NOT insert into peer_store.
+        let bogus_ann = bitblood_proto.dht.encode_announce_peer(
+            b"b1",
+            node_a.table.self_id,
+            ih,
+            33022u16,
+            b"bogustok",
+        )
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, bogus_ann)?
+        let _ = node_b.pump_for(30, .None)
+
+        let bogus_reply = recv_dht_packet(node_a.sock, 200)?
+        if bogus_reply is bitblood_proto.dht.DhtPacket.Error { tx_id, code, .. } {
+            assert tx_id == b"b1".to_vec()
+            assert code == bitblood_proto.dht.ERR_PROTOCOL
+        } else {
+            assert false
+        }
         let ih_hex = bitblood_proto.metainfo.hash_to_hex(ih)
-        let target_peer = bitblood_proto.wire.PeerAddr {
-            ip: [192u8, 168u8, 88u8, 9u8],
+        assert node_b.get_stored_peers(ih_hex).len() == 0
+
+        // 4. announce_peer with valid token succeeds and stores explicit port (implied_port == 0).
+        let ok_ann = bitblood_proto.dht.encode_announce_peer(
+            b"a1",
+            node_a.table.self_id,
+            ih,
+            33022u16,
+            valid_token,
+        )
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, ok_ann)?
+        let _ = node_b.pump_for(30, .None)
+
+        let ok_reply = recv_dht_packet(node_a.sock, 200)?
+        if ok_reply is bitblood_proto.dht.DhtPacket.Response { tx_id, sender_id, .. } {
+            assert tx_id == b"a1".to_vec()
+            assert sender_id == node_b.table.self_id
+        } else {
+            assert false
+        }
+
+        // Subsequent get_peers returns the announced peer!
+        let gp2_pkt = bitblood_proto.dht.encode_get_peers(b"g2", node_a.table.self_id, ih)
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, gp2_pkt)?
+        let _ = node_b.pump_for(30, .None)
+
+        let found = node_a.pump_for(30, .None)
+        let expected_explicit = bitblood_proto.wire.PeerAddr {
+            ip: [127u8, 0u8, 0u8, 1u8],
             port: 33022u16,
         }
-        node_b.peer_store.insert(ih_hex, [target_peer])
+        assert found.contains(expected_explicit)
 
-        // node_a sends get_peers to node_b.
-        let pkt = bitblood_proto.dht.encode_get_peers(b"t1", node_a.table.self_id, ih)
-        let _ = std.sys.Net.send_to(node_a.sock, std.sys.SocketAddr.localhost(node_b.port), pkt)?
+        // 5. Rotating secrets: after 1 rotation, previous token STILL succeeds (prev_secret window),
+        //    and implied_port=1 ignores the explicit port and stores UDP source port (node_a.port)!
+        node_b.rotate_secret()
+        let ih2: [u8; 20] = [0xAAu8; 20]
+        let imp_ann = bitblood_proto.dht.encode_announce_peer_with_implied_port(
+            b"i1",
+            node_a.table.self_id,
+            ih2,
+            12345u16,
+            true,
+            valid_token,
+        )
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, imp_ann)?
+        let _ = node_b.pump_for(30, .None)
 
-        // node_b pumps and replies with values.
-        let _ = node_b.pump_for(100, .None)
+        let imp_reply = recv_dht_packet(node_a.sock, 200)?
+        if imp_reply is bitblood_proto.dht.DhtPacket.Response { tx_id, .. } {
+            assert tx_id == b"i1".to_vec()
+        } else {
+            assert false
+        }
+        let ih2_hex = bitblood_proto.metainfo.hash_to_hex(ih2)
+        let stored_ih2 = node_b.get_stored_peers(ih2_hex)
+        assert stored_ih2.len() == 1
+        assert stored_ih2[0] == bitblood_proto.wire.PeerAddr {
+            ip: [127u8, 0u8, 0u8, 1u8],
+            port: node_a.port,
+        }
 
-        // node_a pumps and discovers target_peer!
-        let found = node_a.pump_for(100, .None)
+        // 6. After a 2nd rotation, the old token is outside both current and previous windows -> rejected!
+        node_b.rotate_secret()
+        let expired_ann = bitblood_proto.dht.encode_announce_peer(
+            b"x1",
+            node_a.table.self_id,
+            ih2,
+            44444u16,
+            valid_token,
+        )
+        let _ = std.sys.Net.send_to(node_a.sock, b_addr, expired_ann)?
+        let _ = node_b.pump_for(30, .None)
+
+        let exp_reply = recv_dht_packet(node_a.sock, 200)?
+        if exp_reply is bitblood_proto.dht.DhtPacket.Error { tx_id, code, .. } {
+            assert tx_id == b"x1".to_vec()
+            assert code == bitblood_proto.dht.ERR_PROTOCOL
+        } else {
+            assert false
+        }
+    }
+}
+
+test "DHT peer_store caps and TTL expiration" {
+    provide { std.sys.Host } {
+        let node = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node)
+
+        node.max_info_hashes = 2
+        node.max_peers_per_hash = 2
+        node.peer_ttl_ms = 5000
+
+        let p1 = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 1u8], port: 6881u16 }
+        let p2 = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 2u8], port: 6882u16 }
+        let p3 = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 3u8], port: 6883u16 }
+
+        // Per-info-hash cap = 2: storing p1, p2, p3 evicts oldest (p1).
+        assert node.store_peer_at("hash_a", p1, 1000)
+        assert node.store_peer_at("hash_a", p2, 1100)
+        assert node.store_peer_at("hash_a", p3, 1200)
+        let list_a = node.get_stored_peers_at("hash_a", 1200)
+        assert list_a.len() == 2
+        assert !list_a.contains(p1)
+        assert list_a.contains(p2)
+        assert list_a.contains(p3)
+
+        // Distinct info-hash cap = 2: storing hash_b (t=1300) and hash_c (t=1400) evicts stalest (hash_a at t=1200).
+        assert node.store_peer_at("hash_b", p1, 1300)
+        assert node.peer_store.len() == 2
+        assert node.store_peer_at("hash_c", p2, 1400)
+        assert node.peer_store.len() == 2
+        assert node.get_stored_peers_at("hash_a", 1400).len() == 0
+        assert node.get_stored_peers_at("hash_b", 1400).len() == 1
+        assert node.get_stored_peers_at("hash_c", 1400).len() == 1
+
+        // TTL expiration: hash_b expires at 1300 + 5000 = 6300; hash_c expires at 1400 + 5000 = 6400.
+        assert node.get_stored_peers_at("hash_b", 6299).len() == 1
+        assert node.get_stored_peers_at("hash_b", 6300).len() == 0
+        assert node.peer_store.len() == 1
+
+        node.prune_peer_store_at(6400)
+        assert node.peer_store.len() == 0
+        assert node.get_stored_peers_at("hash_c", 6400).len() == 0
+    }
+}
+
+priv fn send_delayed_dht_reply(
+    target_port: u16,
+    remote_id: [u8; 20],
+    expected_peer: bitblood_proto.wire.PeerAddr,
+) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 90000000 }) // 90ms (> 50ms slice)
+    let s = try {
+        std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+    } catch {
+        _ => return,
+    }
+    defer std.sys.Net.close_quiet(move s)
+    let reply = bitblood_proto.dht.encode_values_reply(
+        b"d1",
+        remote_id,
+        [expected_peer],
+        b"tok",
+    )
+    try {
+        let _ = std.sys.Net.send_to(s, std.sys.SocketAddr.localhost(target_port), reply)?
+    } catch {
+        _ => (),
+    }
+}
+
+test "DHT pump_for waits past 50ms idle slice for RTT > 50ms replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let node = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node)
+
+        let target_port = node.port
+        let expected_peer = bitblood_proto.wire.PeerAddr {
+            ip: [198u8, 51u8, 100u8, 7u8],
+            port: 51413u16,
+        }
+        let remote_id: [u8; 20] = [0x44u8; 20]
+
+        let found: Vec<bitblood_proto.wire.PeerAddr> = []
+        scope {
+            let sender = fork {
+                send_delayed_dht_reply(target_port, remote_id, expected_peer)
+            }
+
+            found = node.pump_for(300, .None)
+            let _ = std.tasks.Task.join(move sender)
+        }
+
         assert found.len() == 1
-        assert found[0] == target_peer
+        assert found[0] == expected_peer
+    }
+}
+
+priv fn run_mock_udp_tracker(
+    tracker_sock: std.os.Fd,
+    rogue_sock: std.os.Fd,
+    expected_conn_id: u64,
+    expected_peer: bitblood_proto.wire.PeerAddr,
+) needs { std.sys.Net, std.sys.Poll } {
+    // 1. Receive first connect attempt -> spoof reply from rogue_sock (wrong port!)
+    //    and drop real reply so client must ignore spoof and retry!
+    let ready1 = try { bitblood.tracker.wait_readable(tracker_sock, 1000)? } catch { _ => false }
+    if !ready1 { return }
+    let b1 = std.bytes.Bytes.with_capacity(2048)
+    let info1 = try { std.sys.Net.recv_from(tracker_sock, mut b1, 2048)? } catch { _ => return }
+    let v1 = b1.view_of()
+    if v1.len() < 16 { return }
+    // Send spoofed connect reply with matching tx_id from rogue_sock!
+    let spoof = std.bytes.Bytes.with_capacity(16)
+    spoof.push_u32_be(0u32)
+    spoof.push_bytes(v1[12..16])
+    spoof.push_u64_be(0xDEADDEADDEADDEADu64)
+    try { let _ = std.sys.Net.send_to(rogue_sock, info1.addr, spoof.view_of())? } catch { _ => () }
+
+    // 2. Receive retried connect attempt -> send legitimate connect reply from tracker_sock.
+    let ready2 = try { bitblood.tracker.wait_readable(tracker_sock, 1000)? } catch { _ => false }
+    if !ready2 { return }
+    let b2 = std.bytes.Bytes.with_capacity(2048)
+    let info2 = try { std.sys.Net.recv_from(tracker_sock, mut b2, 2048)? } catch { _ => return }
+    let v2 = b2.view_of()
+    if v2.len() < 16 { return }
+    let conn_reply = std.bytes.Bytes.with_capacity(16)
+    conn_reply.push_u32_be(0u32)
+    conn_reply.push_bytes(v2[12..16])
+    conn_reply.push_u64_be(expected_conn_id)
+    try { let _ = std.sys.Net.send_to(tracker_sock, info2.addr, conn_reply.view_of())? } catch { _ => () }
+
+    // 3. Receive announce -> verify conn_id matches real tracker (not spoof) and event == Started (2).
+    let ready3 = try { bitblood.tracker.wait_readable(tracker_sock, 1000)? } catch { _ => false }
+    if !ready3 { return }
+    let b3 = std.bytes.Bytes.with_capacity(2048)
+    let info3 = try { std.sys.Net.recv_from(tracker_sock, mut b3, 2048)? } catch { _ => return }
+    let v3 = b3.view_of()
+    if v3.len() < 98 { return }
+    let exp_cid = std.bytes.Bytes.with_capacity(8)
+    exp_cid.push_u64_be(expected_conn_id)
+    if std.bytes.cmp(v3[0..8], exp_cid.view_of()) != Ordering.Equal { return }
+    if v3[83] != 2u8 { return }
+    let ann_reply = std.bytes.Bytes.with_capacity(26)
+    ann_reply.push_u32_be(1u32)
+    ann_reply.push_bytes(v3[12..16])
+    ann_reply.push_u32_be(720u32) // interval
+    ann_reply.push_u32_be(5u32)   // incomplete (leechers)
+    ann_reply.push_u32_be(18u32)  // complete (seeders)
+    ann_reply.push_bytes(bitblood_proto.wire.encode_compact_peers_v4([expected_peer]))
+    try { let _ = std.sys.Net.send_to(tracker_sock, info3.addr, ann_reply.view_of())? } catch { _ => () }
+}
+
+test "UDP tracker validates source address and retries on packet loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tracker_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move tracker_sock)
+        let tracker_port = std.sys.Net.local_port(tracker_sock)?
+
+        let rogue_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move rogue_sock)
+
+        let expected_peer = bitblood_proto.wire.PeerAddr {
+            ip: [203u8, 0u8, 113u8, 9u8],
+            port: 6881u16,
+        }
+        let expected_conn_id: u64 = 0x1122334455667788u64
+
+        let resp_opt: Option<bitblood_proto.tracker.AnnounceResponse> = .None
+        scope {
+            let server = fork {
+                run_mock_udp_tracker(tracker_sock, rogue_sock, expected_conn_id, expected_peer)
+            }
+
+            let req = bitblood_proto.tracker.AnnounceRequest {
+                info_hash: [0x55u8; 20],
+                peer_id: [0x66u8; 20],
+                port: 33022u16,
+                uploaded: 0,
+                downloaded: 0,
+                left: 4096,
+                numwant: 50u32,
+                event: bitblood_proto.tracker.AnnounceEvent.Started,
+            }
+            resp_opt = try {
+                .Some(bitblood.tracker.announce_udp_addr(
+                    std.sys.SocketAddr.localhost(tracker_port),
+                    req,
+                    900,
+                )?)
+            } catch {
+                _ => .None,
+            }
+            let _ = std.tasks.Task.join(move server)
+        }
+
+        let .Some(resp) = resp_opt else {
+            assert false
+            return
+        }
+        assert resp.interval == 720
+        assert resp.complete == 18u32
+        assert resp.incomplete == 5u32
+        assert resp.peers.len() == 1
+        assert resp.peers[0] == expected_peer
     }
 }

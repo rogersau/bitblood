@@ -1,11 +1,24 @@
 namespace bitblood_proto.dht
 
 pub const K_BUCKET_SIZE: u64 = 8
+pub const MAX_NODE_FAILURES: u32 = 3u32
+pub const NODE_STALE_MS: u64 = 900000u64 // 15 minutes (BEP 5 questionable threshold)
+
+pub const ERR_GENERIC: i64 = 201
+pub const ERR_SERVER: i64 = 202
+pub const ERR_PROTOCOL: i64 = 203
+pub const ERR_METHOD_UNKNOWN: i64 = 204
 
 @derive(Copy, Eq, Hash)
 pub struct CompactNode {
     pub id: [u8; 20],
     pub addr: bitblood_proto.wire.PeerAddr,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NodeMeta {
+    pub last_seen_ms: u64,
+    pub failed_count: u32,
 }
 
 @derive(Copy, Eq, Show)
@@ -88,42 +101,232 @@ pub fn encode_compact_nodes(nodes: [CompactNode]) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Kademlia 160-bucket routing table for BEP 5 Mainline DHT.
+/// Kademlia 160-bucket routing table for BEP 5 Mainline DHT with liveness tracking
+/// (`last_seen_ms` and `failed_count`) and stale/bad-node eviction on full buckets.
 pub struct RoutingTable {
     pub self_id: [u8; 20],
     pub buckets: Vec<Vec<CompactNode>>,
+    pub bucket_meta: Vec<Vec<NodeMeta>>,
+    pub tick: u64,
 }
 
 pub fn RoutingTable.new(self_id: [u8; 20]) -> RoutingTable {
     let buckets: Vec<Vec<CompactNode>> = Vec.with_capacity(160)
+    let bucket_meta: Vec<Vec<NodeMeta>> = Vec.with_capacity(160)
     for _ in 0..160 {
         buckets.push([])
+        bucket_meta.push([])
     }
     RoutingTable {
         self_id: self_id,
         buckets: move buckets,
+        bucket_meta: move bucket_meta,
+        tick: 0,
     }
 }
 
+/// Insert or refresh a node using the routing table's logical tick clock.
 pub fn RoutingTable.insert(mut rt: RoutingTable, node: CompactNode) -> bool {
+    rt.tick += 1
+    let now = rt.tick
+    rt.insert_at(node, now)
+}
+
+/// Insert or refresh a node with an explicit monotonic timestamp `now_ms`.
+/// When the target k-bucket is full (`K_BUCKET_SIZE == 8`):
+///   1. If `node.id` is already present, updates its address, resets `failed_count`,
+///      refreshes `last_seen_ms`, and moves it to the tail (most recently seen).
+///   2. Otherwise evicts the worst bad node (`failed_count >= MAX_NODE_FAILURES`),
+///      or any failed node (`failed_count > 0`), or the stalest questionable node
+///      (`now_ms >= last_seen_ms + NODE_STALE_MS`).
+///   3. If all 8 existing nodes are healthy and fresh, keeps them and returns `false`.
+pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u64) -> bool {
+    if now_ms > rt.tick {
+        rt.tick = now_ms
+    }
     let .Some(idx) = bucket_index(rt.self_id, node.id) else {
         return false
     }
     let b = rt.buckets[idx].clone()
+    let m = rt.bucket_meta[idx].clone()
+    let fresh_meta = NodeMeta { last_seen_ms: now_ms, failed_count: 0u32 }
+
+    // Update existing node and move it to the tail (LRU refresh).
     for i in 0..b.len() {
         if b[i].id == node.id {
-            b[i] = node
+            let _ = try b.remove(i)
+            let _ = try m.remove(i)
+            b.push(node)
+            m.push(fresh_meta)
             rt.buckets[idx] = move b
+            rt.bucket_meta[idx] = move m
             return true
         }
     }
+
     if b.len() < K_BUCKET_SIZE {
         b.push(node)
+        m.push(fresh_meta)
         rt.buckets[idx] = move b
+        rt.bucket_meta[idx] = move m
+        return true
+    }
+
+    // Bucket is full: pick best eviction candidate.
+    // Priority 1: bad node (failed_count >= MAX_NODE_FAILURES), highest failures then oldest last_seen.
+    // Priority 2: any failed node (failed_count > 0), highest failures then oldest last_seen.
+    // Priority 3: stale/questionable node (now_ms >= last_seen_ms + NODE_STALE_MS), oldest last_seen.
+    let evict_idx: Option<u64> = .None
+    let evict_tier: u8 = 0u8 // 3 = bad, 2 = failed, 1 = stale
+    let evict_fails: u32 = 0u32
+    let evict_seen: u64 = 0u64
+
+    for i in 0..m.len() {
+        let meta = m[i]
+        let is_stale = now_ms >= meta.last_seen_ms && (now_ms - meta.last_seen_ms) >= NODE_STALE_MS
+        let tier: u8 = if meta.failed_count >= MAX_NODE_FAILURES {
+            3u8
+        } else if meta.failed_count > 0u32 {
+            2u8
+        } else if is_stale {
+            1u8
+        } else {
+            0u8
+        }
+        if tier == 0u8 {
+            continue
+        }
+        let better = if evict_idx.is_none() {
+            true
+        } else if tier > evict_tier {
+            true
+        } else if tier == evict_tier {
+            if meta.failed_count > evict_fails {
+                true
+            } else if meta.failed_count == evict_fails && meta.last_seen_ms < evict_seen {
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if better {
+            evict_idx = .Some(i)
+            evict_tier = tier
+            evict_fails = meta.failed_count
+            evict_seen = meta.last_seen_ms
+        }
+    }
+
+    if evict_idx is .Some(ei) {
+        let _ = try b.remove(ei)
+        let _ = try m.remove(ei)
+        b.push(node)
+        m.push(fresh_meta)
+        rt.buckets[idx] = move b
+        rt.bucket_meta[idx] = move m
         true
     } else {
         false
     }
+}
+
+/// Mark an existing node as freshly seen, resetting its failure counter and refreshing LRU order.
+pub fn RoutingTable.mark_seen(mut rt: RoutingTable, id: [u8; 20], now_ms: u64) -> bool {
+    if now_ms > rt.tick {
+        rt.tick = now_ms
+    }
+    let .Some(idx) = bucket_index(rt.self_id, id) else {
+        return false
+    }
+    let b = rt.buckets[idx].clone()
+    let m = rt.bucket_meta[idx].clone()
+    for i in 0..b.len() {
+        if b[i].id == id {
+            let node = b[i]
+            let _ = try b.remove(i)
+            let _ = try m.remove(i)
+            b.push(node)
+            m.push(NodeMeta { last_seen_ms: now_ms, failed_count: 0u32 })
+            rt.buckets[idx] = move b
+            rt.bucket_meta[idx] = move m
+            return true
+        }
+    }
+    false
+}
+
+/// Record a failed query against `id`, incrementing its `failed_count`.
+pub fn RoutingTable.mark_failed(mut rt: RoutingTable, id: [u8; 20]) -> bool {
+    let .Some(idx) = bucket_index(rt.self_id, id) else {
+        return false
+    }
+    let b = rt.buckets[idx]
+    let m = rt.bucket_meta[idx].clone()
+    for i in 0..b.len() {
+        if b[i].id == id {
+            let prev = m[i]
+            let next_fails = if prev.failed_count < 0xFFFFFFFFu32 { prev.failed_count + 1u32 } else { prev.failed_count }
+            m[i] = NodeMeta { last_seen_ms: prev.last_seen_ms, failed_count: next_fails }
+            rt.bucket_meta[idx] = move m
+            return true
+        }
+    }
+    false
+}
+
+/// Record a failed query against any routing table node at `addr`.
+pub fn RoutingTable.mark_failed_addr(mut rt: RoutingTable, addr: bitblood_proto.wire.PeerAddr) -> bool {
+    let found = false
+    for idx in 0..rt.buckets.len() {
+        let b = rt.buckets[idx]
+        for i in 0..b.len() {
+            if b[i].addr == addr {
+                let m = rt.bucket_meta[idx].clone()
+                let prev = m[i]
+                let next_fails = if prev.failed_count < 0xFFFFFFFFu32 { prev.failed_count + 1u32 } else { prev.failed_count }
+                m[i] = NodeMeta { last_seen_ms: prev.last_seen_ms, failed_count: next_fails }
+                rt.bucket_meta[idx] = move m
+                found = true
+            }
+        }
+    }
+    found
+}
+
+/// Remove a node by ID from the routing table.
+pub fn RoutingTable.remove(mut rt: RoutingTable, id: [u8; 20]) -> bool {
+    let .Some(idx) = bucket_index(rt.self_id, id) else {
+        return false
+    }
+    let b = rt.buckets[idx].clone()
+    let m = rt.bucket_meta[idx].clone()
+    for i in 0..b.len() {
+        if b[i].id == id {
+            let _ = try b.remove(i)
+            let _ = try m.remove(i)
+            rt.buckets[idx] = move b
+            rt.bucket_meta[idx] = move m
+            return true
+        }
+    }
+    false
+}
+
+/// Return liveness metadata for `id` if present in the routing table.
+pub fn RoutingTable.entry_meta(rt: RoutingTable, id: [u8; 20]) -> Option<NodeMeta> {
+    let .Some(idx) = bucket_index(rt.self_id, id) else {
+        return .None
+    }
+    let b = rt.buckets[idx]
+    let m = rt.bucket_meta[idx]
+    for i in 0..b.len() {
+        if b[i].id == id {
+            return .Some(m[i])
+        }
+    }
+    .None
 }
 
 pub fn RoutingTable.node_count(rt: RoutingTable) -> u64 {
@@ -156,9 +359,28 @@ pub fn RoutingTable.closest(rt: RoutingTable, target: [u8; 20], limit: u64) -> V
 // ---------------------------------------------------------------------------
 
 pub enum DhtPacket {
-    Query { tx_id: Vec<u8>, method: str, sender_id: [u8; 20], info_hash: Option<[u8; 20]>, target: Option<[u8; 20]>, port: Option<u16>, token: Option<Vec<u8>> },
-    Response { tx_id: Vec<u8>, sender_id: [u8; 20], nodes: Vec<CompactNode>, peers: Vec<bitblood_proto.wire.PeerAddr>, token: Option<Vec<u8>> },
-    Error { tx_id: Vec<u8>, code: i64, message: str },
+    Query {
+        tx_id: Vec<u8>,
+        method: str,
+        sender_id: [u8; 20],
+        info_hash: Option<[u8; 20]>,
+        target: Option<[u8; 20]>,
+        port: Option<u16>,
+        implied_port: bool,
+        token: Option<Vec<u8>>,
+    },
+    Response {
+        tx_id: Vec<u8>,
+        sender_id: [u8; 20],
+        nodes: Vec<CompactNode>,
+        peers: Vec<bitblood_proto.wire.PeerAddr>,
+        token: Option<Vec<u8>>,
+    },
+    Error {
+        tx_id: Vec<u8>,
+        code: i64,
+        message: str,
+    },
 }
 
 pub fn encode_ping(tx_id: [u8], self_id: [u8; 20]) -> Vec<u8> {
@@ -206,6 +428,17 @@ pub fn encode_announce_peer(
     port: u16,
     token: [u8],
 ) -> Vec<u8> {
+    encode_announce_peer_with_implied_port(tx_id, self_id, info_hash, port, false, token)
+}
+
+pub fn encode_announce_peer_with_implied_port(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    info_hash: [u8; 20],
+    port: u16,
+    implied_port: bool,
+    token: [u8],
+) -> Vec<u8> {
     let a = bitblood_proto.bencode.Value.from_dict([
         bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("id"),
@@ -213,7 +446,7 @@ pub fn encode_announce_peer(
         },
         bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("implied_port"),
-            value: bitblood_proto.bencode.Value.from_int(0),
+            value: bitblood_proto.bencode.Value.from_int(if implied_port { 1 } else { 0 }),
         },
         bitblood_proto.bencode.DictEntry {
             key: std.bytes.of_str("info_hash"),
@@ -261,6 +494,58 @@ pub fn encode_nodes_reply(tx_id: [u8], self_id: [u8; 20], nodes: [CompactNode], 
     encode_krpc_response(tx_id, bitblood_proto.bencode.Value.from_dict(move entries))
 }
 
+pub fn encode_values_reply(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    peers: [bitblood_proto.wire.PeerAddr],
+    token: [u8],
+) -> Vec<u8> {
+    let values: Vec<bitblood_proto.bencode.Value> = []
+    for i in 0..peers.len() {
+        values.push(bitblood_proto.bencode.Value.from_bytes(
+            bitblood_proto.wire.encode_compact_peers_v4([peers[i]]),
+        ))
+    }
+    let r = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("id"),
+            value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("token"),
+            value: bitblood_proto.bencode.Value.from_bytes(token.to_vec()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("values"),
+            value: bitblood_proto.bencode.Value.from_list(move values),
+        },
+    ])
+    encode_krpc_response(tx_id, move r)
+}
+
+/// Encode a BEP 5 KRPC error message (`{"e": [code, message], "t": tx_id, "y": "e"}`).
+pub fn encode_error(tx_id: [u8], code: i64, message: str) -> Vec<u8> {
+    let err_list = bitblood_proto.bencode.Value.from_list([
+        bitblood_proto.bencode.Value.from_int(code),
+        bitblood_proto.bencode.Value.from_str(message),
+    ])
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("e"),
+            value: move err_list,
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("t"),
+            value: bitblood_proto.bencode.Value.from_bytes(tx_id.to_vec()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("y"),
+            value: bitblood_proto.bencode.Value.from_str("e"),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
 pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
     let val = try {
         bitblood_proto.bencode.decode(raw)?
@@ -272,6 +557,9 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
 
     if y == "q" {
         let method = val.dict_get_str("q") ?? ""
+        if method.is_empty() {
+            fail DhtError.BadPacket
+        }
         let .Some(a) = val.dict_get("a") else {
             fail DhtError.BadPacket
         }
@@ -291,6 +579,11 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
         } else {
             .None
         }
+        let implied_port = if a.dict_get_int("implied_port") is .Some(ip_flag) {
+            ip_flag != 0
+        } else {
+            false
+        }
         let token = a.dict_get_bytes("token")
         return DhtPacket.Query {
             tx_id: move tx_id,
@@ -299,6 +592,7 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
             info_hash: ih,
             target: target,
             port: port,
+            implied_port: implied_port,
             token: token,
         }
     }
@@ -337,12 +631,12 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
     }
 
     if y == "e" {
-        let code: i64 = 201
+        let code: i64 = ERR_GENERIC
         let msg = "error"
         if val.dict_get("e") is .Some(ev) {
             if ev.as_list_view() is .Some(items) {
                 if items.len() >= 1 {
-                    code = items[0].as_int() ?? 201
+                    code = items[0].as_int() ?? ERR_GENERIC
                 }
                 if items.len() >= 2 {
                     msg = items[1].as_str_lossy() ?? "error"
