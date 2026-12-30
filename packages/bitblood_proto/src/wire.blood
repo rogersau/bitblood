@@ -3,6 +3,7 @@ namespace bitblood_proto.wire
 pub const HANDSHAKE_LEN: u64 = 68
 pub const MAX_FRAME_LEN: u32 = 1048576u32 // 1 MiB DoS cap
 pub const METADATA_PIECE_SIZE: u64 = 16384
+pub const MAX_METADATA_SIZE: u64 = 16777216 // 16 MiB BEP 9 OOM DoS cap
 pub const LOCAL_EXT_UT_METADATA: u8 = 1u8
 pub const LOCAL_EXT_UT_PEX: u8 = 2u8
 
@@ -13,6 +14,7 @@ pub enum WireError {
     InvalidMessageId { id: u8 },
     InvalidPayload,
     MetadataHashMismatch,
+    MetadataTooLarge { size: u64 },
 }
 
 /// Compact IPv4 peer endpoint shared across trackers, PEX, and DHT.
@@ -472,9 +474,13 @@ pub fn decode_metadata_msg(raw: [u8]) -> MetadataMsg fails { WireError } {
         if total_i <= 0 {
             fail WireError.InvalidPayload
         }
+        let total_sz = total_i.to_u64()
+        if total_sz > MAX_METADATA_SIZE {
+            fail WireError.MetadataTooLarge { size: total_sz }
+        }
         MetadataMsg.Data {
             piece: piece,
-            total_size: total_i.to_u64(),
+            total_size: total_sz,
             payload: raw[consumed..raw.len()].to_vec(),
         }
     } else if msg_type == 2 {
@@ -493,12 +499,14 @@ pub struct MetadataAssembler {
     pub buf: Vec<u8>,
 }
 
-pub fn MetadataAssembler.new(info_hash: [u8; 20], total_size: u64) -> MetadataAssembler {
-    let count = if total_size == 0 {
-        0u64
-    } else {
-        (total_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE
+pub fn MetadataAssembler.new(info_hash: [u8; 20], total_size: u64) -> MetadataAssembler fails { WireError } {
+    if total_size == 0 {
+        fail WireError.InvalidPayload
     }
+    if total_size > MAX_METADATA_SIZE {
+        fail WireError.MetadataTooLarge { size: total_size }
+    }
+    let count = (total_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE
     MetadataAssembler {
         info_hash: info_hash,
         total_size: total_size,
