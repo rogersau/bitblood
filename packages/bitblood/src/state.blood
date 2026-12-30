@@ -24,6 +24,27 @@ pub struct SavedTorrent {
     pub queue_position: i64,
     pub is_private: bool,
     pub error_string: str,
+    pub finalized: bool = false,
+}
+
+/// Cumulative daemon session statistics persisted across restarts for Transmission `session-stats`.
+@derive(Copy, Eq, Show)
+pub struct CumulativeStats {
+    pub uploaded_bytes: u64 = 0,
+    pub downloaded_bytes: u64 = 0,
+    pub files_added: u64 = 0,
+    pub session_count: u64 = 0,
+    pub seconds_active: u64 = 0,
+}
+
+pub fn CumulativeStats.empty() -> CumulativeStats {
+    CumulativeStats {
+        uploaded_bytes: 0,
+        downloaded_bytes: 0,
+        files_added: 0,
+        session_count: 0,
+        seconds_active: 0,
+    }
 }
 
 pub linear struct StateStore {
@@ -51,7 +72,7 @@ pub fn StateStore.close(move store: StateStore) needs { std.sys.Fs } {
 }
 
 pub fn StateStore.init_schema(mut store: StateStore) needs { std.sys.Fs } fails { StateError } {
-    let sql = """
+    let torrents_sql = """
 CREATE TABLE IF NOT EXISTS torrents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     info_hash TEXT UNIQUE NOT NULL,
@@ -69,13 +90,63 @@ CREATE TABLE IF NOT EXISTS torrents (
     done_at INTEGER NOT NULL DEFAULT 0,
     queue_position INTEGER NOT NULL DEFAULT 0,
     is_private INTEGER NOT NULL DEFAULT 0,
-    error_string TEXT NOT NULL DEFAULT ''
+    error_string TEXT NOT NULL DEFAULT '',
+    finalized INTEGER NOT NULL DEFAULT 0
 )
 """
     try {
-        let _ = store.db.exec(sql)?
+        let _ = store.db.exec(torrents_sql)?
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+
+    // Safe migration for pre-existing databases created before the `finalized` column existed.
+    migrate_add_finalized_column(mut store)?
+
+    let stats_sql = """
+CREATE TABLE IF NOT EXISTS session_stats (
+    id INTEGER PRIMARY KEY,
+    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    files_added INTEGER NOT NULL DEFAULT 0,
+    session_count INTEGER NOT NULL DEFAULT 0,
+    seconds_active INTEGER NOT NULL DEFAULT 0
+)
+"""
+    try {
+        let _ = store.db.exec(stats_sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+priv fn migrate_add_finalized_column(mut store: StateStore) needs { std.sys.Fs } fails { StateError } {
+    let info_res = try store.db.query("PRAGMA table_info(torrents)")
+    let has_finalized = match info_res {
+        .Ok(rs) => {
+            let found = false
+            for i in 0..rs.len() {
+                if cell_str(rs, i, 1) == "finalized" {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        .Err(_) => false,
+    }
+    if has_finalized {
+        return
+    }
+    let alter_res = try store.db.exec(
+        "ALTER TABLE torrents ADD COLUMN finalized INTEGER NOT NULL DEFAULT 0",
+    )
+    if alter_res is .Err(err) {
+        let msg = bsqlite.error_text(err)
+        let lower = std.text.ascii_lower_str(msg)
+        if !lower.contains("duplicate column") {
+            fail StateError.Db { msg: msg }
+        }
     }
 }
 
@@ -86,8 +157,8 @@ pub fn StateStore.insert_torrent(mut store: StateStore, t: SavedTorrent) -> i64 
 INSERT INTO torrents (
     info_hash, name, status, download_dir, raw_info, trackers_json, labels_json,
     bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
-    is_private, error_string
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+    is_private, error_string, finalized
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
 """
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(t.info_hash_hex),
@@ -106,6 +177,7 @@ INSERT INTO torrents (
         bsqlite.OwnedVal.Int(t.queue_position),
         bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
         bsqlite.OwnedVal.text(t.error_string),
+        bsqlite.OwnedVal.Int(if t.finalized { 1 } else { 0 }),
     ]
     try {
         let _ = store.db.exec_params(sql, params)?
@@ -133,8 +205,9 @@ UPDATE torrents SET
     done_at = ?11,
     queue_position = ?12,
     is_private = ?13,
-    error_string = ?14
-WHERE id = ?15
+    error_string = ?14,
+    finalized = ?15
+WHERE id = ?16
 """
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(t.name),
@@ -151,7 +224,50 @@ WHERE id = ?15
         bsqlite.OwnedVal.Int(t.queue_position),
         bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
         bsqlite.OwnedVal.text(t.error_string),
+        bsqlite.OwnedVal.Int(if t.finalized { 1 } else { 0 }),
         bsqlite.OwnedVal.Int(t.id),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// Fast incremental update for mid-download piece progress without rewriting metainfo/trackers/labels.
+pub fn StateStore.persist_progress(
+    mut store: StateStore,
+    id: i64,
+    bitfield: [u8],
+    downloaded_ever: u64,
+    uploaded_ever: u64,
+) needs { std.sys.Fs } fails { StateError } {
+    let sql = "UPDATE torrents SET bitfield = ?1, downloaded = ?2, uploaded = ?3 WHERE id = ?4"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.blob(bitfield),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(downloaded_ever)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(uploaded_ever)),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// Fast incremental update for the torrent's `finalized` flag and `done_at` timestamp.
+pub fn StateStore.set_finalized(
+    mut store: StateStore,
+    id: i64,
+    finalized: bool,
+    done_at: i64,
+) needs { std.sys.Fs } fails { StateError } {
+    let sql = "UPDATE torrents SET finalized = ?1, done_at = ?2 WHERE id = ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(if finalized { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(done_at),
+        bsqlite.OwnedVal.Int(id),
     ]
     try {
         let _ = store.db.exec_params(sql, params)?
@@ -173,7 +289,7 @@ pub fn StateStore.load_all(mut store: StateStore) -> Vec<SavedTorrent> needs { s
     let sql = """
 SELECT id, info_hash, name, status, download_dir, raw_info, trackers_json, labels_json,
        bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
-       is_private, error_string
+       is_private, error_string, finalized
 FROM torrents ORDER BY id ASC
 """
     let rs = try {
@@ -200,6 +316,7 @@ FROM torrents ORDER BY id ASC
         let queue_position = cell_i64(rs, i, 14)
         let is_private = cell_i64(rs, i, 15) != 0
         let error_string = cell_str(rs, i, 16)
+        let finalized = cell_i64(rs, i, 17) != 0
 
         let trackers: Vec<str> = try {
             std.json.decode<Vec<str>>(trackers_raw)?
@@ -229,9 +346,99 @@ FROM torrents ORDER BY id ASC
             queue_position: queue_position,
             is_private: is_private,
             error_string: error_string,
+            finalized: finalized,
         })
     }
     out
+}
+
+/// Load cumulative daemon statistics from `session_stats` (returns zeros if no row exists yet).
+pub fn StateStore.load_cumulative_stats(mut store: StateStore) -> CumulativeStats needs { std.sys.Fs } fails { StateError } {
+    let sql = """
+SELECT uploaded_bytes, downloaded_bytes, files_added, session_count, seconds_active
+FROM session_stats WHERE id = 1
+"""
+    let rs = try {
+        store.db.query(sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+    if rs.len() == 0 {
+        return CumulativeStats.empty()
+    }
+    CumulativeStats {
+        uploaded_bytes: i64_to_u64_clamped(cell_i64(rs, 0, 0)),
+        downloaded_bytes: i64_to_u64_clamped(cell_i64(rs, 0, 1)),
+        files_added: i64_to_u64_clamped(cell_i64(rs, 0, 2)),
+        session_count: i64_to_u64_clamped(cell_i64(rs, 0, 3)),
+        seconds_active: i64_to_u64_clamped(cell_i64(rs, 0, 4)),
+    }
+}
+
+/// Persist cumulative daemon statistics into `session_stats` (single-row upsert, id = 1).
+pub fn StateStore.save_cumulative_stats(
+    mut store: StateStore,
+    stats: CumulativeStats,
+) needs { std.sys.Fs } fails { StateError } {
+    let sql = """
+INSERT OR REPLACE INTO session_stats (
+    id, uploaded_bytes, downloaded_bytes, files_added, session_count, seconds_active
+) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(stats.uploaded_bytes)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(stats.downloaded_bytes)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(stats.files_added)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(stats.session_count)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(stats.seconds_active)),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// Add session deltas to persisted cumulative stats and return the updated totals.
+pub fn StateStore.add_cumulative_stats(
+    mut store: StateStore,
+    delta_uploaded: u64,
+    delta_downloaded: u64,
+    delta_files_added: u64,
+    delta_seconds_active: u64,
+    increment_session: bool,
+) -> CumulativeStats needs { std.sys.Fs } fails { StateError } {
+    let cur = store.load_cumulative_stats()?
+    let updated = CumulativeStats {
+        uploaded_bytes: saturating_add_u64(cur.uploaded_bytes, delta_uploaded),
+        downloaded_bytes: saturating_add_u64(cur.downloaded_bytes, delta_downloaded),
+        files_added: saturating_add_u64(cur.files_added, delta_files_added),
+        session_count: if increment_session { saturating_add_u64(cur.session_count, 1) } else { cur.session_count },
+        seconds_active: saturating_add_u64(cur.seconds_active, delta_seconds_active),
+    }
+    store.save_cumulative_stats(updated)?
+    updated
+}
+
+priv fn u64_to_i64_clamped(v: u64) -> i64 {
+    if v > 9223372036854775807u64 {
+        9223372036854775807i64
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn i64_to_u64_clamped(v: i64) -> u64 {
+    if v > 0 { v.to_u64() } else { 0u64 }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_val = 9223372036854775807u64
+    if a >= max_val || b >= max_val - a {
+        max_val
+    } else {
+        a + b
+    }
 }
 
 priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
