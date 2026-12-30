@@ -49,6 +49,19 @@ pub fn AltSpeedConfig.default() -> AltSpeedConfig {
     AltSpeedConfig {}
 }
 
+/// Construct an `AltSpeedConfig` from `DaemonConfig` fields.
+pub fn alt_speed_config_from_daemon(cfg: bitblood.config.DaemonConfig) -> AltSpeedConfig {
+    AltSpeedConfig {
+        enabled: cfg.alt_speed_enabled,
+        down_kbps: cfg.alt_speed_down,
+        up_kbps: cfg.alt_speed_up,
+        time_enabled: cfg.alt_speed_time_enabled,
+        time_begin: cfg.alt_speed_time_begin,
+        time_end: cfg.alt_speed_time_end,
+        time_day: cfg.alt_speed_time_day,
+    }
+}
+
 /// Evaluate whether alternate-speed ("Turtle") limits should be active at `now_unix_secs`.
 /// Matches Transmission's `alt-speed-enabled` manual override plus `alt-speed-time-begin/end`
 /// (minutes from midnight UTC, including overnight wrap-around when `begin > end`) and
@@ -342,6 +355,7 @@ pub struct EngineState {
     pub seed_idle_limit: u64,
     pub seed_idle_limited: bool,
     pub completed_events: Vec<CompletedTorrentEvent>,
+    pub nat_mapper: bitblood.nat.PortMapper,
 }
 
 pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
@@ -375,8 +389,15 @@ pub fn EngineState.new(
     } catch {
         _ => Vec.filled(24, 0x42u8),
     }
-    let dl_cfg = make_limiter_config(cfg.speed_limit_down_enabled, cfg.speed_limit_down_kbps)
-    let ul_cfg = make_limiter_config(cfg.speed_limit_up_enabled, cfg.speed_limit_up_kbps)
+    let now_s = now_unix_secs()
+    let alt_cfg = alt_speed_config_from_daemon(cfg)
+    let alt_active = is_alt_speed_active(now_s, alt_cfg)
+    let eff_dl_en = if alt_active { true } else { cfg.speed_limit_down_enabled }
+    let eff_dl_kbps = if alt_active { alt_cfg.down_kbps } else { cfg.speed_limit_down_kbps }
+    let eff_ul_en = if alt_active { true } else { cfg.speed_limit_up_enabled }
+    let eff_ul_kbps = if alt_active { alt_cfg.up_kbps } else { cfg.speed_limit_up_kbps }
+    let dl_cfg = make_limiter_config(eff_dl_en, eff_dl_kbps)
+    let ul_cfg = make_limiter_config(eff_ul_en, eff_ul_kbps)
     EngineState {
         config: cfg.clone(),
         db_path: db_path.clone(),
@@ -384,16 +405,16 @@ pub fn EngineState.new(
         next_id: 1,
         next_peer_session_id: 1,
         session_id: std.enc.hex_str(sid_raw),
-        started_at: now_unix_secs(),
+        started_at: now_s,
         torrents: [],
         global_rate_download: 0,
         global_rate_upload: 0,
         dl_limiter: ratelimit.Limiter.new(dl_cfg),
         ul_limiter: ratelimit.Limiter.new(ul_cfg),
-        dl_limit_cached_bps: cfg.speed_limit_down_kbps * 1000,
-        ul_limit_cached_bps: cfg.speed_limit_up_kbps * 1000,
-        dl_limit_cached_enabled: cfg.speed_limit_down_enabled,
-        ul_limit_cached_enabled: cfg.speed_limit_up_enabled,
+        dl_limit_cached_bps: eff_dl_kbps * 1000,
+        ul_limit_cached_bps: eff_ul_kbps * 1000,
+        dl_limit_cached_enabled: eff_dl_en,
+        ul_limit_cached_enabled: eff_ul_en,
         verify_queue: [],
         pending_tracker_events: [],
         cumulative_base: bitblood.state.CumulativeStats.empty(),
@@ -405,11 +426,12 @@ pub fn EngineState.new(
         stats_flushed_files_added: 0,
         stats_flushed_seconds: 0,
         session_counted: false,
-        alt_speed: AltSpeedConfig.default(),
-        alt_speed_active: false,
-        seed_idle_limit: 30,
-        seed_idle_limited: false,
+        alt_speed: alt_cfg,
+        alt_speed_active: alt_active,
+        seed_idle_limit: cfg.seed_idle_limit,
+        seed_idle_limited: cfg.seed_idle_limited,
         completed_events: [],
+        nat_mapper: bitblood.nat.PortMapper.new(),
     }
 }
 

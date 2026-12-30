@@ -322,7 +322,7 @@ test "DHT BEP 32 nodes6, peers6, and want codecs" {
     let id6_zero: [u8; 20] = [0xC3u8; 20]
     let n6_a = bitblood_proto.dht.CompactNode6 {
         id: id6_a,
-        addr: bitblood_proto.dht.PeerAddr6 {
+        addr: bitblood_proto.wire.PeerAddr6 {
             ip: [
                 0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
                 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8,
@@ -332,7 +332,7 @@ test "DHT BEP 32 nodes6, peers6, and want codecs" {
     }
     let n6_b = bitblood_proto.dht.CompactNode6 {
         id: id6_b,
-        addr: bitblood_proto.dht.PeerAddr6 {
+        addr: bitblood_proto.wire.PeerAddr6 {
             ip: [
                 0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
                 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8,
@@ -342,7 +342,7 @@ test "DHT BEP 32 nodes6, peers6, and want codecs" {
     }
     let n6_zero = bitblood_proto.dht.CompactNode6 {
         id: id6_zero,
-        addr: bitblood_proto.dht.PeerAddr6 {
+        addr: bitblood_proto.wire.PeerAddr6 {
             ip: [0u8; 16],
             port: 0u16,
         },
@@ -461,7 +461,7 @@ test "DHT random_id_in_bucket, stale bucket detection, and snapshot roundtrip" {
     // RoutingTableSnapshot dual-stack encode/decode roundtrip.
     let n6 = bitblood_proto.dht.CompactNode6 {
         id: bitblood_proto.dht.random_id_in_bucket(self_id, 120, entropy),
-        addr: bitblood_proto.dht.PeerAddr6 {
+        addr: bitblood_proto.wire.PeerAddr6 {
             ip: [
                 0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
                 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x99u8,

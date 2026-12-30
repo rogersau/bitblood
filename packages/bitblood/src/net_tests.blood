@@ -372,7 +372,7 @@ test "DHT BEP 32 dual-stack find_node want=[n4,n6] loopback" {
         }
         let sample_v6 = bitblood_proto.dht.CompactNode6 {
             id: [0x61u8; 20],
-            addr: bitblood_proto.dht.PeerAddr6 {
+            addr: bitblood_proto.wire.PeerAddr6 {
                 ip: [
                     0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
                     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x61u8,
@@ -425,7 +425,7 @@ test "DHT routing table save/load snapshot roundtrip and stale-bucket refresh" {
         }
         let c_v6 = bitblood_proto.dht.CompactNode6 {
             id: [0x7Eu8; 20],
-            addr: bitblood_proto.dht.PeerAddr6 {
+            addr: bitblood_proto.wire.PeerAddr6 {
                 ip: [
                     0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
                     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x7Eu8,

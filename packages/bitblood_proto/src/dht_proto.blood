@@ -22,18 +22,11 @@ pub struct CompactNode {
     pub addr: bitblood_proto.wire.PeerAddr,
 }
 
-/// Compact IPv6 endpoint (16B IPv6 address + 2B port) for BEP 32 dual-stack DHT.
-@derive(Copy, Eq, Hash, Show)
-pub struct PeerAddr6 {
-    pub ip: [u8; 16],
-    pub port: u16,
-}
-
 /// Compact IPv6 DHT node entry (38 bytes: 20B node ID + 16B IPv6 + 2B port) per BEP 32.
 @derive(Copy, Eq, Hash)
 pub struct CompactNode6 {
     pub id: [u8; 20],
-    pub addr: PeerAddr6,
+    pub addr: bitblood_proto.wire.PeerAddr6,
 }
 
 /// Serializable snapshot of a dual-stack DHT routing table for restart persistence.
@@ -147,7 +140,7 @@ pub fn decode_compact_nodes6(raw: [u8]) -> Vec<CompactNode6> {
         if port > 0u16 {
             out.push(CompactNode6 {
                 id: id,
-                addr: PeerAddr6 { ip: ip, port: port },
+                addr: bitblood_proto.wire.PeerAddr6 { ip: ip, port: port },
             })
         }
     }
@@ -167,32 +160,13 @@ pub fn encode_compact_nodes6(nodes: [CompactNode6]) -> Vec<u8> {
 }
 
 /// Decode BEP 32 compact IPv6 peer addresses (18 bytes per entry = 16B IPv6 + 2B port).
-pub fn decode_compact_peers_v6(raw: [u8]) -> Vec<PeerAddr6> {
-    let count = raw.len() / COMPACT_PEER_V6_LEN
-    let out: Vec<PeerAddr6> = Vec.with_capacity(count)
-    for i in 0..count {
-        let off = i * COMPACT_PEER_V6_LEN
-        let ip: [u8; 16] = [0u8; 16]
-        for j in 0..16 {
-            ip[j] = raw[off + j]
-        }
-        let port = (raw[off + 16].to_u16() << 8u16) | raw[off + 17].to_u16()
-        if port > 0u16 {
-            out.push(PeerAddr6 { ip: ip, port: port })
-        }
-    }
-    out
+pub fn decode_compact_peers_v6(raw: [u8]) -> Vec<bitblood_proto.wire.PeerAddr6> {
+    bitblood_proto.wire.decode_compact_peers_v6(raw)
 }
 
 /// Encode BEP 32 compact IPv6 peer addresses (18 bytes per entry = 16B IPv6 + 2B port).
-pub fn encode_compact_peers_v6(peers: [PeerAddr6]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(peers.len() * COMPACT_PEER_V6_LEN)
-    for i in 0..peers.len() {
-        let p = peers[i]
-        out.push_bytes(p.ip)
-        out.push_u16_be(p.port)
-    }
-    out.into_vec()
+pub fn encode_compact_peers_v6(peers: [bitblood_proto.wire.PeerAddr6]) -> Vec<u8> {
+    bitblood_proto.wire.encode_compact_peers_v6(peers)
 }
 
 /// Construct a deterministic/random Kademlia target ID falling strictly in `bucket_idx` (`0..159`)
@@ -777,7 +751,7 @@ pub enum DhtPacket {
         nodes: Vec<CompactNode>,
         nodes6: Vec<CompactNode6>,
         peers: Vec<bitblood_proto.wire.PeerAddr>,
-        peers6: Vec<PeerAddr6>,
+        peers6: Vec<bitblood_proto.wire.PeerAddr6>,
         token: Option<Vec<u8>>,
     },
     Error {
@@ -1142,7 +1116,7 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
             []
         }
         let peers: Vec<bitblood_proto.wire.PeerAddr> = []
-        let peers6: Vec<PeerAddr6> = []
+        let peers6: Vec<bitblood_proto.wire.PeerAddr6> = []
         if r.dict_get("values") is .Some(vals) {
             if vals.as_list_view() is .Some(items) {
                 for i in 0..items.len() {

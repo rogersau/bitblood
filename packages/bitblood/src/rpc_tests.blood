@@ -1584,7 +1584,7 @@ test "Prometheus /metrics, live /events SSE+ETag, and Transmission RPC v17+ P1 e
             let _ = bitblood.rpc.dispatch_rpc(
                 shared,
                 "session-set",
-                std.json.decode<std.json.Value>("{\"alt-speed-enabled\":false}")?,
+                std.json.decode<std.json.Value>("{\"alt-speed-enabled\":false,\"alt-speed-time-enabled\":false}")?,
                 .None,
             )
             let ev3 = http.Client.get(

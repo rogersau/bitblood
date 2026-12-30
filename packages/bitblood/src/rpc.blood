@@ -16,23 +16,15 @@ pub const MAX_TORRENT_BYTES: u64 = 10485760
 /// Maximum static asset size served from a pluggable `web_home` directory (32 MiB).
 pub const MAX_STATIC_ASSET_BYTES: u64 = 33554432
 
-/// Per-torrent RPC settings managed at the RPC layer.
-/// INTEGRATION HOOK (engine-queue / storage-state): once `TorrentState`, `PiecePicker`, and
-/// `SavedTorrent` carry per-torrent bandwidth, seed ratio/idle, sequential download, and per-file
-/// wanted/priority state natively, read/write them directly on `EngineState`/`TorrentState`.
+/// Per-torrent RPC bandwidth/session-limit preferences not yet stored in SQLite `torrents`.
+/// Selective file wanted/priorities, sequential download, and seed ratio/idle limits are stored
+/// natively on `TorrentState` / `PiecePicker` / SQLite `torrents`.
 pub struct TorrentRpcPrefs {
     pub download_limit: u64 = 0,
     pub download_limited: bool = false,
     pub upload_limit: u64 = 0,
     pub upload_limited: bool = false,
-    pub seed_ratio_limit_x100: u64 = 200,
-    pub seed_ratio_mode: i64 = 0,
-    pub seed_idle_limit: u64 = 30,
-    pub seed_idle_mode: i64 = 0,
     pub honors_session_limits: bool = true,
-    pub sequential_download: bool = false,
-    pub unwanted_files: Vec<u64> = [],
-    pub file_priorities: Vec<(u64, i64)> = [],
 }
 
 pub fn duplicate_torrent_prefs(p: TorrentRpcPrefs) -> TorrentRpcPrefs {
@@ -41,14 +33,7 @@ pub fn duplicate_torrent_prefs(p: TorrentRpcPrefs) -> TorrentRpcPrefs {
         download_limited: p.download_limited,
         upload_limit: p.upload_limit,
         upload_limited: p.upload_limited,
-        seed_ratio_limit_x100: p.seed_ratio_limit_x100,
-        seed_ratio_mode: p.seed_ratio_mode,
-        seed_idle_limit: p.seed_idle_limit,
-        seed_idle_mode: p.seed_idle_mode,
         honors_session_limits: p.honors_session_limits,
-        sequential_download: p.sequential_download,
-        unwanted_files: p.unwanted_files.clone(),
-        file_priorities: p.file_priorities.clone(),
     }
 }
 
@@ -87,6 +72,8 @@ priv struct RpcPeerInfo {
 priv struct RpcTorrentView {
     pub snap: bitblood.engine.TorrentSnapshot,
     pub files: Vec<RpcFileInfo>,
+    pub file_wanted: Vec<bool>,
+    pub file_priorities: Vec<i8>,
     pub tracker_stats: Vec<RpcTrackerInfo>,
     pub peers: Vec<RpcPeerInfo>,
     pub magnet_link: str,
@@ -95,7 +82,7 @@ priv struct RpcTorrentView {
 
 /// Service layer providing Transmission JSON-RPC v17 + built-in Web UI over `http.App`.
 pub layer RpcApp(engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>): http.App
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let base = std.sync.Shared.with_mutex(engine) { eng =>
             normalize_rpc_url(eng.config.rpc_url)
@@ -402,7 +389,7 @@ pub fn validate_confined_path(candidate: str, allowed_roots: Vec<str>) -> Option
 pub fn handle_transmission_rpc(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
     let (cfg, expected_sid) = std.sync.Shared.with_mutex(engine) { eng =>
         (eng.config.clone(), eng.session_id.clone())
     }
@@ -450,7 +437,7 @@ pub fn dispatch_rpc(
     method: str,
     args: std.json.Value,
     tag_opt: Option<i64>,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
     if method == "session-get" {
         return handle_session_get(engine, tag_opt)
     }
@@ -464,8 +451,20 @@ pub fn dispatch_rpc(
         return handle_free_space(engine, args, tag_opt)
     }
     if method == "port-test" {
-        let port = std.sync.Shared.with_mutex(engine) { eng => eng.config.peer_port }
-        let is_open = probe_local_port(port)
+        let (port, mapper) = std.sync.Shared.with_mutex(engine) { eng =>
+            (eng.config.peer_port, eng.nat_mapper.clone())
+        }
+        let is_open = if port == 0u16 {
+            false
+        } else if mapper.backend != bitblood.nat.MapperBackend.None {
+            provide {
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                mapper.port_is_open(port, 1000)
+            }
+        } else {
+            probe_local_port(port)
+        }
         return wrap_rpc_ok("{\"port-is-open\":${json_bool_str(is_open)}}", tag_opt)
     }
     if method == "torrent-get" {
@@ -737,7 +736,7 @@ pub fn render_prometheus_metrics(
             peers += t.connected_peers.len()
         }
         let (_, cum) = eng.current_and_cumulative_stats(now)
-        let alt_v: u64 = if eng.config.alt_speed_enabled { 1 } else { 0 }
+        let alt_v: u64 = if eng.alt_speed_active { 1 } else { 0 }
         let up_s: u64 = if now >= eng.started_at { (now - eng.started_at).to_u64() } else { 0 }
         (
             eng.torrents.len(),
@@ -806,9 +805,9 @@ pub fn render_prometheus_metrics(
 /// Build the deterministic live JSON snapshot emitted on `GET <base>events`.
 pub fn build_events_snapshot_json(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-) -> str needs { std.sys.Fs, std.sys.Clock } {
+) -> str needs { std.sys.Clock } {
     let now = bitblood.engine.now_unix_secs()
-    let (cfg, active, paused, total, dl_speed, up_speed, cum_dl, cum_ul, snaps) =
+    let (cfg, alt_active, active, paused, total, dl_speed, up_speed, cum_dl, cum_ul, snaps) =
         std.sync.Shared.with_mutex(engine) { eng =>
             let act: u64 = 0
             let pau: u64 = 0
@@ -825,6 +824,7 @@ pub fn build_events_snapshot_json(
             let (_, cum) = eng.current_and_cumulative_stats(now)
             (
                 eng.config.clone(),
+                eng.alt_speed_active,
                 act,
                 pau,
                 eng.torrents.len(),
@@ -836,7 +836,6 @@ pub fn build_events_snapshot_json(
             )
         }
 
-    let prefs_root = load_prefs_root(cfg.config_dir)
     let out = std.bytes.Bytes.new()
     out.push_str("{\"stats\":{")
     out.push_str("\"activeTorrentCount\":${active},")
@@ -847,7 +846,7 @@ pub fn build_events_snapshot_json(
     out.push_str("\"downloadedBytes\":${cum_dl},")
     out.push_str("\"uploadedBytes\":${cum_ul}")
     out.push_str("},\"session\":{")
-    out.push_str("\"alt-speed-enabled\":${json_bool_str(cfg.alt_speed_enabled)},")
+    out.push_str("\"alt-speed-enabled\":${json_bool_str(alt_active)},")
     out.push_str("\"alt-speed-down\":${cfg.alt_speed_down},")
     out.push_str("\"alt-speed-up\":${cfg.alt_speed_up},")
     out.push_str("\"speed-limit-down\":${cfg.speed_limit_down_kbps},")
@@ -859,7 +858,6 @@ pub fn build_events_snapshot_json(
     for i in 0..snaps.len() {
         if i > 0 { out.push_byte(',') }
         let s = snaps[i]
-        let p = read_torrent_prefs(prefs_root, s.info_hash_hex, cfg.seed_ratio_limit_x100, cfg.seed_idle_limit)
         let ratio: f64 = if s.downloaded > 0 {
             s.uploaded.to_f64() / s.downloaded.to_f64()
         } else if s.total_size > 0 && s.uploaded > 0 {
@@ -895,7 +893,7 @@ pub fn build_events_snapshot_json(
         out.push_str("\"errorString\":${json_quote(s.error_string)},")
         out.push_str("\"isFinished\":${json_bool_str(s.is_finished)},")
         out.push_str("\"isPrivate\":${json_bool_str(s.is_private)},")
-        out.push_str("\"sequentialDownload\":${json_bool_str(p.sequential_download)}")
+        out.push_str("\"sequentialDownload\":${json_bool_str(s.sequential_download)}")
         out.push_str("}")
     }
     out.push_str("]}")
@@ -986,7 +984,7 @@ priv fn handle_session_set(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
     tag_opt: Option<i64>,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     if get_str(args, "download-dir") is .Some(v) {
         if has_unsafe_path_syntax(v) || !v.starts_with("/") {
             return rpc_error_json("invalid download-dir path", tag_opt)
@@ -1033,7 +1031,9 @@ priv fn handle_session_set(
         normalized_enc_opt = .Some(norm)
     }
 
-    let updated_cfg = std.sync.Shared.with_mutex(engine) { mut eng =>
+    let now_s = bitblood.engine.now_unix_secs()
+    let now_ns = std.sys.Clock.now()
+    let (updated_cfg, db_path, q_rows) = std.sync.Shared.with_mutex(engine) { mut eng =>
         if get_str(args, "download-dir") is .Some(v) { eng.config.download_dir = v }
         if get_str(args, "incomplete-dir") is .Some(v) { eng.config.incomplete_dir = v }
         if get_bool(args, "incomplete-dir-enabled") is .Some(v) { eng.config.incomplete_dir_enabled = v }
@@ -1071,10 +1071,21 @@ priv fn handle_session_set(
         if get_bool(args, "script-torrent-done-enabled") is .Some(v) { eng.config.script_torrent_done_enabled = v }
         if get_str(args, "script-torrent-done-filename") is .Some(v) { eng.config.script_torrent_done_filename = v }
         if get_str(args, "webhook-url") is .Some(v) { eng.config.webhook_url = v }
-        // INTEGRATION HOOK (engine-queue / nat-lpd-dht / rss-hooks): notify engine to refresh
-        // active alt-speed/normal limiters, queue scheduler, LPD, and port-forwarding state.
-        eng.config.clone()
+
+        eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
+        eng.set_global_seed_idle(eng.config.seed_idle_limited, eng.config.seed_idle_limit)
+        let _ = eng.update_alt_speed_state(now_s, now_ns)
+        let q_changed = eng.enforce_download_queue()
+        let rows: Vec<bitblood.state.SavedTorrent> = []
+        for qi in 0..q_changed.len() {
+            if eng.find_by_id(q_changed[qi]) is .Some(qidx) {
+                rows.push(eng.torrents[qidx].to_saved())
+            }
+        }
+        (eng.config.clone(), eng.db_path.clone(), move rows)
     }
+
+    bitblood.engine.persist_saved_batch(db_path, q_rows)
 
     if !updated_cfg.config_dir.is_empty() {
         try {
@@ -1146,18 +1157,7 @@ pub fn probe_local_port(port: u16) -> bool needs { std.sys.Net } {
     if port == 0u16 {
         return false
     }
-    let timeout = std.os.Timespec { sec: 1, nsec: 0 }
-    let conn_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?)
-    } catch {
-        _ => .None,
-    }
-    if move conn_opt is .Some(fd) {
-        std.sys.Net.close_quiet(move fd)
-        true
-    } else {
-        false
-    }
+    bitblood.nat.probe_tcp_addr(std.sys.SocketAddr.localhost(port), 1000)
 }
 
 priv fn handle_torrent_get(
@@ -1168,10 +1168,8 @@ priv fn handle_torrent_get(
     let ids = extract_ids(engine, args)
     let fields_opt = get_str_list(args, "fields")
     let now_s = bitblood.engine.now_unix_secs()
-    let (cfg_dir, default_ratio_x100, default_idle_limit, views) = std.sync.Shared.with_mutex(engine) { eng =>
+    let (cfg_dir, views) = std.sync.Shared.with_mutex(engine) { eng =>
         let out_views: Vec<RpcTorrentView> = []
-        let def_ratio = eng.config.seed_ratio_limit_x100
-        let def_idle = eng.config.seed_idle_limit
         for i in 0..eng.torrents.len() {
             let tid = eng.torrents[i].id
             let matched = if ids is .Some(list) { list.contains(tid) } else { true }
@@ -1261,18 +1259,20 @@ priv fn handle_torrent_get(
             out_views.push(RpcTorrentView {
                 snap: move snap,
                 files: move files,
+                file_wanted: t.file_wanted.clone(),
+                file_priorities: t.file_priorities.clone(),
                 tracker_stats: move t_stats,
                 peers: move peer_views,
                 magnet_link: mag,
-                prefs: TorrentRpcPrefs { seed_ratio_limit_x100: def_ratio, seed_idle_limit: def_idle },
+                prefs: TorrentRpcPrefs {},
             })
         }
-        (eng.config.config_dir.clone(), def_ratio, def_idle, move out_views)
+        (eng.config.config_dir.clone(), move out_views)
     }
 
     let prefs_root = load_prefs_root(cfg_dir)
     for i in 0..views.len() {
-        views[i].prefs = read_torrent_prefs(prefs_root, views[i].snap.info_hash_hex, default_ratio_x100, default_idle_limit)
+        views[i].prefs = read_torrent_prefs(prefs_root, views[i].snap.info_hash_hex)
     }
 
     let out = std.bytes.Bytes.new()
@@ -1403,7 +1403,7 @@ priv fn handle_torrent_add(
     rpc_error_json("missing metainfo or filename argument", tag_opt)
 }
 
-priv fn fetch_torrent_url(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
+pub fn fetch_torrent_url(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
     let opts = http.RequestOptions {
         timeout: .Some(http.ClientTimeout {
             connect_ms: 5000,
@@ -1459,127 +1459,140 @@ priv fn handle_torrent_set(
     } else {
         get_bool(args, "sequentialDownload")
     }
+    let first_last_opt: Option<bool> = if get_bool(args, "first-last-priority") is .Some(v) {
+        .Some(v)
+    } else {
+        get_bool(args, "firstLastPriority")
+    }
     let files_wanted_opt = get_u64_list(args, "files-wanted")
     let files_unwanted_opt = get_u64_list(args, "files-unwanted")
     let prio_high_opt = get_u64_list(args, "priority-high")
     let prio_normal_opt = get_u64_list(args, "priority-normal")
     let prio_low_opt = get_u64_list(args, "priority-low")
 
-    let has_pref_updates = dl_limit_opt.is_some()
+    let has_sidecar_updates = dl_limit_opt.is_some()
         || dl_limited_opt.is_some()
         || up_limit_opt.is_some()
         || up_limited_opt.is_some()
-        || ratio_limit_opt.is_some()
-        || ratio_mode_opt.is_some()
-        || idle_limit_opt.is_some()
-        || idle_mode_opt.is_some()
         || honors_opt.is_some()
-        || seq_dl_opt.is_some()
-        || files_wanted_opt.is_some()
-        || files_unwanted_opt.is_some()
-        || prio_high_opt.is_some()
-        || prio_normal_opt.is_some()
-        || prio_low_opt.is_some()
 
-    let (cfg_dir, default_ratio_x100, default_idle_limit, matched_torrents) = std.sync.Shared.with_mutex(engine) { mut eng =>
-        let matched_info: Vec<(str, u64)> = []
+    let (cfg_dir, matched_hashes) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let matched_ids: Vec<i64> = []
+        let hashes: Vec<str> = []
         for i in 0..eng.torrents.len() {
             let tid = eng.torrents[i].id
             let matched = if ids_opt is .Some(list) { list.contains(tid) } else { true }
             if !matched { continue }
-            let file_count: u64 = if eng.torrents[i].meta is .Some(m) { m.files.len() } else { 0 }
-            matched_info.push((eng.torrents[i].info_hash_hex.clone(), file_count))
-
+            matched_ids.push(tid)
+            hashes.push(eng.torrents[i].info_hash_hex.clone())
+        }
+        let queue_pos_changed = false
+        for mi in 0..matched_ids.len() {
+            let tid = matched_ids[mi]
+            let .Some(i) = eng.find_by_id(tid) else { continue }
+            let need_persist = false
             if labels_opt is .Some(lbls) {
                 eng.torrents[i].labels = lbls.clone()
+                need_persist = true
             }
             if queue_pos_opt is .Some(qp) {
                 eng.torrents[i].queue_position = qp
+                queue_pos_changed = true
+                need_persist = true
             }
             if tracker_add_opt is .Some(add_list) {
                 for ai in 0..add_list.len() {
                     eng.torrents[i].add_tracker(add_list[ai])
                 }
+                need_persist = true
             }
             if tracker_rem_ids is .Some(rem_ids) {
                 eng.torrents[i].remove_trackers_by_ids(rem_ids)
+                need_persist = true
             } else if tracker_rem_strs is .Some(rem_urls) {
                 eng.torrents[i].remove_trackers_by_urls(rem_urls)
+                need_persist = true
             }
-            // INTEGRATION HOOK (engine-queue): forward `files-wanted`, `files-unwanted`,
-            // `priority-high`/`normal`/`low`, `sequential-download`, and `seedIdleLimit`/`Mode`
-            // directly onto `TorrentState` / `PiecePicker` once merged.
-            eng.persist_by_index(i)
+            if need_persist {
+                eng.persist_by_index(i)
+            }
+
+            if files_wanted_opt is .Some(list) {
+                eng.set_files_wanted(tid, list.clone(), true)
+            }
+            if files_unwanted_opt is .Some(list) {
+                eng.set_files_wanted(tid, list.clone(), false)
+            }
+            if prio_high_opt is .Some(list) {
+                eng.set_file_priorities(tid, list.clone(), bitblood_proto.picker.PRIORITY_HIGH)
+            }
+            if prio_normal_opt is .Some(list) {
+                eng.set_file_priorities(tid, list.clone(), bitblood_proto.picker.PRIORITY_NORMAL)
+            }
+            if prio_low_opt is .Some(list) {
+                eng.set_file_priorities(tid, list.clone(), bitblood_proto.picker.PRIORITY_LOW)
+            }
+            if seq_dl_opt.is_some() || first_last_opt.is_some() {
+                if eng.find_by_id(tid) is .Some(cur_i) {
+                    let next_seq = seq_dl_opt ?? eng.torrents[cur_i].sequential_download
+                    let next_fl = first_last_opt ?? eng.torrents[cur_i].first_last_priority
+                    eng.set_sequential(tid, next_seq, next_fl)
+                }
+            }
+            if ratio_limit_opt.is_some() || ratio_mode_opt.is_some() {
+                if eng.find_by_id(tid) is .Some(cur_i) {
+                    let cur_mode = eng.torrents[cur_i].seed_ratio_mode
+                    let cur_lim = eng.torrents[cur_i].seed_ratio_limit_x100
+                    let next_mode = if ratio_mode_opt is .Some(m) {
+                        if m >= 0 && m <= 2 { m } else { cur_mode }
+                    } else {
+                        cur_mode
+                    }
+                    let next_lim = if ratio_limit_opt is .Some(v) {
+                        if v >= 0.0 { (v * 100.0 + 0.5).to_u64() } else { cur_lim }
+                    } else {
+                        cur_lim
+                    }
+                    eng.set_seed_ratio(tid, next_mode, next_lim)
+                }
+            }
+            if idle_limit_opt.is_some() || idle_mode_opt.is_some() {
+                if eng.find_by_id(tid) is .Some(cur_i) {
+                    let cur_mode = eng.torrents[cur_i].seed_idle_mode
+                    let cur_lim = eng.torrents[cur_i].seed_idle_limit
+                    let next_mode = if idle_mode_opt is .Some(m) {
+                        if m >= 0 && m <= 2 { m } else { cur_mode }
+                    } else {
+                        cur_mode
+                    }
+                    let next_lim = idle_limit_opt ?? cur_lim
+                    eng.set_seed_idle(tid, next_mode, next_lim)
+                }
+            }
         }
-        (
-            eng.config.config_dir.clone(),
-            eng.config.seed_ratio_limit_x100,
-            eng.config.seed_idle_limit,
-            move matched_info,
-        )
+        if queue_pos_changed {
+            eng.normalize_queue_positions()
+            let _ = eng.enforce_download_queue()
+            eng.persist_all()
+        }
+        (eng.config.config_dir.clone(), move hashes)
     }
 
-    if has_pref_updates && !cfg_dir.is_empty() && matched_torrents.len() > 0 {
-        // INTEGRATION HOOK (engine-queue): move these fields onto TorrentState + SQLite once added.
+    if has_sidecar_updates && !cfg_dir.is_empty() && matched_hashes.len() > 0 {
         let all_prefs = load_prefs_map(cfg_dir)
-        for hi in 0..matched_torrents.len() {
-            let (h, file_count) = matched_torrents[hi]
+        for hi in 0..matched_hashes.len() {
+            let h = matched_hashes[hi]
             let idx_opt = find_pref_entry(all_prefs, h)
             let p = if idx_opt is .Some(idx) {
                 duplicate_torrent_prefs(all_prefs[idx].1)
             } else {
-                TorrentRpcPrefs {
-                    seed_ratio_limit_x100: default_ratio_x100,
-                    seed_idle_limit: default_idle_limit,
-                }
+                TorrentRpcPrefs {}
             }
             if dl_limit_opt is .Some(v) { p.download_limit = v }
             if dl_limited_opt is .Some(v) { p.download_limited = v }
             if up_limit_opt is .Some(v) { p.upload_limit = v }
             if up_limited_opt is .Some(v) { p.upload_limited = v }
-            if ratio_limit_opt is .Some(v) {
-                if v >= 0.0 { p.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
-            }
-            if ratio_mode_opt is .Some(v) {
-                if v >= 0 && v <= 2 { p.seed_ratio_mode = v }
-            }
-            if idle_limit_opt is .Some(v) { p.seed_idle_limit = v }
-            if idle_mode_opt is .Some(v) {
-                if v >= 0 && v <= 2 { p.seed_idle_mode = v }
-            }
             if honors_opt is .Some(v) { p.honors_session_limits = v }
-            if seq_dl_opt is .Some(v) { p.sequential_download = v }
-
-            // Per Transmission RPC spec: empty array means ALL files.
-            if files_wanted_opt is .Some(list) {
-                if list.len() == 0 {
-                    p.unwanted_files = []
-                } else {
-                    for fi in 0..list.len() {
-                        remove_u64_val(mut p.unwanted_files, list[fi])
-                    }
-                }
-            }
-            if files_unwanted_opt is .Some(list) {
-                if list.len() == 0 {
-                    for fi in 0..file_count {
-                        add_u64_unique(mut p.unwanted_files, fi)
-                    }
-                } else {
-                    for fi in 0..list.len() {
-                        add_u64_unique(mut p.unwanted_files, list[fi])
-                    }
-                }
-            }
-            if prio_high_opt is .Some(list) {
-                apply_file_priority_list(mut p.file_priorities, list, file_count, 1)
-            }
-            if prio_normal_opt is .Some(list) {
-                apply_file_priority_list(mut p.file_priorities, list, file_count, 0)
-            }
-            if prio_low_opt is .Some(list) {
-                apply_file_priority_list(mut p.file_priorities, list, file_count, -1)
-            }
 
             if idx_opt is .Some(idx) {
                 all_prefs[idx] = (h.clone(), move p)
@@ -1594,9 +1607,7 @@ priv fn handle_torrent_set(
 }
 
 /// Reorder torrent queue positions for `queue-move-top`, `queue-move-up`, `queue-move-down`,
-/// and `queue-move-bottom`, persisting updated positions to SQLite.
-/// INTEGRATION HOOK (engine-queue): delegate to `EngineState.queue_move(...)` and trigger
-/// active download-queue scheduler rescheduling once `engine-queue` is merged.
+/// and `queue-move-bottom` via `EngineState.queue_move_*` (with immediate queue enforcement & SQLite persistence).
 priv fn handle_queue_move(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     method: str,
@@ -1604,98 +1615,21 @@ priv fn handle_queue_move(
     tag_opt: Option<i64>,
 ) -> str needs { std.sys.Fs } {
     let ids_opt = extract_ids(engine, args)
+    let .Some(ids) = ids_opt else {
+        return wrap_rpc_ok("{}", tag_opt)
+    }
+    if ids.len() == 0 {
+        return wrap_rpc_ok("{}", tag_opt)
+    }
     std.sync.Shared.with_mutex(engine) { mut eng =>
-        let n = eng.torrents.len()
-        if n <= 1 {
-            return
-        }
-        // Build index list sorted by (queue_position, id).
-        let order: Vec<u64> = []
-        for i in 0..n {
-            order.push(i)
-        }
-        for i in 1..n {
-            let key = order[i]
-            let key_qp = eng.torrents[key].queue_position
-            let key_id = eng.torrents[key].id
-            let j = i
-            while j > 0 {
-                let prev = order[j - 1]
-                let prev_qp = eng.torrents[prev].queue_position
-                let prev_id = eng.torrents[prev].id
-                let prev_gt = prev_qp > key_qp || (prev_qp == key_qp && prev_id > key_id)
-                if !prev_gt {
-                    break
-                }
-                order[j] = prev
-                j -= 1
-            }
-            order[j] = key
-        }
-
-        let selected: Vec<bool> = []
-        let any_sel = false
-        for i in 0..n {
-            let tid = eng.torrents[order[i]].id
-            let is_sel = if ids_opt is .Some(list) { list.contains(tid) } else { false }
-            if is_sel { any_sel = true }
-            selected.push(is_sel)
-        }
-        if !any_sel {
-            return
-        }
-
         if method == "queue-move-top" {
-            let next: Vec<u64> = []
-            for i in 0..n {
-                if selected[i] { next.push(order[i]) }
-            }
-            for i in 0..n {
-                if !selected[i] { next.push(order[i]) }
-            }
-            order = move next
-        } else if method == "queue-move-bottom" {
-            let next: Vec<u64> = []
-            for i in 0..n {
-                if !selected[i] { next.push(order[i]) }
-            }
-            for i in 0..n {
-                if selected[i] { next.push(order[i]) }
-            }
-            order = move next
+            eng.queue_move_top(ids)
         } else if method == "queue-move-up" {
-            for i in 1..n {
-                if selected[i] && !selected[i - 1] {
-                    let tmp_idx = order[i - 1]
-                    order[i - 1] = order[i]
-                    order[i] = tmp_idx
-                    let tmp_s = selected[i - 1]
-                    selected[i - 1] = selected[i]
-                    selected[i] = tmp_s
-                }
-            }
+            eng.queue_move_up(ids)
         } else if method == "queue-move-down" {
-            let i = n - 1
-            while i > 0 {
-                i -= 1
-                if selected[i] && !selected[i + 1] {
-                    let tmp_idx = order[i + 1]
-                    order[i + 1] = order[i]
-                    order[i] = tmp_idx
-                    let tmp_s = selected[i + 1]
-                    selected[i + 1] = selected[i]
-                    selected[i] = tmp_s
-                }
-            }
-        }
-
-        for pos in 0..n {
-            let idx = order[pos]
-            let new_qp = pos.to_i64()
-            if eng.torrents[idx].queue_position != new_qp {
-                eng.torrents[idx].queue_position = new_qp
-                eng.persist_by_index(idx)
-            }
+            eng.queue_move_down(ids)
+        } else if method == "queue-move-bottom" {
+            eng.queue_move_bottom(ids)
         }
     }
     wrap_rpc_ok("{}", tag_opt)
@@ -1819,7 +1753,8 @@ priv fn encode_torrent_view(
         0.0
     }
     let err_code: i64 = if s.error_string.is_empty() { 0 } else { 3 }
-    let seed_ratio_limit: f64 = p.seed_ratio_limit_x100.to_f64() / 100.0
+    let seed_ratio_limit: f64 = s.seed_ratio_limit_x100.to_f64() / 100.0
+    let activity_date: i64 = if s.last_activity_ms > 0 { s.last_activity_ms / 1000 } else { s.added_at }
 
     let first = true
     out.push_str("{")
@@ -1843,7 +1778,7 @@ priv fn encode_torrent_view(
     if want_field(fields_opt, "uploadRatio") { push_field(mut out, mut first, "uploadRatio", "${ratio}") }
     if want_field(fields_opt, "addedDate") { push_field(mut out, mut first, "addedDate", "${s.added_at}") }
     if want_field(fields_opt, "doneDate") { push_field(mut out, mut first, "doneDate", "${s.done_at}") }
-    if want_field(fields_opt, "activityDate") { push_field(mut out, mut first, "activityDate", "${s.added_at}") }
+    if want_field(fields_opt, "activityDate") { push_field(mut out, mut first, "activityDate", "${activity_date}") }
     if want_field(fields_opt, "eta") { push_field(mut out, mut first, "eta", "${s.eta}") }
     if want_field(fields_opt, "error") { push_field(mut out, mut first, "error", "${err_code}") }
     if want_field(fields_opt, "errorString") { push_field(mut out, mut first, "errorString", json_quote(s.error_string)) }
@@ -1856,13 +1791,13 @@ priv fn encode_torrent_view(
     if want_field(fields_opt, "queuePosition") { push_field(mut out, mut first, "queuePosition", "${s.queue_position}") }
     if want_field(fields_opt, "pieceCount") { push_field(mut out, mut first, "pieceCount", "${s.piece_count}") }
     if want_field(fields_opt, "pieceSize") { push_field(mut out, mut first, "pieceSize", "${s.piece_size}") }
-    if want_field(fields_opt, "seedRatioMode") { push_field(mut out, mut first, "seedRatioMode", "${p.seed_ratio_mode}") }
+    if want_field(fields_opt, "seedRatioMode") { push_field(mut out, mut first, "seedRatioMode", "${s.seed_ratio_mode}") }
     if want_field(fields_opt, "seedRatioLimit") { push_field(mut out, mut first, "seedRatioLimit", "${seed_ratio_limit}") }
-    if want_field(fields_opt, "seedIdleMode") { push_field(mut out, mut first, "seedIdleMode", "${p.seed_idle_mode}") }
-    if want_field(fields_opt, "seedIdleLimit") { push_field(mut out, mut first, "seedIdleLimit", "${p.seed_idle_limit}") }
+    if want_field(fields_opt, "seedIdleMode") { push_field(mut out, mut first, "seedIdleMode", "${s.seed_idle_mode}") }
+    if want_field(fields_opt, "seedIdleLimit") { push_field(mut out, mut first, "seedIdleLimit", "${s.seed_idle_limit}") }
     if want_field(fields_opt, "honorsSessionLimits") { push_field(mut out, mut first, "honorsSessionLimits", json_bool_str(p.honors_session_limits)) }
-    if want_field(fields_opt, "sequential-download") { push_field(mut out, mut first, "sequential-download", json_bool_str(p.sequential_download)) }
-    if want_field(fields_opt, "sequentialDownload") { push_field(mut out, mut first, "sequentialDownload", json_bool_str(p.sequential_download)) }
+    if want_field(fields_opt, "sequential-download") { push_field(mut out, mut first, "sequential-download", json_bool_str(s.sequential_download)) }
+    if want_field(fields_opt, "sequentialDownload") { push_field(mut out, mut first, "sequentialDownload", json_bool_str(s.sequential_download)) }
     if want_field(fields_opt, "downloadLimit") { push_field(mut out, mut first, "downloadLimit", "${p.download_limit}") }
     if want_field(fields_opt, "downloadLimited") { push_field(mut out, mut first, "downloadLimited", json_bool_str(p.download_limited)) }
     if want_field(fields_opt, "uploadLimit") { push_field(mut out, mut first, "uploadLimit", "${p.upload_limit}") }
@@ -1870,9 +1805,9 @@ priv fn encode_torrent_view(
     if want_field(fields_opt, "labels") { push_field(mut out, mut first, "labels", std.json.encode(s.labels)) }
     if want_field(fields_opt, "magnetLink") { push_field(mut out, mut first, "magnetLink", json_quote(v.magnet_link)) }
     if want_field(fields_opt, "files") { push_field(mut out, mut first, "files", encode_files_json(v.files)) }
-    if want_field(fields_opt, "fileStats") { push_field(mut out, mut first, "fileStats", encode_file_stats_json(v.files, p)) }
-    if want_field(fields_opt, "wanted") { push_field(mut out, mut first, "wanted", encode_wanted_json(v.files.len(), p)) }
-    if want_field(fields_opt, "priorities") { push_field(mut out, mut first, "priorities", encode_priorities_json(v.files.len(), p)) }
+    if want_field(fields_opt, "fileStats") { push_field(mut out, mut first, "fileStats", encode_file_stats_json(v.files, v.file_wanted, v.file_priorities)) }
+    if want_field(fields_opt, "wanted") { push_field(mut out, mut first, "wanted", encode_wanted_json(v.files.len(), v.file_wanted)) }
+    if want_field(fields_opt, "priorities") { push_field(mut out, mut first, "priorities", encode_priorities_json(v.files.len(), v.file_priorities)) }
     if want_field(fields_opt, "trackers") { push_field(mut out, mut first, "trackers", encode_trackers_json(v.tracker_stats)) }
     if want_field(fields_opt, "trackerStats") { push_field(mut out, mut first, "trackerStats", encode_tracker_stats_json(v.tracker_stats, s.status)) }
     if want_field(fields_opt, "peers") { push_field(mut out, mut first, "peers", encode_peers_json(v.peers)) }
@@ -1908,105 +1843,46 @@ priv fn encode_files_json(files: Vec<RpcFileInfo>) -> str {
     out.to_str() ?? "[]"
 }
 
-priv fn encode_file_stats_json(files: Vec<RpcFileInfo>, prefs: TorrentRpcPrefs) -> str {
-    // INTEGRATION HOOK (engine-queue / storage-state): read per-file `wanted` & `priority` from `TorrentState` once wired.
+priv fn encode_file_stats_json(
+    files: Vec<RpcFileInfo>,
+    file_wanted: Vec<bool>,
+    file_priorities: Vec<i8>,
+) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for i in 0..files.len() {
         if i > 0 { out.push_byte(',') }
-        let wanted = !prefs.unwanted_files.contains(i)
-        let prio = lookup_file_priority(prefs.file_priorities, i)
+        let wanted = if i < file_wanted.len() { file_wanted[i] } else { true }
+        let prio: i64 = if i < file_priorities.len() { file_priorities[i].to_i64() } else { 0 }
         out.push_str("{\"bytesCompleted\":${files[i].bytes_completed},\"wanted\":${json_bool_str(wanted)},\"priority\":${prio}}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
 }
 
-priv fn encode_wanted_json(count: u64, prefs: TorrentRpcPrefs) -> str {
+priv fn encode_wanted_json(count: u64, file_wanted: Vec<bool>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for i in 0..count {
         if i > 0 { out.push_byte(',') }
-        let w: i64 = if prefs.unwanted_files.contains(i) { 0 } else { 1 }
+        let wanted = if i < file_wanted.len() { file_wanted[i] } else { true }
+        let w: i64 = if wanted { 1 } else { 0 }
         out.push_str("${w}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
 }
 
-priv fn encode_priorities_json(count: u64, prefs: TorrentRpcPrefs) -> str {
+priv fn encode_priorities_json(count: u64, file_priorities: Vec<i8>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for i in 0..count {
         if i > 0 { out.push_byte(',') }
-        let prio = lookup_file_priority(prefs.file_priorities, i)
+        let prio: i64 = if i < file_priorities.len() { file_priorities[i].to_i64() } else { 0 }
         out.push_str("${prio}")
     }
     out.push_byte(']')
     out.to_str() ?? "[]"
-}
-
-priv fn lookup_file_priority(list: Vec<(u64, i64)>, idx: u64) -> i64 {
-    for i in 0..list.len() {
-        if list[i].0 == idx {
-            return list[i].1
-        }
-    }
-    0
-}
-
-priv fn set_file_priority(mut list: Vec<(u64, i64)>, idx: u64, prio: i64) {
-    for i in 0..list.len() {
-        if list[i].0 == idx {
-            if prio == 0 {
-                try { let _ = list.remove(i)? } catch { _ => () }
-            } else {
-                list[i] = (idx, prio)
-            }
-            return
-        }
-    }
-    if prio != 0 {
-        list.push((idx, prio))
-    }
-}
-
-priv fn apply_file_priority_list(
-    mut list: Vec<(u64, i64)>,
-    indices: Vec<u64>,
-    file_count: u64,
-    prio: i64,
-) {
-    if indices.len() == 0 {
-        if prio == 0 {
-            list.clear()
-        } else {
-            for fi in 0..file_count {
-                set_file_priority(mut list, fi, prio)
-            }
-        }
-    } else {
-        for i in 0..indices.len() {
-            set_file_priority(mut list, indices[i], prio)
-        }
-    }
-}
-
-priv fn add_u64_unique(mut vec: Vec<u64>, val: u64) {
-    if !vec.contains(val) {
-        vec.push(val)
-    }
-}
-
-priv fn remove_u64_val(mut vec: Vec<u64>, val: u64) {
-    let i: u64 = 0
-    while i < vec.len() {
-        if vec[i] == val {
-            try { let _ = vec.remove(i)? } catch { _ => break }
-        } else {
-            i += 1
-        }
-    }
 }
 
 priv fn encode_trackers_json(trackers: Vec<RpcTrackerInfo>) -> str {
@@ -2259,55 +2135,21 @@ priv fn load_prefs_root(config_dir: str) -> Option<std.json.Value> needs { std.s
     }
 }
 
-priv fn parse_prefs_item(
-    item_owned: std.json.Value,
-    default_ratio_x100: u64,
-    default_idle_limit: u64,
-) -> TorrentRpcPrefs {
-    let p = TorrentRpcPrefs {
-        seed_ratio_limit_x100: default_ratio_x100,
-        seed_idle_limit: default_idle_limit,
-    }
+priv fn parse_prefs_item(item_owned: std.json.Value) -> TorrentRpcPrefs {
+    let p = TorrentRpcPrefs {}
     if get_u64(item_owned, "downloadLimit") is .Some(v) { p.download_limit = v }
     if get_bool(item_owned, "downloadLimited") is .Some(v) { p.download_limited = v }
     if get_u64(item_owned, "uploadLimit") is .Some(v) { p.upload_limit = v }
     if get_bool(item_owned, "uploadLimited") is .Some(v) { p.upload_limited = v }
-    if get_u64(item_owned, "seedRatioLimitX100") is .Some(v) { p.seed_ratio_limit_x100 = v }
-    if get_i64(item_owned, "seedRatioMode") is .Some(v) { p.seed_ratio_mode = v }
-    if get_u64(item_owned, "seedIdleLimit") is .Some(v) { p.seed_idle_limit = v }
-    if get_i64(item_owned, "seedIdleMode") is .Some(v) { p.seed_idle_mode = v }
     if get_bool(item_owned, "honorsSessionLimits") is .Some(v) { p.honors_session_limits = v }
-    if get_bool(item_owned, "sequentialDownload") is .Some(v) { p.sequential_download = v }
-    if get_u64_list(item_owned, "unwantedFiles") is .Some(list) { p.unwanted_files = move list }
-    if item_owned.get_view("filePriorities") is .Some(fp_arr) {
-        if fp_arr.is_array() {
-            for fi in 0..fp_arr.len() {
-                if fp_arr.at_view(fi) is .Some(entry) {
-                    let eo = entry.to_owned()
-                    if get_u64(eo, "i") is .Some(idx) {
-                        if get_i64(eo, "p") is .Some(pr) {
-                            if pr == -1 || pr == 1 {
-                                set_file_priority(mut p.file_priorities, idx, pr)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     p
 }
 
 priv fn read_torrent_prefs(
     root_opt: Option<std.json.Value>,
     info_hash: str,
-    default_ratio_x100: u64,
-    default_idle_limit: u64,
 ) -> TorrentRpcPrefs {
-    let p = TorrentRpcPrefs {
-        seed_ratio_limit_x100: default_ratio_x100,
-        seed_idle_limit: default_idle_limit,
-    }
+    let p = TorrentRpcPrefs {}
     let .Some(root) = root_opt else {
         return p
     }
@@ -2322,7 +2164,7 @@ priv fn read_torrent_prefs(
             let item_owned = item.to_owned()
             if get_str(item_owned, "hash") is .Some(ih) {
                 if ih == info_hash {
-                    return parse_prefs_item(item_owned, default_ratio_x100, default_idle_limit)
+                    return parse_prefs_item(item_owned)
                 }
             }
         }
@@ -2345,7 +2187,7 @@ priv fn load_prefs_map(config_dir: str) -> Vec<(str, TorrentRpcPrefs)> needs { s
         if arr.at_view(i) is .Some(item) {
             let item_owned = item.to_owned()
             if get_str(item_owned, "hash") is .Some(h) {
-                let p = parse_prefs_item(item_owned, 200, 30)
+                let p = parse_prefs_item(item_owned)
                 out.push((h, move p))
             }
         }
@@ -2374,23 +2216,8 @@ priv fn save_prefs_map(config_dir: str, entries: Vec<(str, TorrentRpcPrefs)>) ne
         out.push_str("\"downloadLimited\":${json_bool_str(p.download_limited)},")
         out.push_str("\"uploadLimit\":${p.upload_limit},")
         out.push_str("\"uploadLimited\":${json_bool_str(p.upload_limited)},")
-        out.push_str("\"seedRatioLimitX100\":${p.seed_ratio_limit_x100},")
-        out.push_str("\"seedRatioMode\":${p.seed_ratio_mode},")
-        out.push_str("\"seedIdleLimit\":${p.seed_idle_limit},")
-        out.push_str("\"seedIdleMode\":${p.seed_idle_mode},")
-        out.push_str("\"honorsSessionLimits\":${json_bool_str(p.honors_session_limits)},")
-        out.push_str("\"sequentialDownload\":${json_bool_str(p.sequential_download)},")
-        out.push_str("\"unwantedFiles\":[")
-        for ui in 0..p.unwanted_files.len() {
-            if ui > 0 { out.push_byte(',') }
-            out.push_str("${p.unwanted_files[ui]}")
-        }
-        out.push_str("],\"filePriorities\":[")
-        for fi in 0..p.file_priorities.len() {
-            if fi > 0 { out.push_byte(',') }
-            out.push_str("{\"i\":${p.file_priorities[fi].0},\"p\":${p.file_priorities[fi].1}}")
-        }
-        out.push_str("]}")
+        out.push_str("\"honorsSessionLimits\":${json_bool_str(p.honors_session_limits)}")
+        out.push_str("}")
     }
     out.push_str("]}\n")
     try {

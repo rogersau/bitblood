@@ -7,6 +7,24 @@ pub const MAX_PENDING_HAVES: u64 = 65536
 pub const PEX_INTERVAL_SECS: i64 = 60
 pub const PEX_MAX_PEERS_PER_MSG: u64 = 50
 pub const SESSION_FD_CACHE_SIZE: u64 = 16
+pub const MAX_ALLOWED_FAST: u64 = 64
+
+/// Parse `DaemonConfig.encryption` (`"required"`, `"preferred"`, `"tolerated"`, or legacy
+/// numeric `"2"`/`"1"`/`"0"`) into a BEP 8 `bitblood_proto.mse.EncryptionPolicy`.
+///
+/// NOTE: `bitblood_proto.mse` provides the complete 768-bit DH, SHA-1 key derivation, RC4-1024
+/// cipher, and Step 1–4 handshake codec; full live TCP MSE stream transport wrapping around
+/// `std.os.Fd` is staged as a follow-up so existing plaintext TCP sessions remain unaffected.
+pub fn parse_encryption_policy(raw: str) -> bitblood_proto.mse.EncryptionPolicy {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "required" || lower == "2" {
+        return bitblood_proto.mse.EncryptionPolicy.Required
+    }
+    if lower == "tolerated" || lower == "0" {
+        return bitblood_proto.mse.EncryptionPolicy.Tolerated
+    }
+    bitblood_proto.mse.EncryptionPolicy.Preferred
+}
 
 /// BEP 11 outbound PEX peer delta (`added` and `dropped`, each capped to `PEX_MAX_PEERS_PER_MSG`).
 @derive(Eq, Show)
@@ -72,37 +90,28 @@ priv fn contains_peer_addr(list: [bitblood_proto.wire.PeerAddr], target: bitbloo
     false
 }
 
-/// Encode a BEP 11 `ut_pex` payload supporting both `added` and `dropped` peer lists.
-/// Uses `bitblood_proto.wire.encode_pex` directly when `dropped` is empty.
+/// Encode a BEP 11 `ut_pex` payload supporting both `added` and `dropped` peer lists,
+/// delegating directly to `bitblood_proto.wire.encode_pex_data`.
 pub fn encode_pex_delta(
     added: [bitblood_proto.wire.PeerAddr],
     dropped: [bitblood_proto.wire.PeerAddr],
 ) -> Vec<u8> {
     let added_cap = std.num.min(added.len(), PEX_MAX_PEERS_PER_MSG)
     let dropped_cap = std.num.min(dropped.len(), PEX_MAX_PEERS_PER_MSG)
-    let a_slice = added[0..added_cap]
-    if dropped_cap == 0 {
-        return bitblood_proto.wire.encode_pex(a_slice)
+    let a_vec: Vec<bitblood_proto.wire.PeerAddr> = Vec.with_capacity(added_cap)
+    for i in 0..added_cap {
+        a_vec.push(added[i])
     }
-    let d_slice = dropped[0..dropped_cap]
-    let compact_added = bitblood_proto.wire.encode_compact_peers_v4(a_slice)
-    let flags = Vec.filled(added_cap, 0u8)
-    let compact_dropped = bitblood_proto.wire.encode_compact_peers_v4(d_slice)
-    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
-        bitblood_proto.bencode.DictEntry {
-            key: std.bytes.of_str("added"),
-            value: bitblood_proto.bencode.Value.from_bytes(move compact_added),
-        },
-        bitblood_proto.bencode.DictEntry {
-            key: std.bytes.of_str("added.f"),
-            value: bitblood_proto.bencode.Value.from_bytes(move flags),
-        },
-        bitblood_proto.bencode.DictEntry {
-            key: std.bytes.of_str("dropped"),
-            value: bitblood_proto.bencode.Value.from_bytes(move compact_dropped),
-        },
-    ]
-    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+    let d_vec: Vec<bitblood_proto.wire.PeerAddr> = Vec.with_capacity(dropped_cap)
+    for i in 0..dropped_cap {
+        d_vec.push(dropped[i])
+    }
+    let pex = bitblood_proto.wire.PexData {
+        added: move a_vec,
+        added_flags: Vec.filled(added_cap, 0u8),
+        dropped: move d_vec,
+    }
+    bitblood_proto.wire.encode_pex_data(pex)
 }
 
 /// Build an outbound BEP 11 PEX payload if allowed (non-private & PEX enabled) and non-empty.
@@ -181,8 +190,9 @@ pub fn run_outbound_peer(
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    // Send our BEP 3 handshake.
+    // Send our BEP 3/6/10 handshake (advertising BEP 6 Fast Extension support).
     let our_hs = bitblood_proto.wire.Handshake.new(info_hash, peer_id, enable_dht)
+    our_hs.set_fast_bit()
     try {
         std.sys.Net.send(fd, bitblood_proto.wire.encode_handshake(our_hs))?
     } catch {
@@ -274,6 +284,7 @@ pub fn run_inbound_peer(
     }
 
     let our_hs = bitblood_proto.wire.Handshake.new(remote_hs.info_hash, peer_id, enable_dht)
+    our_hs.set_fast_bit()
     try {
         std.sys.Net.send(fd, bitblood_proto.wire.encode_handshake(our_hs))?
     } catch {
@@ -294,7 +305,7 @@ priv fn run_peer_session(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     // 1. Register peer session & gather handshake metadata.
-    let init_info: Option<(u64, u16, Option<u64>, bool, Option<Vec<u8>>, u64)> =
+    let init_info: Option<(u64, u16, Option<u64>, bool, Option<Vec<u8>>, u64, u64, bitblood_proto.mse.EncryptionPolicy)> =
         std.sync.Shared.with_mutex(engine) { mut eng =>
             let .Some(idx) = eng.find_by_id(torrent_id) else {
                 return .None
@@ -307,12 +318,18 @@ priv fn run_peer_session(
             } else {
                 .None
             }
+            let have_cnt: u64 = if eng.torrents[idx].picker is .Some(p) {
+                p.have.have_count
+            } else {
+                0
+            }
             let bf: Option<Vec<u8>> = if eng.torrents[idx].picker is .Some(p) {
                 if p.have.have_count > 0 { .Some(p.have.bytes.clone()) } else { .None }
             } else {
                 .None
             }
             let pc: u64 = if eng.torrents[idx].meta is .Some(m) { m.piece_count() } else { 0 }
+            let enc_policy = parse_encryption_policy(eng.config.encryption)
             .Some((
                 sid,
                 eng.config.peer_port,
@@ -320,9 +337,11 @@ priv fn run_peer_session(
                 eng.config.pex_enabled && !eng.torrents[idx].is_private,
                 bf,
                 pc,
+                have_cnt,
+                enc_policy,
             ))
         }
-    let .Some((session_id, listen_port, meta_size_opt, allow_pex, bitfield_opt, piece_count)) = init_info else {
+    let .Some((session_id, listen_port, meta_size_opt, allow_pex, bitfield_opt, piece_count, initial_have_count, _enc_policy)) = init_info else {
         return
     }
 
@@ -330,8 +349,11 @@ priv fn run_peer_session(
     // Register cleanup defer BEFORE any initial socket sends so early send failures never leak PeerSessionInfo.
     let peer_bf = bitblood_proto.bitfield.Bitfield.new(piece_count)
     let received_bitfield = false
+    let pending_have_all = false
     let pending_bitfield: Option<Vec<u8>> = .None
     let pending_haves: Vec<u32> = []
+    let allowed_fast_pieces: Vec<u32> = []
+    let suggested_pieces: Vec<u32> = []
     let am_choking = true
     let peer_choking = true
     let am_interested = false
@@ -372,17 +394,29 @@ priv fn run_peer_session(
         let ext_msg = bitblood_proto.wire.Message.Extended { ext_id: 0u8, payload: move ext_payload }
         try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(ext_msg))? } catch { _ => return }
     }
-    if bitfield_opt is .Some(bf_bytes) {
+    if remote_hs.supports_fast() && piece_count > 0 && initial_have_count == piece_count {
+        try {
+            std.sys.Net.send(fd, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
+        } catch {
+            _ => return,
+        }
+    } else if remote_hs.supports_fast() && piece_count > 0 && initial_have_count == 0 {
+        try {
+            std.sys.Net.send(fd, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveNone))?
+        } catch {
+            _ => return,
+        }
+    } else if bitfield_opt is .Some(bf_bytes) {
         let bf_msg = bitblood_proto.wire.Message.Bitfield { bytes: move bf_bytes }
         try { std.sys.Net.send(fd, bitblood_proto.wire.encode_message(bf_msg))? } catch { _ => return }
     }
 
     while !is_stopped(stop) {
-        // A. Pump any already-buffered frames first.
+        // A. Pump any already-buffered frames first (BEP 3/5/6/10 via try_decode_frame_v2).
         let mut_err = false
         while true {
-            let dec_opt: Option<(bitblood_proto.wire.Message, u64)> = try {
-                bitblood_proto.wire.try_decode_frame(rx.view_of())?
+            let dec_opt: Option<(bitblood_proto.wire.WireMessage, u64)> = try {
+                bitblood_proto.wire.try_decode_frame_v2(rx.view_of())?
             } catch {
                 _ => {
                     mut_err = true
@@ -392,11 +426,79 @@ priv fn run_peer_session(
             if mut_err {
                 return
             }
-            let .Some((msg, consumed)) = dec_opt else {
+            let .Some((wmsg, consumed)) = dec_opt else {
                 break
             }
             rx.consume(consumed)
             idle_ticks = 0
+
+            let core_msg_opt: Option<bitblood_proto.wire.Message> = match move wmsg {
+                bitblood_proto.wire.WireMessage.Core { msg: cm } => .Some(move cm),
+                bitblood_proto.wire.WireMessage.Fast { msg: fmsg } => {
+                    match fmsg {
+                        bitblood_proto.wire.FastMessage.HaveAll => {
+                            if !received_bitfield {
+                                let cur_pc = std.sync.Shared.with_mutex(engine) { eng =>
+                                    if eng.find_by_id(torrent_id) is .Some(idx) {
+                                        if eng.torrents[idx].meta is .Some(m) { m.piece_count() } else { 0 }
+                                    } else {
+                                        0
+                                    }
+                                }
+                                if cur_pc == 0 {
+                                    pending_have_all = true
+                                    pending_bitfield = .None
+                                    pending_haves.clear()
+                                } else {
+                                    received_bitfield = true
+                                    if peer_bf.piece_count != cur_pc {
+                                        peer_bf = bitblood_proto.bitfield.Bitfield.new(cur_pc)
+                                    }
+                                    apply_have_all_no_double_count(engine, torrent_id, mut peer_bf, cur_pc)
+                                }
+                            }
+                        },
+                        bitblood_proto.wire.FastMessage.HaveNone => {
+                            if !received_bitfield {
+                                received_bitfield = true
+                                pending_have_all = false
+                                pending_bitfield = .None
+                                pending_haves.clear()
+                            }
+                        },
+                        bitblood_proto.wire.FastMessage.RejectRequest { index, begin, length } => {
+                            remove_inflight(mut inflight, index, begin)
+                            let rej_req = bitblood_proto.picker.BlockReq {
+                                piece: index,
+                                offset: begin,
+                                length: length,
+                            }
+                            std.sync.Shared.with_mutex(engine) { mut eng =>
+                                if eng.find_by_id(torrent_id) is .Some(idx) {
+                                    if std.mem.replace(mut eng.torrents[idx].picker, Option.None) is .Some(picker) {
+                                        picker.release_block(rej_req)
+                                        eng.torrents[idx].picker = .Some(move picker)
+                                    }
+                                }
+                            }
+                        },
+                        bitblood_proto.wire.FastMessage.SuggestPiece { piece } => {
+                            if suggested_pieces.len() < MAX_ALLOWED_FAST && !suggested_pieces.contains(piece) {
+                                suggested_pieces.push(piece)
+                            }
+                        },
+                        bitblood_proto.wire.FastMessage.AllowedFast { piece } => {
+                            if allowed_fast_pieces.len() < MAX_ALLOWED_FAST && !allowed_fast_pieces.contains(piece) {
+                                allowed_fast_pieces.push(piece)
+                            }
+                        },
+                    }
+                    .None
+                },
+            }
+            let .Some(msg) = move core_msg_opt else {
+                continue
+            }
 
             match msg {
                 bitblood_proto.wire.Message.KeepAlive => (),
@@ -870,9 +972,9 @@ priv fn run_peer_session(
             }
         }
 
-        // B. Apply any pre-metadata buffered Bitfield / Have once metadata becomes available
+        // B. Apply any pre-metadata buffered HaveAll / Bitfield / Have once metadata becomes available
         // (whether resolved by this peer or another peer!).
-        if peer_bf.piece_count == 0 || pending_bitfield.is_some() || pending_haves.len() > 0 {
+        if peer_bf.piece_count == 0 || pending_have_all || pending_bitfield.is_some() || pending_haves.len() > 0 {
             let cur_pc = std.sync.Shared.with_mutex(engine) { eng =>
                 if eng.find_by_id(torrent_id) is .Some(idx) {
                     if eng.torrents[idx].meta is .Some(m) { m.piece_count() } else { 0 }
@@ -883,6 +985,13 @@ priv fn run_peer_session(
             if cur_pc > 0 {
                 if peer_bf.piece_count != cur_pc {
                     peer_bf = bitblood_proto.bitfield.Bitfield.new(cur_pc)
+                }
+                if pending_have_all {
+                    pending_have_all = false
+                    if !received_bitfield {
+                        received_bitfield = true
+                        apply_have_all_no_double_count(engine, torrent_id, mut peer_bf, cur_pc)
+                    }
                 }
                 if std.mem.replace(mut pending_bitfield, Option.None) is .Some(raw_bf) {
                     if !received_bitfield {
@@ -1205,6 +1314,28 @@ priv fn run_peer_session(
         }
         if n == 0 {
             return // peer closed connection
+        }
+    }
+}
+
+/// Mark every piece `0..piece_count` as available from this peer (BEP 6 `HaveAll`),
+/// avoiding double-counting any pieces already marked in `peer_bf`.
+priv fn apply_have_all_no_double_count(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    torrent_id: i64,
+    mut peer_bf: bitblood_proto.bitfield.Bitfield,
+    piece_count: u64,
+) {
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        if eng.find_by_id(torrent_id) is .Some(idx) {
+            if std.mem.replace(mut eng.torrents[idx].picker, Option.None) is .Some(picker) {
+                for i in 0..piece_count {
+                    if peer_bf.set(i) {
+                        picker.on_peer_have(i.to_u32())
+                    }
+                }
+                eng.torrents[idx].picker = .Some(move picker)
+            }
         }
     }
 }

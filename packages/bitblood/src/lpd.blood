@@ -19,10 +19,6 @@ pub enum LpdError {
 }
 
 /// Parsed BEP 14 `BT-SEARCH * HTTP/1.1` announce packet.
-///
-/// INTEGRATION NOTE (`proto-net`): `format_lpd_announce` and `parse_lpd_packet` are kept
-/// self-contained here so `bitblood` compiles standalone before `proto-net`'s `lpd_proto.blood`
-/// merges. Once `bitblood_proto.lpd` is on `main`, these helpers can delegate directly to it.
 @derive(Eq, Show)
 pub struct LpdPacket {
     pub host: str,
@@ -50,7 +46,7 @@ pub fn LpdDiscovery.to_tuple(d: LpdDiscovery) -> ([u8; 20], [u8; 4], u16) {
     (d.info_hash, d.peer_ip, d.port)
 }
 
-/// Format a BEP 14 `BT-SEARCH * HTTP/1.1` packet.
+/// Format a BEP 14 `BT-SEARCH * HTTP/1.1` packet (delegating to `bitblood_proto.lpd.encode_lpd_announce`).
 /// Strips CR/LF characters from `host` and `cookie` to prevent header injection.
 pub fn format_lpd_announce(
     host: str,
@@ -58,115 +54,47 @@ pub fn format_lpd_announce(
     info_hash: [u8; 20],
     cookie: Option<str>,
 ) -> Vec<u8> {
-    let safe_host = sanitize_header_value(host)
-    let ih_hex = bitblood_proto.metainfo.hash_to_hex(info_hash)
-    let b = std.text.Builder.with_capacity(192)
-    b.push_str("BT-SEARCH * HTTP/1.1\r\n")
-    b.push_str("Host: ")
-    b.push_str(safe_host)
-    b.push_str("\r\n")
-    b.push_str("Port: ")
-    b.push_u64(port.to_u64())
-    b.push_str("\r\n")
-    b.push_str("Infohash: ")
-    b.push_str(ih_hex)
-    b.push_str("\r\n")
-    if cookie is .Some(c) {
-        let safe_cookie = sanitize_header_value(c)
-        if !safe_cookie.is_empty() {
-            b.push_str("cookie: ")
-            b.push_str(safe_cookie)
-            b.push_str("\r\n")
-        }
+    let raw_host = sanitize_header_value(host)
+    let safe_host = if std.text.trim(raw_host).is_empty() {
+        bitblood_proto.lpd.LPD_DEFAULT_HOST
+    } else {
+        raw_host
     }
-    b.push_str("\r\n")
-    b.into_bytes().into_vec()
+    let safe_cookie: Option<str> = if cookie is .Some(c) {
+        let sc = std.text.trim(sanitize_header_value(c))
+        if sc.is_empty() { .None } else { .Some(sc) }
+    } else {
+        .None
+    }
+    let msg = bitblood_proto.lpd.LpdAnnounce {
+        host: safe_host,
+        port: port,
+        info_hash: info_hash,
+        cookie: safe_cookie,
+    }
+    try {
+        bitblood_proto.lpd.encode_lpd_announce(msg)?
+    } catch {
+        _ => [],
+    }
 }
 
-/// Parse a BEP 14 `BT-SEARCH * HTTP/1.1` datagram.
+/// Parse a BEP 14 `BT-SEARCH * HTTP/1.1` datagram (delegating to `bitblood_proto.lpd.decode_lpd_announce`).
 /// Header names are matched case-insensitively (`Host`, `Port`, `Infohash`, `cookie`).
 pub fn parse_lpd_packet(raw: [u8]) -> LpdPacket fails { LpdError } {
     if raw.len() == 0 || raw.len() > LPD_MAX_PACKET_BYTES {
         fail LpdError.InvalidPacket
     }
-    let text = try {
-        std.text.from_utf8_slice(raw)?
+    let ann = try {
+        bitblood_proto.lpd.decode_lpd_announce(raw)?
     } catch {
         _ => fail LpdError.InvalidPacket,
     }
-
-    let lines = split_http_lines(text)
-    if lines.len() < 3 {
-        fail LpdError.InvalidPacket
-    }
-
-    // Request line MUST be `BT-SEARCH * HTTP/1.1`.
-    let req_line = std.text.trim(lines[0])
-    if req_line != "BT-SEARCH * HTTP/1.1" {
-        fail LpdError.InvalidPacket
-    }
-
-    let host_opt: Option<str> = .None
-    let port_opt: Option<u16> = .None
-    let ih_opt: Option<[u8; 20]> = .None
-    let cookie_opt: Option<str> = .None
-
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line.is_empty() {
-            break
-        }
-        let colon_opt: Option<u64> = try {
-            .Some(std.text.find(line, ":")?)
-        } catch {
-            _ => .None,
-        }
-        let .Some(colon_idx) = colon_opt else {
-            continue
-        }
-        let raw_name = slice_str(line, 0, colon_idx)
-        let raw_val = slice_str(line, colon_idx + 1, line.len())
-        let name = std.text.ascii_lower_str(std.text.trim(raw_name))
-        let val = std.text.trim(raw_val)
-
-        if name == "host" {
-            host_opt = .Some(val)
-        } else if name == "port" {
-            let p_opt: Option<u64> = try {
-                .Some(std.text.parse_u64(val)?)
-            } catch {
-                _ => .None,
-            }
-            if p_opt is .Some(p) {
-                if p > 0 && p <= 65535 {
-                    port_opt = .Some(p.to_u16())
-                } else {
-                    fail LpdError.InvalidPacket
-                }
-            } else {
-                fail LpdError.InvalidPacket
-            }
-        } else if name == "infohash" {
-            ih_opt = .Some(parse_hex_hash20(val)?)
-        } else if name == "cookie" {
-            if !val.is_empty() {
-                cookie_opt = .Some(val)
-            }
-        }
-    }
-
-    let .Some(port) = port_opt else {
-        fail LpdError.InvalidPacket
-    }
-    let .Some(info_hash) = ih_opt else {
-        fail LpdError.InvalidPacket
-    }
-    let host = host_opt ?? ""
     LpdPacket {
-        host: host,
-        port: port,
-        info_hash: info_hash,
-        cookie: cookie_opt,
+        host: ann.host,
+        port: ann.port,
+        info_hash: ann.info_hash,
+        cookie: ann.cookie,
     }
 }
 
@@ -400,54 +328,6 @@ priv fn sanitize_header_value(s: str) -> str {
         }
     }
     out.finish()
-}
-
-priv fn split_http_lines(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
-        if s.byte(i) == 10u8 { // '\n'
-            let end = if i > start && s.byte(i - 1) == 13u8 { i - 1 } else { i }
-            out.push(slice_str(s, start, end))
-            start = i + 1
-        }
-        i += 1
-    }
-    if start < s.len() {
-        let end = if s.len() > start && s.byte(s.len() - 1) == 13u8 { s.len() - 1 } else { s.len() }
-        out.push(slice_str(s, start, end))
-    }
-    out
-}
-
-priv fn slice_str(s: str, from: u64, to: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0 })
-    let i = from
-    while i < to && i < s.len() {
-        b.push_byte(s.byte(i))
-        i += 1
-    }
-    b.into_str_lossy()
-}
-
-priv fn parse_hex_hash20(hex_str: str) -> [u8; 20] fails { LpdError } {
-    if hex_str.len() != 40 {
-        fail LpdError.InvalidPacket
-    }
-    let decoded = try {
-        std.text.from_hex(hex_str)?
-    } catch {
-        _ => fail LpdError.InvalidPacket,
-    }
-    if decoded.len() != 20 {
-        fail LpdError.InvalidPacket
-    }
-    let out: [u8; 20] = [0u8; 20]
-    for i in 0..20 {
-        out[i] = decoded[i]
-    }
-    out
 }
 
 priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {

@@ -1,0 +1,875 @@
+namespace bitblood.p1_integration_tests
+
+/// Build a valid multi-file `.torrent` with `n_files` files, each `file_len` bytes,
+/// with `piece_length` byte pieces.
+priv fn make_multi_file_torrent(
+    name: str,
+    file_len: u64,
+    n_files: u64,
+    piece_length: u64,
+    seed_byte: u8,
+) -> (Vec<u8>, Vec<u8>) {
+    let total = file_len * n_files
+    let data: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..total {
+        data.push(((i % 251).to_u8() ^ seed_byte))
+    }
+    let pieces = std.bytes.Bytes.new()
+    let off: u64 = 0
+    while off < total {
+        let end = std.num.min(off + piece_length, total)
+        let digest = std.crypto.sha1(data[off..end])
+        pieces.push_bytes(digest)
+        off = end
+    }
+
+    let files_val: Vec<bitblood_proto.bencode.Value> = []
+    for fi in 0..n_files {
+        let f_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("length"),
+                value: bitblood_proto.bencode.Value.from_int(file_len.to_i64()),
+            },
+            bitblood_proto.bencode.DictEntry {
+                key: std.bytes.of_str("path"),
+                value: bitblood_proto.bencode.Value.from_list([
+                    bitblood_proto.bencode.Value.from_str("file_${fi}.bin"),
+                ]),
+            },
+        ]
+        files_val.push(bitblood_proto.bencode.Value.from_dict(move f_entries))
+    }
+
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list(move files_val),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces.into_vec()),
+        },
+    ]
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+        },
+    ]
+    let torrent_bytes = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+    (move torrent_bytes, move data)
+}
+
+priv fn make_single_file_torrent(
+    name: str,
+    payload: [u8],
+    piece_length: u64,
+) -> Vec<u8> {
+    let pieces = std.bytes.Bytes.new()
+    let off: u64 = 0
+    while off < payload.len() {
+        let end = std.num.min(off + piece_length, payload.len())
+        let digest = std.crypto.sha1(payload[off..end])
+        pieces.push_bytes(digest)
+        off = end
+    }
+    let info_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("length"),
+            value: bitblood_proto.bencode.Value.from_int(payload.len().to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("name"),
+            value: bitblood_proto.bencode.Value.from_str(name),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece length"),
+            value: bitblood_proto.bencode.Value.from_int(piece_length.to_i64()),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("pieces"),
+            value: bitblood_proto.bencode.Value.from_bytes(pieces.into_vec()),
+        },
+    ]
+    let root_entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("info"),
+            value: bitblood_proto.bencode.Value.from_dict(move info_entries),
+        },
+    ]
+    bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move root_entries))
+}
+
+priv fn read_exact_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64, timeout_ms: u64) -> bool
+needs { std.sys.Net, std.sys.Poll } {
+    let waited: u64 = 0
+    while buf.len() < want {
+        if waited >= timeout_ms {
+            return false
+        }
+        let ready = try { bitblood.tracker.wait_readable(fd, 50)? } catch { _ => return false }
+        if !ready {
+            waited += 50
+            continue
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, want - buf.len())? } catch { _ => return false }
+        if n == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_frame_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes, timeout_ms: u64) -> Option<bitblood_proto.wire.WireMessage>
+needs { std.sys.Net, std.sys.Poll } {
+    let waited: u64 = 0
+    while true {
+        let dec_opt: Option<(bitblood_proto.wire.WireMessage, u64)> = try {
+            bitblood_proto.wire.try_decode_frame_v2(buf.view_of())?
+        } catch {
+            _ => return .None,
+        }
+        if dec_opt is .Some((msg, consumed)) {
+            buf.consume(consumed)
+            return .Some(move msg)
+        }
+        if waited >= timeout_ms {
+            return .None
+        }
+        let ready = try { bitblood.tracker.wait_readable(fd, 50)? } catch { _ => return .None }
+        if !ready {
+            waited += 50
+            continue
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch { _ => return .None }
+        if n == 0 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn run_mock_bep6_peer(
+    listener: std.os.Fd,
+    ih: [u8; 20],
+    payload_copy: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let rx = std.bytes.Bytes.with_capacity(4096)
+        if !read_exact_fd(conn, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 3000) {
+            return false
+        }
+        let cli_hs = try {
+            bitblood_proto.wire.decode_handshake(rx.view_of()[0..bitblood_proto.wire.HANDSHAKE_LEN])?
+        } catch {
+            _ => return false,
+        }
+        rx.consume(bitblood_proto.wire.HANDSHAKE_LEN)
+        if cli_hs.info_hash != ih || !cli_hs.supports_fast() {
+            return false
+        }
+
+        let srv_hs = bitblood_proto.wire.Handshake.new(ih, [0x77u8; 20], false)
+        srv_hs.set_fast_bit()
+        std.sys.Net.send(conn, bitblood_proto.wire.encode_handshake(srv_hs))?
+
+        // Send BEP 6 HaveAll + SuggestPiece + AllowedFast + Unchoke (NO Bitfield!).
+        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
+        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.SuggestPiece { piece: 0u32 }))?
+        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.AllowedFast { piece: 0u32 }))?
+        std.sys.Net.send(conn, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))?
+
+        // Reject the very first Request with BEP 6 RejectRequest, then fulfill all subsequent Requests!
+        let rejected_once = false
+        let served_pieces: u64 = 0
+        let saw_have_count: u64 = 0
+        for _ in 0..40 {
+            let f_opt = read_frame_fd(conn, mut rx, 3000)
+            let .Some(wmsg) = move f_opt else { break }
+            if wmsg is bitblood_proto.wire.WireMessage.Core { msg } {
+                match msg {
+                    bitblood_proto.wire.Message.Request { piece, offset, length } => {
+                        if !rejected_once {
+                            rejected_once = true
+                            std.sys.Net.send(
+                                conn,
+                                bitblood_proto.wire.encode_fast_message(
+                                    bitblood_proto.wire.FastMessage.RejectRequest {
+                                        index: piece,
+                                        begin: offset,
+                                        length: length,
+                                    },
+                                ),
+                            )?
+                        } else {
+                            let start = piece.to_u64() * 16384 + offset.to_u64()
+                            let end = start + length.to_u64()
+                            let blk = payload_copy[start..end].to_vec()
+                            std.sys.Net.send(
+                                conn,
+                                bitblood_proto.wire.encode_message(
+                                    bitblood_proto.wire.Message.Piece {
+                                        piece: piece,
+                                        offset: offset,
+                                        data: move blk,
+                                    },
+                                ),
+                            )?
+                            served_pieces += 1
+                        }
+                    },
+                    bitblood_proto.wire.Message.Have { .. } => {
+                        saw_have_count += 1
+                        if saw_have_count >= 2 {
+                            break
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        rejected_once && served_pieces >= 2
+    } catch {
+        _ => false,
+    }
+}
+
+// ============================================================================
+// Test 1: RPC torrent-set -> PiecePicker + queue-move-* -> SQLite Reload
+// ============================================================================
+
+test "P1 integration: RPC torrent-set selective files/priorities/sequential/seed-limits & queue-move-* persist through PiecePicker and SQLite reload" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_int1_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let dl_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            download_queue_enabled: true,
+            download_queue_size: 1,
+            rpc_host_whitelist_enabled: false,
+            rpc_authentication_required: false,
+        }
+        let db_path = std.path.join(config_dir, "bitblood.db")
+        let eng = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+
+        // 3 files x 32 KiB each = 96 KiB across 6 pieces (16 KiB/piece):
+        // file 0 -> pieces 0,1; file 1 -> pieces 2,3; file 2 -> pieces 4,5.
+        let (t1_raw, _) = make_multi_file_torrent("album_a", 32768, 3, 16384, 0x11u8)
+        let (t2_raw, _) = make_multi_file_torrent("album_b", 32768, 2, 16384, 0x22u8)
+        let (t3_raw, _) = make_multi_file_torrent("album_c", 32768, 2, 16384, 0x33u8)
+
+        let r1 = eng.add_torrent_bytes(t1_raw, .None, false, ["music"])?
+        let r2 = eng.add_torrent_bytes(t2_raw, .None, false, [])?
+        let r3 = eng.add_torrent_bytes(t3_raw, .None, false, [])?
+
+        // With download_queue_size = 1: r1 is STATUS_DOWNLOAD, r2 & r3 are STATUS_DOWNLOAD_WAIT.
+        assert eng.torrents[eng.find_by_id(r1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(r2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        assert eng.torrents[eng.find_by_id(r3.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // 1. Call RPC torrent-set on r1: mark file 2 unwanted, file 1 high, file 0 low,
+        //    enable sequential download, and set per-torrent seed ratio & idle limits.
+        let set_resp = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-set",
+                std.json.decode<std.json.Value>(
+                    "{\"ids\":[${r1.id}],\"files-unwanted\":[2],\"priority-high\":[1],\"priority-low\":[0],\"sequential-download\":true,\"seedRatioLimit\":1.75,\"seedRatioMode\":1,\"seedIdleLimit\":45,\"seedIdleMode\":1}",
+                )?,
+                .None,
+            ),
+        )?
+        assert set_resp.get("result")?.as_str() == .Some("success")
+
+        // Verify PiecePicker & TorrentState were directly updated (not just a sidecar file).
+        std.sync.Shared.with_mutex(shared) { e =>
+            let idx = e.find_by_id(r1.id) ?? 0
+            assert e.torrents[idx].sequential_download == true
+            assert e.torrents[idx].seed_ratio_mode == 1
+            assert e.torrents[idx].seed_ratio_limit_x100 == 175
+            assert e.torrents[idx].seed_idle_mode == 1
+            assert e.torrents[idx].seed_idle_limit == 45
+            assert e.torrents[idx].file_wanted == [true, true, false]
+            assert e.torrents[idx].file_priorities == [-1i8, 1i8, 0i8]
+            let .Some(picker) = e.torrents[idx].picker else {
+                assert false
+                return
+            }
+            assert picker.sequential == true
+            assert picker.is_piece_wanted(0) == true
+            assert picker.is_piece_wanted(1) == true
+            assert picker.is_piece_wanted(2) == true
+            assert picker.is_piece_wanted(3) == true
+            assert picker.is_piece_wanted(4) == false
+            assert picker.is_piece_wanted(5) == false
+            assert picker.piece_priority(0) == bitblood_proto.picker.PRIORITY_LOW
+            assert picker.piece_priority(2) == bitblood_proto.picker.PRIORITY_HIGH
+            // With all pieces available at a peer, sequential + high priority picks piece 2 first!
+            let full_bf = bitblood_proto.bitfield.Bitfield.new(6)
+            for pi in 0..6 { let _ = full_bf.set(pi) }
+            assert picker.pick(full_bf) == .Some(2u32)
+        }
+
+        // Verify RPC torrent-get reads directly from TorrentState/TorrentSnapshot.
+        let get_resp = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${r1.id}]}")?,
+                .None,
+            ),
+        )?
+        let tv = get_resp.get("arguments")?.get("torrents")?.at(0)?
+        assert tv.get("wanted")?.at(0)?.as_i64() == .Some(1)
+        assert tv.get("wanted")?.at(1)?.as_i64() == .Some(1)
+        assert tv.get("wanted")?.at(2)?.as_i64() == .Some(0)
+        assert tv.get("priorities")?.at(0)?.as_i64() == .Some(-1)
+        assert tv.get("priorities")?.at(1)?.as_i64() == .Some(1)
+        assert tv.get("priorities")?.at(2)?.as_i64() == .Some(0)
+        assert tv.get("sequential-download")?.as_bool() == .Some(true)
+        assert tv.get("seedRatioMode")?.as_i64() == .Some(1)
+        assert tv.get("seedIdleMode")?.as_i64() == .Some(1)
+        assert tv.get("seedIdleLimit")?.as_u64() == .Some(45)
+
+        // 2. Call RPC queue-move-top on r3 -> r3 must immediately promote to STATUS_DOWNLOAD
+        //    and r1 must demote to STATUS_DOWNLOAD_WAIT!
+        let qm_resp = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "queue-move-top",
+                std.json.decode<std.json.Value>("{\"ids\":[${r3.id}]}")?,
+                .None,
+            ),
+        )?
+        assert qm_resp.get("result")?.as_str() == .Some("success")
+
+        std.sync.Shared.with_mutex(shared) { e =>
+            let i1 = e.find_by_id(r1.id) ?? 0
+            let i3 = e.find_by_id(r3.id) ?? 0
+            assert e.torrents[i3].queue_position == 0
+            assert e.torrents[i3].status == bitblood.engine.STATUS_DOWNLOAD
+            assert e.torrents[i1].queue_position == 1
+            assert e.torrents[i1].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        }
+
+        // 3. Reload a fresh EngineState from SQLite and verify everything persisted cleanly!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 3
+        let j1 = eng2.find_by_id(r1.id) ?? 99
+        let j3 = eng2.find_by_id(r3.id) ?? 99
+        assert j1 < 3 && j3 < 3
+        assert eng2.torrents[j3].queue_position == 0
+        assert eng2.torrents[j3].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng2.torrents[j1].queue_position == 1
+        assert eng2.torrents[j1].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+        assert eng2.torrents[j1].sequential_download == true
+        assert eng2.torrents[j1].file_wanted == [true, true, false]
+        assert eng2.torrents[j1].file_priorities == [-1i8, 1i8, 0i8]
+        assert eng2.torrents[j1].seed_ratio_mode == 1
+        assert eng2.torrents[j1].seed_ratio_limit_x100 == 175
+        assert eng2.torrents[j1].seed_idle_mode == 1
+        assert eng2.torrents[j1].seed_idle_limit == 45
+        if eng2.torrents[j1].picker is .Some(p2) {
+            assert p2.sequential == true
+            assert p2.is_piece_wanted(4) == false
+            assert p2.piece_priority(2) == bitblood_proto.picker.PRIORITY_HIGH
+        } else {
+            assert false
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: DaemonConfig -> EngineState & session-set alt-speed -> /metrics + /events + queue sync
+// ============================================================================
+
+test "P1 integration: DaemonConfig init & session-set sync alt-speed (manual + schedule), seed-idle, download-queue-size to EngineState, /metrics, and /events" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_int2_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let dl_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            alt_speed_enabled: true,
+            alt_speed_down: 42,
+            alt_speed_up: 21,
+            seed_idle_limited: true,
+            seed_idle_limit: 55,
+            download_queue_enabled: true,
+            download_queue_size: 1,
+        }
+        let db_path = std.path.join(config_dir, "bitblood.db")
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+
+        // Verify EngineState.new initialized alt_speed and seed_idle from DaemonConfig.
+        assert eng.alt_speed_active == true
+        assert eng.alt_speed.enabled == true
+        assert eng.alt_speed.down_kbps == 42
+        assert eng.alt_speed.up_kbps == 21
+        assert eng.seed_idle_limited == true
+        assert eng.seed_idle_limit == 55
+
+        let (t1, _) = make_multi_file_torrent("q_one", 16384, 1, 16384, 0x41u8)
+        let (t2, _) = make_multi_file_torrent("q_two", 16384, 1, 16384, 0x42u8)
+        let r1 = eng.add_torrent_bytes(t1, .None, false, [])?
+        let r2 = eng.add_torrent_bytes(t2, .None, false, [])?
+        assert eng.torrents[eng.find_by_id(r1.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        assert eng.torrents[eng.find_by_id(r2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD_WAIT
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Initial /metrics and /events snapshot reflect alt_speed_active == true.
+        assert bitblood.rpc.render_prometheus_metrics(shared).contains("bitblood_alt_speed_enabled 1\n")
+        assert bitblood.rpc.build_events_snapshot_json(shared).contains("\"alt-speed-enabled\":true")
+
+        // Switch off manual alt-speed BUT enable an always-on schedule window (begin==end, day=127):
+        // eng.alt_speed_active MUST stay true via schedule window, and /metrics + /events reflect it!
+        let s1 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>(
+                    "{\"alt-speed-enabled\":false,\"alt-speed-time-enabled\":true,\"alt-speed-time-begin\":0,\"alt-speed-time-end\":0,\"alt-speed-time-day\":127,\"idle-seeding-limit\":99,\"idle-seeding-limit-enabled\":false,\"download-queue-size\":2}",
+                )?,
+                .None,
+            ),
+        )?
+        assert s1.get("result")?.as_str() == .Some("success")
+
+        std.sync.Shared.with_mutex(shared) { e =>
+            assert e.alt_speed_active == true
+            assert e.seed_idle_limit == 99
+            assert e.seed_idle_limited == false
+            // Raising download-queue-size to 2 immediately promoted r2 to STATUS_DOWNLOAD!
+            assert e.torrents[e.find_by_id(r2.id) ?? 0].status == bitblood.engine.STATUS_DOWNLOAD
+        }
+        assert bitblood.rpc.render_prometheus_metrics(shared).contains("bitblood_alt_speed_enabled 1\n")
+        assert bitblood.rpc.build_events_snapshot_json(shared).contains("\"alt-speed-enabled\":true")
+
+        // Disable schedule window -> alt_speed_active flips to false immediately everywhere!
+        let s2 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "session-set",
+                std.json.decode<std.json.Value>("{\"alt-speed-time-enabled\":false}")?,
+                .None,
+            ),
+        )?
+        assert s2.get("result")?.as_str() == .Some("success")
+
+        std.sync.Shared.with_mutex(shared) { e =>
+            assert e.alt_speed_active == false
+        }
+        assert bitblood.rpc.render_prometheus_metrics(shared).contains("bitblood_alt_speed_enabled 0\n")
+        assert bitblood.rpc.build_events_snapshot_json(shared).contains("\"alt-speed-enabled\":false")
+    }
+}
+
+// ============================================================================
+// Test 3: Live TCP BEP 6 Fast Extension (HaveAll / AllowedFast / SuggestPiece / RejectRequest)
+//         + EncryptionPolicy parsing + wire.encode_pex_data delegation
+// ============================================================================
+
+test "P1 integration: live TCP BEP 6 Fast Extension HaveAll/RejectRequest, EncryptionPolicy, and PEX codec delegation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. EncryptionPolicy parsing and delegated PEX codec verification.
+        assert bitblood.peer.parse_encryption_policy("required") == bitblood_proto.mse.EncryptionPolicy.Required
+        assert bitblood.peer.parse_encryption_policy("2") == bitblood_proto.mse.EncryptionPolicy.Required
+        assert bitblood.peer.parse_encryption_policy("preferred") == bitblood_proto.mse.EncryptionPolicy.Preferred
+        assert bitblood.peer.parse_encryption_policy("1") == bitblood_proto.mse.EncryptionPolicy.Preferred
+        assert bitblood.peer.parse_encryption_policy("tolerated") == bitblood_proto.mse.EncryptionPolicy.Tolerated
+        assert bitblood.peer.parse_encryption_policy("0") == bitblood_proto.mse.EncryptionPolicy.Tolerated
+
+        let p_a = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 1u8], port: 51413u16 }
+        let p_d = bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, 2u8], port: 6881u16 }
+        let pex_raw = bitblood.peer.encode_pex_delta([p_a], [p_d])
+        let pex_dec = bitblood_proto.wire.decode_pex_data(pex_raw)?
+        assert pex_dec.added == [p_a]
+        assert pex_dec.dropped == [p_d]
+
+        // 2. Live TCP peer session verifying BEP 6 handshake bit, HaveAll, SuggestPiece,
+        //    AllowedFast, RejectRequest recovery, and verified download completion!
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_bep6_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let dl_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let payload: Vec<u8> = Vec.with_capacity(32768)
+        for i in 0..32768 {
+            payload.push(((i * 7 + 13) % 251).to_u8())
+        }
+        let torrent_raw = make_single_file_torrent("fast_ext_test.bin", payload, 16384)
+        let meta = bitblood_proto.metainfo.parse_torrent(torrent_raw)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            speed_limit_up_enabled: false,
+            speed_limit_down_enabled: false,
+        }
+        let db_path = std.path.join(config_dir, "bitblood.db")
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let added = eng.add_torrent_bytes(torrent_raw, .None, false, [])?
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ih = meta.info_hash
+        let payload_copy = payload.clone()
+
+        scope {
+            let mock_peer = fork {
+                run_mock_bep6_peer(listener, ih, payload_copy)
+            }
+
+            let cli_task = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                bitblood.peer.run_outbound_peer(
+                    e,
+                    added.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: port },
+                    st,
+                )
+            }
+
+            // Wait up to 4s for torrent to finish & finalize after RejectRequest recovery.
+            let done = false
+            for _ in 0..80 {
+                done = std.sync.Shared.with_mutex(shared) { e =>
+                    let idx = e.find_by_id(added.id) ?? 0
+                    e.torrents[idx].finalized && e.completed_events.len() == 1
+                }
+                if done { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move cli_task)
+            let peer_res = std.tasks.Task.join(move mock_peer)
+            assert peer_res == .Ok(true)
+            assert done
+        }
+
+        // Verify completed file bytes match exactly.
+        let disk_bytes = std.sys.Fs.read(std.path.join(dl_dir, "fast_ext_test.bin"))?
+        assert disk_bytes == payload
+    }
+}
+
+// ============================================================================
+// Test 4: Completion event -> hooks dispatch, RSS match enqueueing + confinement,
+//         and RPC port-test via PortMapper
+// ============================================================================
+
+priv layer WebhookCaptureApp(
+    captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    torrent_bytes: Vec<u8>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/webhook", 1u32)?
+        b.add(http.Method.Get, "/item.torrent", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1u32 {
+            let body = std.text.from_utf8_lossy(req.body_bytes())
+            std.sync.Shared.with_mutex(captured) { mut list =>
+                list.push(body)
+            }
+            return http.Response.text(200u16, "{\"ok\":true}")
+        }
+        if req.route_id() == 2u32 {
+            return http.Response.bytes(200u16, torrent_bytes.clone())
+                .with_header("Content-Type", "application/x-bittorrent")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+test "P1 integration: completion hook/webhook dispatch, RSS match enqueueing with confinement, and NAT PortMapper port-test" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_p1_int4_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let dl_dir = tmp.join("completed")?
+        let sub_dl_dir = tmp.join("completed/tv")?
+        let inc_dir = tmp.join("incomplete")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(sub_dl_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let hook_out = tmp.join("hook_out.txt")?
+        let hook_script = tmp.join("on_done.sh")?
+        let script_body = "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$$TR_TORRENT_NAME\" \"$$TR_TORRENT_HASH\" \"$$TR_TORRENT_LABELS\" > \"${hook_out}\"\n"
+        std.sys.Fs.write(hook_script, std.bytes.of_str(script_body))?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, hook_script)
+        let chmod_res = std.sys.Process.run_status(chmod_cmd)?
+        assert chmod_res.status == std.sys.Exit.Code { code: 0u8 }
+
+        let rss_torrent_raw = make_single_file_torrent("rss_http_item.bin", [0x5Au8; 16384], 16384)
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let http_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move http_listener)
+        let http_port = std.sys.Net.local_port(http_listener)?
+        let http_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move http_stop)
+
+        // Bind a local TCP peer listener + mock NAT-PMP UDP server for RPC port-test via PortMapper!
+        let peer_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move peer_listener)
+        let peer_port = std.sys.Net.local_port(peer_listener)?
+
+        let nat_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move nat_sock)
+        let nat_port = std.sys.Net.local_port(nat_sock)?
+        let nat_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move nat_stop)
+
+        scope {
+            let web_task = fork {
+                let cap = captured.share()
+                defer std.sync.Shared.release_mutex(move cap)
+                let st = http_stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let tb = rss_torrent_raw.clone()
+                provide { WebhookCaptureApp(cap, tb) } {
+                    try {
+                        http.serve_on(http_listener, http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }) { _ms =>
+                            let s = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if s { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            let nat_task = fork {
+                let st = nat_stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                while !(std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                    let ready = try { bitblood.tracker.wait_readable(nat_sock, 50)? } catch { _ => false }
+                    if !ready { continue }
+                    let buf = std.bytes.Bytes.with_capacity(64)
+                    let di_opt: Option<std.sys.DatagramInfo> = try {
+                        .Some(std.sys.Net.recv_from(nat_sock, mut buf, 64)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(di) = di_opt else { continue }
+                    let req_b = buf.view_of()
+                    if req_b.len() >= 2 && req_b[0] == 0u8 && req_b[1] == 0u8 {
+                        // External address reply: 127.0.0.1
+                        let rep: [u8; 12] = [0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 127u8, 0u8, 0u8, 1u8]
+                        let _ = try std.sys.Net.send_to(nat_sock, di.addr, rep)
+                    } else if req_b.len() >= 12 && req_b[0] == 0u8 && (req_b[1] == 1u8 || req_b[1] == 2u8) {
+                        let op_rep = req_b[1] | 0x80u8
+                        let rep: [u8; 16] = [
+                            0u8, op_rep, 0u8, 0u8,
+                            0u8, 0u8, 0u8, 10u8,
+                            req_b[4], req_b[5],
+                            req_b[4], req_b[5],
+                            req_b[8], req_b[9], req_b[10], req_b[11],
+                        ]
+                        let _ = try std.sys.Net.send_to(nat_sock, di.addr, rep)
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(http_stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                std.sync.Shared.with(nat_stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move web_task)
+                let _ = std.tasks.Task.join(move nat_task)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let cfg = bitblood.config.DaemonConfig {
+                config_dir: config_dir.clone(),
+                download_dir: dl_dir.clone(),
+                incomplete_dir: inc_dir.clone(),
+                peer_port: peer_port,
+                port_forwarding_enabled: true,
+                script_torrent_done_enabled: true,
+                script_torrent_done_filename: hook_script.clone(),
+                webhook_url: "http://127.0.0.1:${http_port}/webhook",
+            }
+            let db_path = std.path.join(config_dir, "bitblood.db")
+            let eng = bitblood.engine.EngineState.new(cfg, db_path)
+
+            // Map peer_port via PortMapper against mock NAT-PMP server and attach to EngineState.
+            let mapper = bitblood.nat.PortMapper.with_natpmp(std.sys.SocketAddr.localhost(nat_port), 1000)
+            let _ = mapper.map_port_both(peer_port, peer_port, 3600u32)?
+            eng.nat_mapper = move mapper
+
+            // Add a torrent and queue a completion event.
+            let done_t = make_single_file_torrent("finished_release", [0x11u8; 16384], 16384)
+            let done_r = eng.add_torrent_bytes(done_t, .None, true, ["movies", "4k"])?
+            let done_idx = eng.find_by_id(done_r.id) ?? 0
+            eng.record_completed_event(done_idx, 1735600000)
+
+            let shared = std.sync.Shared.new_mutex(move eng)
+            defer std.sync.Shared.release_mutex(move shared)
+
+            // 1. Dispatch pending completion hooks (script + webhook).
+            let hook_results = bitblood.daemon.dispatch_pending_completion_hooks(shared)
+            assert hook_results.len() == 1
+            if hook_results[0].script_result is .Some(sr) {
+                assert sr.ok
+            } else {
+                assert false
+            }
+            if hook_results[0].webhook_result is .Some(wr) {
+                assert wr.ok
+                assert wr.http_status == .Some(200u16)
+            } else {
+                assert false
+            }
+            std.sync.Shared.with_mutex(shared) { e =>
+                assert e.completed_events.len() == 0
+            }
+            let hook_txt = std.sys.Fs.read_text(hook_out)?
+            assert hook_txt.contains("finished_release|${done_r.hash_string}|movies,4k")
+            let webhook_bodies = std.sync.Shared.with_mutex(captured) { l => l.clone() }
+            assert webhook_bodies.len() == 1
+            assert webhook_bodies[0].contains("\"event\":\"torrent.completed\"")
+            assert webhook_bodies[0].contains(done_r.hash_string)
+
+            // 2. Process RSS matches: magnet (confined dir + label + paused), HTTP .torrent, and rejected unconfined dir!
+            let matches: Vec<bitblood.rss.RssMatch> = [
+                bitblood.rss.RssMatch {
+                    feed_id: "f1",
+                    feed_name: "Feed 1",
+                    rule_id: "r1",
+                    rule_name: "TV Rule",
+                    item: bitblood.rss.RssItem {
+                        guid: "g1",
+                        title: "Show S01E01",
+                        torrent_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Show.S01E01",
+                    },
+                    download_dir: sub_dl_dir.clone(),
+                    label: "tv",
+                    paused: true,
+                },
+                bitblood.rss.RssMatch {
+                    feed_id: "f1",
+                    feed_name: "Feed 1",
+                    rule_id: "r2",
+                    rule_name: "HTTP Rule",
+                    item: bitblood.rss.RssItem {
+                        guid: "g2",
+                        title: "HTTP Release",
+                        torrent_url: "http://127.0.0.1:${http_port}/item.torrent",
+                    },
+                    download_dir: "",
+                    label: "rss",
+                    paused: false,
+                },
+                bitblood.rss.RssMatch {
+                    feed_id: "f1",
+                    feed_name: "Feed 1",
+                    rule_id: "r3",
+                    rule_name: "Escape Attempt",
+                    item: bitblood.rss.RssItem {
+                        guid: "g3",
+                        title: "Evil Escape",
+                        torrent_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=Evil",
+                    },
+                    download_dir: "/etc/bitblood_escape",
+                    label: "evil",
+                    paused: false,
+                },
+            ]
+            let rss_added = bitblood.daemon.process_rss_matches(shared, matches)
+            assert rss_added == 2
+            std.sync.Shared.with_mutex(shared) { e =>
+                let mag_idx = e.find_by_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                assert mag_idx.is_some()
+                if mag_idx is .Some(mi) {
+                    assert e.torrents[mi].labels == ["tv"]
+                    assert e.torrents[mi].status == bitblood.engine.STATUS_STOPPED
+                }
+                assert e.find_by_hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").is_none()
+                assert e.torrents.len() == 3 // finished_release + magnet + http torrent
+            }
+
+            // 3. RPC port-test exercises PortMapper.port_is_open against mock NAT-PMP + listening socket!
+            let pt_resp = std.json.decode<std.json.Value>(
+                bitblood.rpc.dispatch_rpc(shared, "port-test", std.json.Value.Null, .None),
+            )?
+            assert pt_resp.get("result")?.as_str() == .Some("success")
+            assert pt_resp.get("arguments")?.get("port-is-open")?.as_bool() == .Some(true)
+        }
+    }
+}

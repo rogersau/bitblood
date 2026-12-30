@@ -913,7 +913,7 @@ priv fn peer_to_sockaddr(p: bitblood_proto.wire.PeerAddr) -> std.sys.SocketAddr 
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(p.ip), p.port)
 }
 
-priv fn peer6_to_sockaddr(p: bitblood_proto.dht.PeerAddr6) -> std.sys.SocketAddr {
+priv fn peer6_to_sockaddr(p: bitblood_proto.wire.PeerAddr6) -> std.sys.SocketAddr {
     std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(p.ip), p.port)
 }
 
@@ -927,9 +927,9 @@ priv fn sockaddr_to_peer(a: std.sys.SocketAddr) -> Option<bitblood_proto.wire.Pe
     }
 }
 
-priv fn sockaddr_to_peer6(a: std.sys.SocketAddr) -> Option<bitblood_proto.dht.PeerAddr6> {
+priv fn sockaddr_to_peer6(a: std.sys.SocketAddr) -> Option<bitblood_proto.wire.PeerAddr6> {
     match a.ip() {
-        std.sys.IpAddr.V6(v6) => .Some(bitblood_proto.dht.PeerAddr6 {
+        std.sys.IpAddr.V6(v6) => .Some(bitblood_proto.wire.PeerAddr6 {
             ip: v6.octets(),
             port: a.port(),
         }),
