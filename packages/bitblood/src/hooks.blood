@@ -1,0 +1,458 @@
+namespace bitblood.hooks
+
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 30000
+pub const MAX_HOOK_TIMEOUT_MS: u64 = 3600000
+pub const MAX_HOOK_OUTPUT_BYTES: u64 = 4096
+pub const MAX_WEBHOOK_RESPONSE_BYTES: u64 = 65536
+pub const TR_APP_VERSION_VALUE: str = "4.0.6 (BitBlood 0.1.0)"
+
+/// Event payload emitted when a torrent finishes downloading and verifying.
+@derive(Eq, Show)
+pub struct CompletedTorrentEvent {
+    pub id: i64,
+    pub name: str,
+    pub download_dir: str,
+    pub info_hash_hex: str,
+    pub labels: Vec<str>,
+    pub total_size: u64,
+    pub completed_at_unix: i64,
+}
+
+/// Outcome of executing a completion script or delivering a completion webhook.
+@derive(Eq, Show)
+pub struct HookResult {
+    pub ok: bool,
+    pub exit_code: Option<i32> = .None,
+    pub http_status: Option<u16> = .None,
+    pub timed_out: bool = false,
+    pub stdout_summary: str = "",
+    pub stderr_summary: str = "",
+    pub error: str = "",
+}
+
+/// Combined outcome returned by `dispatch_completion_hooks`.
+@derive(Eq, Show)
+pub struct DispatchResult {
+    pub script_result: Option<HookResult> = .None,
+    pub webhook_result: Option<HookResult> = .None,
+}
+
+/// Validate that `script_path` is a safe, absolute, non-symlink, regular executable file.
+/// Returns the validated path on success or a human-readable rejection reason on error.
+pub fn validate_script_path(script_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if script_path.is_empty() {
+        return .Err("script path is empty")
+    }
+    for i in 0..script_path.len() {
+        let b = script_path.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            return .Err("script path contains forbidden control characters")
+        }
+    }
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, script_path) {
+        return .Err("script path must be an absolute path")
+    }
+    if has_parent_traversal_segment(script_path) {
+        return .Err("script path must not contain '..' segments")
+    }
+
+    // Check the target entry itself with lstat (does not follow symlinks).
+    let st_res = try std.sys.Fs.lstat(script_path)
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => return .Err("script path is not accessible: ${err}"),
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("script path must not be a symlink")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("script path must be a regular file")
+    }
+    // On POSIX hosts `st.mode` is non-zero; require at least one execute bit and forbid setuid/setgid.
+    if st.mode != 0u16 {
+        if (st.mode & 0o6000u16) != 0u16 {
+            return .Err("script path must not have setuid/setgid bits")
+        }
+        if (st.mode & 0o111u16) == 0u16 {
+            return .Err("script path is not executable")
+        }
+    }
+
+    // Also verify the immediate parent directory is not a symlink.
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(script_path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() {
+            let pst_res = try std.sys.Fs.lstat(parent_dir)
+            match pst_res {
+                .Ok(pst) => {
+                    if pst.kind == std.sys.FileKind.Symlink {
+                        return .Err("script parent directory must not be a symlink")
+                    }
+                    if pst.kind != std.sys.FileKind.Dir {
+                        return .Err("script parent path is not a directory")
+                    }
+                }
+                .Err(err) => return .Err("script parent directory is not accessible: ${err}"),
+            }
+        }
+    }
+
+    .Ok(std.path.normalize(script_path))
+}
+
+/// Build the child process environment inheriting the daemon environment plus
+/// Transmission-standard `TR_*` completion variables.
+pub fn build_script_env(ev: CompletedTorrentEvent) -> Vec<str> needs { std.sys.Env, std.sys.Clock } {
+    let entries: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for i in 0..inherited.len() {
+        let (k, v) = inherited[i]
+        if k.is_empty() || contains_byte(k, '=') || contains_byte(k, 0u8) || contains_byte(v, 0u8) {
+            continue
+        }
+        if k.starts_with("BLOOD_PROFILE_") || is_managed_tr_env_key(k) {
+            continue
+        }
+        entries.push("${k}=${v}")
+    }
+
+    let localtime_str = format_tr_localtime(ev.completed_at_unix)
+    let labels_joined = join_labels(ev.labels)
+
+    entries.push("TR_APP_VERSION=${sanitize_env_value(TR_APP_VERSION_VALUE)}")
+    entries.push("TR_TIME_LOCALTIME=${sanitize_env_value(localtime_str)}")
+    entries.push("TR_TORRENT_ID=${ev.id}")
+    entries.push("TR_TORRENT_NAME=${sanitize_env_value(ev.name)}")
+    entries.push("TR_TORRENT_DIR=${sanitize_env_value(ev.download_dir)}")
+    entries.push("TR_TORRENT_HASH=${sanitize_env_value(ev.info_hash_hex)}")
+    entries.push("TR_TORRENT_LABELS=${sanitize_env_value(labels_joined)}")
+    entries.push("TR_TORRENT_BYTES_COMPLETED=${ev.total_size}")
+    entries
+}
+
+/// Execute a torrent-completion script directly via `std.sys.Process` (no shell interpolation),
+/// passing Transmission-standard `TR_*` environment variables and enforcing a bounded timeout.
+pub fn run_torrent_done_script(
+    script_path: str,
+    ev: CompletedTorrentEvent,
+    timeout_ms: u64,
+) -> HookResult
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let validated_path = match validate_script_path(script_path) {
+        .Ok(p) => p,
+        .Err(reason) => return HookResult { ok: false, error: reason },
+    }
+
+    let eff_ms = effective_timeout_ms(timeout_ms)
+    let cmd = std.sys.command(validated_path)
+    cmd.env = .Some(build_script_env(ev))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, eff_ms * 1000000)
+
+    let run_res = try std.sys.Process.run_status(cmd)
+    match run_res {
+        .Ok(out) => {
+            let stdout_sum = truncate_summary(out.stdout, MAX_HOOK_OUTPUT_BYTES)
+            let stderr_sum = truncate_summary(out.stderr, MAX_HOOK_OUTPUT_BYTES)
+            if out.timed_out {
+                return HookResult {
+                    ok: false,
+                    timed_out: true,
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: "script timed out after ${eff_ms}ms",
+                }
+            }
+            match out.status {
+                std.sys.Exit.Code { code } => HookResult {
+                    ok: code == 0u8,
+                    exit_code: .Some(code.to_i32()),
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: if code == 0u8 { "" } else { "script exited with code ${code}" },
+                },
+                std.sys.Exit.Signal { number } => HookResult {
+                    ok: false,
+                    exit_code: .Some(-(number.to_i32())),
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: "script terminated by signal ${number}",
+                },
+                std.sys.Exit.Unknown => HookResult {
+                    ok: false,
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: "script exited with unknown status",
+                },
+            }
+        }
+        .Err(io_err) => {
+            if io_err.kind == std.sys.IoKind.TimedOut {
+                HookResult {
+                    ok: false,
+                    timed_out: true,
+                    error: "script timed out after ${eff_ms}ms",
+                }
+            } else {
+                HookResult {
+                    ok: false,
+                    error: "failed to execute script: ${io_err}",
+                }
+            }
+        }
+    }
+}
+
+/// Serialize a `CompletedTorrentEvent` into the canonical JSON webhook payload.
+pub fn encode_completion_webhook_json(ev: CompletedTorrentEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    out.push_str("\"event\":\"torrent.completed\",")
+    out.push_str("\"id\":${ev.id},")
+    out.push_str("\"name\":${std.json.encode(ev.name)},")
+    out.push_str("\"downloadDir\":${std.json.encode(ev.download_dir)},")
+    out.push_str("\"infoHash\":${std.json.encode(ev.info_hash_hex)},")
+    out.push_str("\"labels\":${std.json.encode(ev.labels)},")
+    out.push_str("\"totalSize\":${ev.total_size},")
+    out.push_str("\"completedAt\":${ev.completed_at_unix}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// Validate that `url` uses `http://` or `https://`, has a non-empty host, and has no whitespace/controls.
+pub fn validate_http_url(url: str) -> Result<str, str> {
+    if url.is_empty() {
+        return .Err("webhook URL is empty")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err("webhook URL contains whitespace or control characters")
+        }
+    }
+    let rest_start: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else {
+        return .Err("webhook URL must start with http:// or https://")
+    }
+    if rest_start >= url.len() {
+        return .Err("webhook URL is missing host")
+    }
+    let host_end = url.len()
+    for i in rest_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= rest_start {
+        return .Err("webhook URL is missing host")
+    }
+    .Ok(url.clone())
+}
+
+/// POST a `torrent.completed` JSON webhook with a bounded timeout and response size limit.
+pub fn send_completion_webhook(
+    webhook_url: str,
+    ev: CompletedTorrentEvent,
+    timeout_ms: u64,
+) -> HookResult
+needs { http.Client } {
+    let valid_url = match validate_http_url(webhook_url) {
+        .Ok(u) => u,
+        .Err(reason) => return HookResult { ok: false, error: reason },
+    }
+
+    let eff_ms = effective_timeout_ms(timeout_ms)
+    let payload = encode_completion_webhook_json(ev)
+    let opts = http.RequestOptions {
+        headers: [
+            ("Content-Type", "application/json"),
+            ("User-Agent", "BitBlood/0.1.0"),
+        ],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_ms,
+            headers_ms: eff_ms,
+            total_ms: eff_ms,
+            idle_ms: eff_ms,
+        }),
+        max_response_bytes: .Some(MAX_WEBHOOK_RESPONSE_BYTES),
+    }
+
+    let resp_res = try http.Client.post(valid_url, http.ClientBody.Json { data: payload }, opts)
+    match resp_res {
+        .Ok(resp) => {
+            let body_str = std.text.from_utf8_lossy(resp.bytes())
+            let body_sum = truncate_summary(body_str, MAX_HOOK_OUTPUT_BYTES)
+            let ok = resp.is_ok()
+            HookResult {
+                ok: ok,
+                http_status: .Some(resp.status),
+                stdout_summary: body_sum,
+                error: if ok { "" } else { "webhook returned HTTP status ${resp.status}" },
+            }
+        }
+        .Err(err) => {
+            let is_timeout = match err {
+                http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => true,
+                _ => false,
+            }
+            HookResult {
+                ok: false,
+                timed_out: is_timeout,
+                error: err.describe(),
+            }
+        }
+    }
+}
+
+/// Dispatch configured completion script and/or webhook for a completed torrent event.
+/// Intended to be invoked by `daemon.blood` outside the engine mutex.
+pub fn dispatch_completion_hooks(
+    script_enabled: bool,
+    script_path: str,
+    webhook_url: str,
+    ev: CompletedTorrentEvent,
+) -> DispatchResult
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
+    dispatch_completion_hooks_with_timeout(
+        script_enabled,
+        script_path,
+        webhook_url,
+        ev,
+        DEFAULT_HOOK_TIMEOUT_MS,
+    )
+}
+
+/// Dispatch configured completion hooks using an explicit per-hook timeout in milliseconds.
+pub fn dispatch_completion_hooks_with_timeout(
+    script_enabled: bool,
+    script_path: str,
+    webhook_url: str,
+    ev: CompletedTorrentEvent,
+    timeout_ms: u64,
+) -> DispatchResult
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
+    let script_res: Option<HookResult> = if script_enabled {
+        .Some(run_torrent_done_script(script_path, ev, timeout_ms))
+    } else {
+        .None
+    }
+    let trimmed_webhook = std.text.trim(webhook_url)
+    let webhook_res: Option<HookResult> = if !trimmed_webhook.is_empty() {
+        .Some(send_completion_webhook(trimmed_webhook, ev, timeout_ms))
+    } else {
+        .None
+    }
+    DispatchResult {
+        script_result: script_res,
+        webhook_result: webhook_res,
+    }
+}
+
+priv fn effective_timeout_ms(timeout_ms: u64) -> u64 {
+    let raw = if timeout_ms > 0 { timeout_ms } else { DEFAULT_HOOK_TIMEOUT_MS }
+    std.num.min(raw, MAX_HOOK_TIMEOUT_MS)
+}
+
+priv fn has_parent_traversal_segment(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        while i < path.len() && (path.byte(i) == '/' || path.byte(i) == '\\') {
+            i += 1
+        }
+        let start = i
+        while i < path.len() && path.byte(i) != '/' && path.byte(i) != '\\' {
+            i += 1
+        }
+        if i - start == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_managed_tr_env_key(k: str) -> bool {
+    k == "TR_APP_VERSION"
+        || k == "TR_TIME_LOCALTIME"
+        || k == "TR_TORRENT_ID"
+        || k == "TR_TORRENT_NAME"
+        || k == "TR_TORRENT_DIR"
+        || k == "TR_TORRENT_HASH"
+        || k == "TR_TORRENT_LABELS"
+        || k == "TR_TORRENT_BYTES_COMPLETED"
+}
+
+priv fn contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sanitize_env_value(s: str) -> str {
+    if !contains_byte(s, 0u8) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_labels(labels: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..labels.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(labels[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_tr_localtime(completed_at_unix: i64) -> str needs { std.sys.Clock } {
+    let ts = if completed_at_unix > 0 {
+        std.time.Timestamp { ns: completed_at_unix * 1000000000 }
+    } else {
+        std.sys.Clock.wall()
+    }
+    let local_res = try std.time.local(ts)
+    match local_res {
+        .Ok(dt) => "${std.time.format_date(dt.date)} ${std.time.format_time(dt.time)}",
+        .Err(_) => std.time.format_rfc3339(ts),
+    }
+}
+
+priv fn truncate_summary(text: str, max_bytes: u64) -> str {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    if max_bytes == 0 {
+        return ""
+    }
+    let cut = max_bytes
+    // Back up to a valid UTF-8 codepoint boundary (skip UTF-8 continuation bytes 10xxxxxx).
+    while cut > 0 && (trimmed.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let prefix = std.text.from_utf8_lossy(raw[0..cut])
+    "${prefix}...(truncated)"
+}

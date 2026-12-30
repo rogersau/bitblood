@@ -1,0 +1,1521 @@
+namespace bitblood.rss
+
+pub const DEFAULT_RSS_INTERVAL_SECS: u64 = 900
+pub const DEFAULT_RSS_TIMEOUT_MS: u64 = 15000
+pub const MAX_RSS_RESPONSE_BYTES: u64 = 4194304 // 4 MiB
+pub const DEFAULT_MAX_SEEN_ENTRIES: u64 = 10000
+pub const MAX_FEED_ITEMS: u64 = 5000
+
+@derive(Eq, Show)
+pub enum RssError {
+    InvalidUrl { url: str, reason: str },
+    Http { status: u16, reason: str },
+    ResponseTooLarge { limit: u64, actual: u64 },
+    Json { msg: str },
+    Io { err: std.sys.IoError },
+}
+
+pub fn RssError.describe(err: RssError) -> str {
+    match err {
+        RssError.InvalidUrl { url, reason } => "invalid RSS URL '${url}': ${reason}",
+        RssError.Http { status, reason } => {
+            if status > 0u16 {
+                "HTTP ${status}: ${reason}"
+            } else {
+                reason.clone()
+            }
+        }
+        RssError.ResponseTooLarge { limit, actual } => "RSS feed response too large (${actual} > ${limit} bytes)",
+        RssError.Json { msg } => "RSS JSON error: ${msg}",
+        RssError.Io { err: ioe } => "RSS I/O error: ${ioe}",
+    }
+}
+
+/// Configured RSS or Atom feed subscription.
+@derive(Eq, Show)
+pub struct RssFeed {
+    pub id: str = "",
+    pub name: str = "",
+    pub url: str = "",
+    pub enabled: bool = true,
+    pub interval_secs: u64 = DEFAULT_RSS_INTERVAL_SECS,
+    pub last_fetched_at: i64 = 0,
+    pub last_error: str = "",
+}
+
+/// Auto-download filter rule applied to items from RSS feeds.
+@derive(Eq, Show)
+pub struct RssRule {
+    pub id: str = "",
+    pub name: str = "",
+    pub enabled: bool = true,
+    pub feed_ids: Vec<str> = [],
+    pub must_contain: str = "",
+    pub must_not_contain: str = "",
+    pub use_glob: bool = false,
+    pub download_dir: str = "",
+    pub label: str = "",
+    pub paused: bool = false,
+}
+
+/// Single parsed item/entry from an RSS 2.0 or Atom XML feed.
+@derive(Eq, Show)
+pub struct RssItem {
+    pub guid: str = "",
+    pub title: str = "",
+    pub link: str = "",
+    pub torrent_url: str = "",
+    pub pub_date: str = "",
+    pub size_bytes: u64 = 0,
+}
+
+/// Persistent RSS feed and auto-download rule configuration (`<config_dir>/rss.json`).
+@derive(Eq, Show)
+pub struct RssConfig {
+    pub feeds: Vec<RssFeed> = [],
+    pub rules: Vec<RssRule> = [],
+}
+
+pub fn RssConfig.default() -> RssConfig {
+    RssConfig { feeds: [], rules: [] }
+}
+
+/// Insert or replace an RSS feed by `feed.id`.
+pub fn RssConfig.upsert_feed(mut cfg: RssConfig, feed: RssFeed) {
+    for i in 0..cfg.feeds.len() {
+        if cfg.feeds[i].id == feed.id && !feed.id.is_empty() {
+            cfg.feeds[i] = feed.clone()
+            return
+        }
+    }
+    cfg.feeds.push(feed.clone())
+}
+
+/// Remove an RSS feed by `feed_id`. Returns `true` if a feed was removed.
+pub fn RssConfig.remove_feed(mut cfg: RssConfig, feed_id: str) -> bool {
+    for i in 0..cfg.feeds.len() {
+        if cfg.feeds[i].id == feed_id {
+            return match try cfg.feeds.remove(i) {
+                .Ok(_) => true,
+                .Err(std.NotFound) => false,
+            }
+        }
+    }
+    false
+}
+
+/// Insert or replace an RSS rule by `rule.id`.
+pub fn RssConfig.upsert_rule(mut cfg: RssConfig, rule: RssRule) {
+    for i in 0..cfg.rules.len() {
+        if cfg.rules[i].id == rule.id && !rule.id.is_empty() {
+            cfg.rules[i] = rule.clone()
+            return
+        }
+    }
+    cfg.rules.push(rule.clone())
+}
+
+/// Remove an RSS rule by `rule_id`. Returns `true` if a rule was removed.
+pub fn RssConfig.remove_rule(mut cfg: RssConfig, rule_id: str) -> bool {
+    for i in 0..cfg.rules.len() {
+        if cfg.rules[i].id == rule_id {
+            return match try cfg.rules.remove(i) {
+                .Ok(_) => true,
+                .Err(std.NotFound) => false,
+            }
+        }
+    }
+    false
+}
+
+/// Bounded seen-GUID store with FIFO eviction (`<config_dir>/rss_seen.json`).
+pub struct RssSeenStore {
+    pub max_entries: u64 = DEFAULT_MAX_SEEN_ENTRIES,
+    pub entries: Vec<str> = [],
+    priv index: std.Set<str> = std.Set.new<str>(),
+}
+
+pub fn RssSeenStore.new(max_entries: u64) -> RssSeenStore {
+    let cap = if max_entries > 0 { max_entries } else { DEFAULT_MAX_SEEN_ENTRIES }
+    RssSeenStore {
+        max_entries: cap,
+        entries: [],
+        index: std.Set.new<str>(),
+    }
+}
+
+pub fn RssSeenStore.len(store: RssSeenStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn RssSeenStore.is_empty(store: RssSeenStore) -> bool {
+    store.entries.len() == 0
+}
+
+pub fn RssSeenStore.contains(store: RssSeenStore, guid: str) -> bool {
+    if guid.is_empty() {
+        return false
+    }
+    store.index.contains_str(guid)
+}
+
+/// Mark `guid` as seen. Returns `true` if newly inserted, `false` if empty or already present.
+/// Evicts the oldest GUIDs in FIFO order when `entries.len()` exceeds `max_entries`.
+pub fn RssSeenStore.mark_seen(mut store: RssSeenStore, guid: str) -> bool {
+    if guid.is_empty() || store.index.contains_str(guid) {
+        return false
+    }
+    let cap = if store.max_entries > 0 { store.max_entries } else { DEFAULT_MAX_SEEN_ENTRIES }
+    store.entries.push(guid.clone())
+    let _ = store.index.insert(guid.clone())
+    if store.entries.len() > cap {
+        let excess = store.entries.len() - cap
+        for i in 0..excess {
+            let _ = store.index.remove(store.entries[i])
+        }
+        store.entries = store.entries.slice(excess, store.entries.len())
+    }
+    true
+}
+
+/// Deduplicated match ready to be handed to `engine.add_magnet` / `torrent-add`.
+@derive(Eq, Show)
+pub struct RssMatch {
+    pub feed_id: str,
+    pub feed_name: str,
+    pub rule_id: str,
+    pub rule_name: str,
+    pub item: RssItem,
+    pub download_dir: str,
+    pub label: str,
+    pub paused: bool,
+}
+
+// ============================================================================
+// JSON Serialization & Atomic Persistence
+// ============================================================================
+
+pub fn RssFeed.to_json(f: RssFeed) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{")
+    out.push_str("\"id\":${std.json.encode(f.id)},")
+    out.push_str("\"name\":${std.json.encode(f.name)},")
+    out.push_str("\"url\":${std.json.encode(f.url)},")
+    out.push_str("\"enabled\":${bool_json(f.enabled)},")
+    out.push_str("\"interval_secs\":${f.interval_secs},")
+    out.push_str("\"last_fetched_at\":${f.last_fetched_at},")
+    out.push_str("\"last_error\":${std.json.encode(f.last_error)}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn RssRule.to_json(r: RssRule) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    out.push_str("\"id\":${std.json.encode(r.id)},")
+    out.push_str("\"name\":${std.json.encode(r.name)},")
+    out.push_str("\"enabled\":${bool_json(r.enabled)},")
+    out.push_str("\"feed_ids\":${std.json.encode(r.feed_ids)},")
+    out.push_str("\"must_contain\":${std.json.encode(r.must_contain)},")
+    out.push_str("\"must_not_contain\":${std.json.encode(r.must_not_contain)},")
+    out.push_str("\"use_glob\":${bool_json(r.use_glob)},")
+    out.push_str("\"download_dir\":${std.json.encode(r.download_dir)},")
+    out.push_str("\"label\":${std.json.encode(r.label)},")
+    out.push_str("\"paused\":${bool_json(r.paused)}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn RssItem.to_json(it: RssItem) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    out.push_str("\"guid\":${std.json.encode(it.guid)},")
+    out.push_str("\"title\":${std.json.encode(it.title)},")
+    out.push_str("\"link\":${std.json.encode(it.link)},")
+    out.push_str("\"torrent_url\":${std.json.encode(it.torrent_url)},")
+    out.push_str("\"pub_date\":${std.json.encode(it.pub_date)},")
+    out.push_str("\"size_bytes\":${it.size_bytes}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn RssConfig.to_json(cfg: RssConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\n  \"feeds\": [")
+    for i in 0..cfg.feeds.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\n    ")
+        out.push_str(cfg.feeds[i].to_json())
+    }
+    if cfg.feeds.len() > 0 { out.push_str("\n  ") }
+    out.push_str("],\n  \"rules\": [")
+    for i in 0..cfg.rules.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\n    ")
+        out.push_str(cfg.rules[i].to_json())
+    }
+    if cfg.rules.len() > 0 { out.push_str("\n  ") }
+    out.push_str("]\n}\n")
+    out.to_str() ?? "{\"feeds\":[],\"rules\":[]}\n"
+}
+
+pub fn parse_rss_feed_value(v: std.json.Value) -> RssFeed {
+    let interval = json_u64_any(v, "interval_secs", "intervalSecs") ?? DEFAULT_RSS_INTERVAL_SECS
+    RssFeed {
+        id: json_str_any(v, "id", "id") ?? "",
+        name: json_str_any(v, "name", "name") ?? "",
+        url: json_str_any(v, "url", "url") ?? "",
+        enabled: json_bool_any(v, "enabled", "enabled") ?? true,
+        interval_secs: if interval > 0 { interval } else { DEFAULT_RSS_INTERVAL_SECS },
+        last_fetched_at: json_i64_any(v, "last_fetched_at", "lastFetchedAt") ?? 0,
+        last_error: json_str_any(v, "last_error", "lastError") ?? "",
+    }
+}
+
+pub fn parse_rss_rule_value(v: std.json.Value) -> RssRule {
+    let feed_ids: Vec<str> = []
+    let fids_opt: Option<std.json.Value> = if v.get_view("feed_ids").is_some() {
+        try { .Some(v.get("feed_ids")?) } catch { std.NotFound => .None }
+    } else if v.get_view("feedIds").is_some() {
+        try { .Some(v.get("feedIds")?) } catch { std.NotFound => .None }
+    } else {
+        .None
+    }
+    if fids_opt is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item_v) {
+                    if item_v.as_str() is .Some(fid) {
+                        if !fid.is_empty() {
+                            feed_ids.push(fid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RssRule {
+        id: json_str_any(v, "id", "id") ?? "",
+        name: json_str_any(v, "name", "name") ?? "",
+        enabled: json_bool_any(v, "enabled", "enabled") ?? true,
+        feed_ids: feed_ids,
+        must_contain: json_str_any(v, "must_contain", "mustContain") ?? "",
+        must_not_contain: json_str_any(v, "must_not_contain", "mustNotContain") ?? "",
+        use_glob: json_bool_any(v, "use_glob", "useGlob") ?? false,
+        download_dir: json_str_any(v, "download_dir", "downloadDir") ?? "",
+        label: json_str_any(v, "label", "label") ?? "",
+        paused: json_bool_any(v, "paused", "paused") ?? false,
+    }
+}
+
+pub fn parse_rss_config_json(raw: str) -> RssConfig fails { RssError } {
+    let root = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        err => fail RssError.Json { msg: "${err}" },
+    }
+    if !root.is_object() {
+        fail RssError.Json { msg: "RSS config root must be a JSON object" }
+    }
+    let cfg = RssConfig.default()
+    if root.get_view("feeds").is_some() {
+        let feeds_res = try root.get("feeds")
+        if feeds_res is .Ok(feeds_val) {
+            if feeds_val.is_array() {
+                for i in 0..feeds_val.len() {
+                    let elem_res = try feeds_val.at(i)
+                    if elem_res is .Ok(elem) {
+                        if elem.is_object() {
+                            cfg.feeds.push(parse_rss_feed_value(elem))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.get_view("rules").is_some() {
+        let rules_res = try root.get("rules")
+        if rules_res is .Ok(rules_val) {
+            if rules_val.is_array() {
+                for i in 0..rules_val.len() {
+                    let elem_res = try rules_val.at(i)
+                    if elem_res is .Ok(elem) {
+                        if elem.is_object() {
+                            cfg.rules.push(parse_rss_rule_value(elem))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cfg
+}
+
+pub fn load_rss_config(config_dir: str) -> RssConfig needs { std.sys.Fs } {
+    if config_dir.is_empty() {
+        return RssConfig.default()
+    }
+    let path = std.path.join(config_dir, "rss.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return RssConfig.default()
+    }
+    match try parse_rss_config_json(raw) {
+        .Ok(cfg) => cfg,
+        .Err(_) => RssConfig.default(),
+    }
+}
+
+pub fn save_rss_config(config_dir: str, cfg: RssConfig) needs { std.sys.Fs } fails { RssError } {
+    if config_dir.is_empty() {
+        return
+    }
+    let path = std.path.join(config_dir, "rss.json")
+    write_json_atomic(path, cfg.to_json())?
+}
+
+pub fn RssSeenStore.to_json(store: RssSeenStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + store.entries.len() * 32)
+    out.push_str("{\"max_entries\":${store.max_entries},\"seen\":${std.json.encode(store.entries)}}\n")
+    out.to_str() ?? "{\"max_entries\":10000,\"seen\":[]}\n"
+}
+
+pub fn parse_rss_seen_json(raw: str, max_entries: u64) -> RssSeenStore fails { RssError } {
+    let root = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        err => fail RssError.Json { msg: "${err}" },
+    }
+    let cap = if max_entries > 0 {
+        max_entries
+    } else if root.is_object() {
+        let saved_cap = json_u64_any(root, "max_entries", "maxEntries") ?? DEFAULT_MAX_SEEN_ENTRIES
+        if saved_cap > 0 { saved_cap } else { DEFAULT_MAX_SEEN_ENTRIES }
+    } else {
+        DEFAULT_MAX_SEEN_ENTRIES
+    }
+    let store = RssSeenStore.new(cap)
+    if root.is_object() && root.get_view("seen").is_some() {
+        let arr_res = try root.get("seen")
+        if arr_res is .Ok(arr) {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(v) {
+                        if v.as_str() is .Some(guid) {
+                            let _ = store.mark_seen(guid)
+                        }
+                    }
+                }
+            }
+        }
+    } else if root.is_array() {
+        for i in 0..root.len() {
+            if root.at_view(i) is .Some(v) {
+                if v.as_str() is .Some(guid) {
+                    let _ = store.mark_seen(guid)
+                }
+            }
+        }
+    } else {
+        fail RssError.Json { msg: "RSS seen store must be a JSON object or array" }
+    }
+    store
+}
+
+pub fn load_rss_seen(config_dir: str) -> RssSeenStore needs { std.sys.Fs } {
+    load_rss_seen_with_cap(config_dir, DEFAULT_MAX_SEEN_ENTRIES)
+}
+
+pub fn load_rss_seen_with_cap(config_dir: str, max_entries: u64) -> RssSeenStore needs { std.sys.Fs } {
+    if config_dir.is_empty() {
+        return RssSeenStore.new(max_entries)
+    }
+    let path = std.path.join(config_dir, "rss_seen.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return RssSeenStore.new(max_entries)
+    }
+    match try parse_rss_seen_json(raw, max_entries) {
+        .Ok(store) => store,
+        .Err(_) => RssSeenStore.new(max_entries),
+    }
+}
+
+pub fn save_rss_seen(config_dir: str, store: RssSeenStore) needs { std.sys.Fs } fails { RssError } {
+    if config_dir.is_empty() {
+        return
+    }
+    let path = std.path.join(config_dir, "rss_seen.json")
+    write_json_atomic(path, store.to_json())?
+}
+
+// ============================================================================
+// Zero-External-Dep RSS 2.0 & Atom XML Parser
+// ============================================================================
+
+/// Decode XML named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and numeric
+/// character references (`&#123;`, `&#x1A;`) safely.
+pub fn decode_xml_entities(input: str) -> str {
+    if !input.contains("&") {
+        return input.clone()
+    }
+    let bytes = std.bytes.of_str(input)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '&' {
+            let semi_opt = find_byte_within(bytes, i + 1, std.num.min(bytes.len(), i + 16), ';')
+            if semi_opt is .Some(semi) {
+                let entity = std.text.from_utf8_lossy(bytes[(i + 1)..semi])
+                if decode_single_entity(entity) is .Some(decoded) {
+                    out.push_str(decoded)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Parse an RSS 2.0 (`<item>`) or Atom (`<entry>`) XML feed document into `Vec<RssItem>`.
+/// Handles CDATA sections, XML comments, entity decoding, `<enclosure>`, Atom `<link href="...">`,
+/// `<guid>`/`<id>`, magnet URIs, and `<torrent><contentLength>` / `<size>` / `<torznab:attr>`.
+pub fn parse_feed_xml(xml: str) -> Vec<RssItem> {
+    let items: Vec<RssItem> = []
+    let bytes = std.bytes.of_str(xml)
+    let n = bytes.len()
+    let pos: u64 = 0
+
+    while pos < n && items.len() < MAX_FEED_ITEMS {
+        let lt_opt = find_byte_from(bytes, pos, '<')
+        let .Some(lt) = lt_opt else {
+            break
+        }
+        pos = lt
+
+        // Skip comments <!-- ... -->
+        if matches_bytes_at(bytes, pos, "<!--") {
+            let end_c = find_subslice(bytes, pos + 4, "-->")
+            pos = match end_c {
+                .Some(e) => e + 3,
+                .None => n,
+            }
+            continue
+        }
+        // Skip CDATA outside items <![CDATA[ ... ]]>
+        if matches_bytes_at(bytes, pos, "<![CDATA[") {
+            let end_cd = find_subslice(bytes, pos + 9, "]]>")
+            pos = match end_cd {
+                .Some(e) => e + 3,
+                .None => n,
+            }
+            continue
+        }
+        // Skip processing instructions <? ... ?>
+        if matches_bytes_at(bytes, pos, "<?") {
+            let end_pi = find_subslice(bytes, pos + 2, "?>")
+            pos = match end_pi {
+                .Some(e) => e + 2,
+                .None => n,
+            }
+            continue
+        }
+        // Skip DOCTYPE / declarations <! ... >
+        if pos + 1 < n && bytes[pos + 1] == '!' {
+            let gt_opt = find_tag_end(bytes, pos + 2)
+            pos = match gt_opt {
+                .Some(g) => g + 1,
+                .None => n,
+            }
+            continue
+        }
+
+        let gt_opt = find_tag_end(bytes, pos + 1)
+        let .Some(gt) = gt_opt else {
+            break
+        }
+        let tag_inner = std.text.from_utf8_lossy(bytes[(pos + 1)..gt])
+        let trimmed_tag = std.text.trim(tag_inner)
+        let is_closing = trimmed_tag.starts_with("/")
+        let is_self_closing = trimmed_tag.ends_with("/")
+
+        if !is_closing && !is_self_closing {
+            let tag_name = extract_tag_name_lower(trimmed_tag)
+            let local_name = local_xml_name(tag_name)
+            if local_name == "item" || local_name == "entry" {
+                let is_atom = local_name == "entry"
+                let close_end = find_closing_block(bytes, gt + 1, local_name)
+                let body_end = close_end.0
+                let next_pos = close_end.1
+                let item = parse_item_block(bytes[(gt + 1)..body_end], is_atom)
+                if !item.title.is_empty() || !item.torrent_url.is_empty() || !item.link.is_empty() {
+                    items.push(item)
+                }
+                pos = next_pos
+                continue
+            }
+        }
+        pos = gt + 1
+    }
+
+    items
+}
+
+// ============================================================================
+// Rule Matching (Case-Insensitive Token/Phrase, `|` OR, `*`/`?` Glob)
+// ============================================================================
+
+/// Case-sensitive iterative glob matcher supporting `*` (0+ bytes) and `?` (any 1 UTF-8 char).
+/// Runs in bounded polynomial time without recursive exponential backtracking.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let t = std.bytes.of_str(text)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = .Some(pi)
+            pi += 1
+            star_ti = ti
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1
+            ti = advance_utf8_char(t, ti)
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti = advance_utf8_char(t, star_ti)
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// Case-insensitive (ASCII-folded) glob matcher supporting `*` and `?`.
+pub fn glob_match_ci(pattern: str, text: str) -> bool {
+    glob_match(std.text.ascii_lower_str(pattern), std.text.ascii_lower_str(text))
+}
+
+/// Evaluate whether `item` from `feed_id` satisfies `rule`.
+///
+/// Supports:
+/// - `rule.enabled` check
+/// - `rule.feed_ids` whitelist (empty means match all feeds)
+/// - `|` OR alternatives in both `must_contain` and `must_not_contain`
+/// - Case-insensitive token/phrase matching (`use_glob == false`)
+/// - Case-insensitive `*`/`?` glob matching (`use_glob == true`; alternatives without wildcards
+///   match as case-insensitive substrings so rules like `must_not_contain: "CAM|TS"` work naturally)
+pub fn matches_rule(feed_id: str, item: RssItem, rule: RssRule) -> bool {
+    if !rule.enabled {
+        return false
+    }
+    if rule.feed_ids.len() > 0 {
+        let feed_ok = for i in 0..rule.feed_ids.len() {
+            if rule.feed_ids[i] == feed_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !feed_ok {
+            return false
+        }
+    }
+
+    let title_lower = std.text.ascii_lower_str(item.title)
+
+    // Evaluate must_contain: if non-empty, at least one `|`-separated alternative must match.
+    let inc_alts = split_alternatives(rule.must_contain)
+    if inc_alts.len() > 0 {
+        let matched_inc = for i in 0..inc_alts.len() {
+            if match_alternative(title_lower, inc_alts[i], rule.use_glob) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched_inc {
+            return false
+        }
+    }
+
+    // Evaluate must_not_contain: if any `|`-separated alternative matches, reject.
+    let exc_alts = split_alternatives(rule.must_not_contain)
+    for i in 0..exc_alts.len() {
+        if match_alternative(title_lower, exc_alts[i], rule.use_glob) {
+            return false
+        }
+    }
+
+    true
+}
+
+// ============================================================================
+// Live HTTP Feed Fetching & Polling
+// ============================================================================
+
+/// Fetch and parse an RSS 2.0 or Atom XML feed over HTTP/HTTPS with a bounded timeout
+/// and response size cap (default / maximum 4 MiB).
+pub fn fetch_feed(
+    url: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Vec<RssItem>
+needs { http.Client }
+fails { RssError } {
+    validate_feed_url(url)?
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_RSS_TIMEOUT_MS }
+    let eff_max = if max_bytes == 0 || max_bytes > MAX_RSS_RESPONSE_BYTES {
+        MAX_RSS_RESPONSE_BYTES
+    } else {
+        max_bytes
+    }
+
+    let opts = http.RequestOptions {
+        headers: [
+            ("User-Agent", "BitBlood/0.1.0"),
+            ("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"),
+        ],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_timeout,
+            headers_ms: eff_timeout,
+            total_ms: eff_timeout,
+            idle_ms: eff_timeout,
+        }),
+        max_response_bytes: .Some(eff_max),
+    }
+
+    let resp = try {
+        http.Client.get(url, opts)?
+    } catch {
+        err => fail RssError.Http { status: 0u16, reason: err.describe() },
+    }
+
+    if !resp.is_ok() {
+        fail RssError.Http {
+            status: resp.status,
+            reason: "feed returned HTTP status ${resp.status}",
+        }
+    }
+
+    let raw_bytes = resp.bytes()
+    if raw_bytes.len() > eff_max {
+        fail RssError.ResponseTooLarge { limit: eff_max, actual: raw_bytes.len() }
+    }
+    let body = std.text.from_utf8_lossy(raw_bytes)
+    parse_feed_xml(body)
+}
+
+/// Poll all enabled feeds whose refresh interval has elapsed as of `now_unix`.
+/// Updates each polled feed's `last_fetched_at` and `last_error`, records matched GUIDs
+/// in `seen`, and returns deduplicated `RssMatch` items ready for `engine.add_magnet` / `torrent-add`.
+pub fn poll_due_feeds(
+    mut cfg: RssConfig,
+    mut seen: RssSeenStore,
+    now_unix: i64,
+    timeout_ms: u64,
+) -> Vec<RssMatch>
+needs { http.Client } {
+    let matches: Vec<RssMatch> = []
+    for i in 0..cfg.feeds.len() {
+        if !cfg.feeds[i].enabled {
+            continue
+        }
+        let interval = if cfg.feeds[i].interval_secs > 0 {
+            cfg.feeds[i].interval_secs
+        } else {
+            DEFAULT_RSS_INTERVAL_SECS
+        }
+        let last = cfg.feeds[i].last_fetched_at
+        if last > 0 && now_unix - last < interval.to_i64() {
+            continue
+        }
+
+        let feed_id = cfg.feeds[i].id.clone()
+        let feed_name = cfg.feeds[i].name.clone()
+        let feed_url = cfg.feeds[i].url.clone()
+        cfg.feeds[i].last_fetched_at = now_unix
+
+        let fetched = try fetch_feed(feed_url, timeout_ms, MAX_RSS_RESPONSE_BYTES)
+        match fetched {
+            .Err(err) => {
+                cfg.feeds[i].last_error = err.describe()
+            }
+            .Ok(items) => {
+                cfg.feeds[i].last_error = ""
+                collect_matches(feed_id, feed_name, items, cfg.rules, mut seen, mut matches)
+            }
+        }
+    }
+    matches
+}
+
+/// Immediately poll a single feed regardless of its interval (useful for manual "Refresh Now" RPC).
+pub fn poll_single_feed(
+    mut feed: RssFeed,
+    rules: Vec<RssRule>,
+    mut seen: RssSeenStore,
+    now_unix: i64,
+    timeout_ms: u64,
+) -> Vec<RssMatch>
+needs { http.Client } {
+    let matches: Vec<RssMatch> = []
+    feed.last_fetched_at = now_unix
+    let fetched = try fetch_feed(feed.url, timeout_ms, MAX_RSS_RESPONSE_BYTES)
+    match fetched {
+        .Err(err) => {
+            feed.last_error = err.describe()
+        }
+        .Ok(items) => {
+            feed.last_error = ""
+            collect_matches(feed.id, feed.name, items, rules, mut seen, mut matches)
+        }
+    }
+    matches
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn collect_matches(
+    feed_id: str,
+    feed_name: str,
+    items: Vec<RssItem>,
+    rules: Vec<RssRule>,
+    mut seen: RssSeenStore,
+    mut matches: Vec<RssMatch>,
+) {
+    for j in 0..items.len() {
+        let item = items[j]
+        let key = effective_guid(item)
+        if key.is_empty() || item.torrent_url.is_empty() || seen.contains(key) {
+            continue
+        }
+        for r_idx in 0..rules.len() {
+            let rule = rules[r_idx]
+            if matches_rule(feed_id, item, rule) {
+                let _ = seen.mark_seen(key)
+                matches.push(RssMatch {
+                    feed_id: feed_id.clone(),
+                    feed_name: feed_name.clone(),
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    item: item.clone(),
+                    download_dir: rule.download_dir.clone(),
+                    label: rule.label.clone(),
+                    paused: rule.paused,
+                })
+                break
+            }
+        }
+    }
+}
+
+priv fn effective_guid(item: RssItem) -> str {
+    if !item.guid.is_empty() {
+        return item.guid.clone()
+    }
+    if !item.torrent_url.is_empty() {
+        return item.torrent_url.clone()
+    }
+    if !item.link.is_empty() {
+        return item.link.clone()
+    }
+    item.title.clone()
+}
+
+priv fn validate_feed_url(url: str) fails { RssError } {
+    if url.is_empty() {
+        fail RssError.InvalidUrl { url: url.clone(), reason: "URL is empty" }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail RssError.InvalidUrl { url: url.clone(), reason: "URL contains whitespace or control characters" }
+        }
+    }
+    let rest_start: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else {
+        fail RssError.InvalidUrl { url: url.clone(), reason: "URL must start with http:// or https://" }
+    }
+    if rest_start >= url.len() {
+        fail RssError.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+    let host_end = url.len()
+    for i in rest_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= rest_start {
+        fail RssError.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+}
+
+priv fn write_json_atomic(path: str, json_text: str) needs { std.sys.Fs } fails { RssError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail RssError.Io { err: err },
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json_text))?
+    } catch {
+        err => fail RssError.Io { err: err },
+    }
+}
+
+priv fn match_alternative(title_lower: str, alt: str, use_glob: bool) -> bool {
+    let alt_lower = std.text.ascii_lower_str(alt)
+    if use_glob && (alt_lower.contains("*") || alt_lower.contains("?")) {
+        glob_match(alt_lower, title_lower)
+    } else {
+        title_lower.contains(alt_lower)
+    }
+}
+
+priv fn split_alternatives(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if pattern.is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(pattern)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '|' {
+            let part = std.text.trim(std.text.from_utf8_lossy(bytes[start..i]))
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+    }
+    if start <= bytes.len() {
+        let part = std.text.trim(std.text.from_utf8_lossy(bytes[start..bytes.len()]))
+        if !part.is_empty() {
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn advance_utf8_char(bytes: [u8], idx: u64) -> u64 {
+    if idx >= bytes.len() {
+        return bytes.len()
+    }
+    let next = idx + 1
+    while next < bytes.len() && (bytes[next] & 0xC0u8) == 0x80u8 {
+        next += 1
+    }
+    next
+}
+
+// ============================================================================
+// XML Parsing Internals
+// ============================================================================
+
+priv fn parse_item_block(block: [u8], is_atom: bool) -> RssItem {
+    let item = RssItem {}
+    // Track torrent_url priority: 0=none, 1=generic link, 2=enclosure, 3=bittorrent/.torrent, 4=magnet
+    let url_priority: u8 = 0u8
+    let n = block.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        let lt_opt = find_byte_from(block, pos, '<')
+        let .Some(lt) = lt_opt else {
+            break
+        }
+        pos = lt
+
+        if matches_bytes_at(block, pos, "<!--") {
+            let end_c = find_subslice(block, pos + 4, "-->")
+            pos = match end_c { .Some(e) => e + 3, .None => n }
+            continue
+        }
+        if matches_bytes_at(block, pos, "<![CDATA[") {
+            let end_cd = find_subslice(block, pos + 9, "]]>")
+            pos = match end_cd { .Some(e) => e + 3, .None => n }
+            continue
+        }
+        if matches_bytes_at(block, pos, "<?") {
+            let end_pi = find_subslice(block, pos + 2, "?>")
+            pos = match end_pi { .Some(e) => e + 2, .None => n }
+            continue
+        }
+
+        let gt_opt = find_tag_end(block, pos + 1)
+        let .Some(gt) = gt_opt else {
+            break
+        }
+        let tag_inner = std.text.from_utf8_lossy(block[(pos + 1)..gt])
+        let trimmed = std.text.trim(tag_inner)
+        if trimmed.starts_with("/") || trimmed.starts_with("!") {
+            pos = gt + 1
+            continue
+        }
+
+        let is_self_closing = trimmed.ends_with("/")
+        let full_name = extract_tag_name_lower(trimmed)
+        let local = local_xml_name(full_name)
+
+        // Handle attribute-bearing tags first (`enclosure`, Atom `link`, `torznab:attr`, `media:content`).
+        if local == "enclosure" {
+            let enc_url = extract_attr(trimmed, "url")
+            let enc_type = std.text.ascii_lower_str(extract_attr(trimmed, "type"))
+            let enc_len = extract_attr(trimmed, "length")
+            if !enc_url.is_empty() {
+                let prio = classify_torrent_url(enc_url, enc_type, true)
+                if prio > url_priority {
+                    item.torrent_url = enc_url
+                    url_priority = prio
+                }
+            }
+            if item.size_bytes == 0 && !enc_len.is_empty() {
+                if parse_decimal_u64(enc_len) is .Some(sz) {
+                    item.size_bytes = sz
+                }
+            }
+        } else if local == "link" && is_atom {
+            let href = extract_attr(trimmed, "href")
+            let rel = std.text.ascii_lower_str(extract_attr(trimmed, "rel"))
+            let link_type = std.text.ascii_lower_str(extract_attr(trimmed, "type"))
+            let link_len = extract_attr(trimmed, "length")
+            if !href.is_empty() {
+                let is_enc = rel == "enclosure"
+                let is_magnet = std.text.ascii_lower_str(href).starts_with("magnet:")
+                if !is_enc && !is_magnet && (item.link.is_empty() || rel == "alternate") {
+                    item.link = href.clone()
+                }
+                let prio = classify_torrent_url(href, link_type, is_enc)
+                if prio > url_priority {
+                    item.torrent_url = href
+                    url_priority = prio
+                }
+            }
+            if item.size_bytes == 0 && !link_len.is_empty() {
+                if parse_decimal_u64(link_len) is .Some(sz) {
+                    item.size_bytes = sz
+                }
+            }
+        } else if local == "attr" && full_name.starts_with("torznab:") {
+            let attr_name = std.text.ascii_lower_str(extract_attr(trimmed, "name"))
+            let attr_val = extract_attr(trimmed, "value")
+            if attr_name == "size" && item.size_bytes == 0 {
+                if parse_decimal_u64(attr_val) is .Some(sz) {
+                    item.size_bytes = sz
+                }
+            } else if attr_name == "magneturl" && !attr_val.is_empty() {
+                let prio = classify_torrent_url(attr_val, "", true)
+                if prio > url_priority {
+                    item.torrent_url = attr_val
+                    url_priority = prio
+                }
+            }
+        } else if local == "content" && full_name.starts_with("media:") {
+            let m_url = extract_attr(trimmed, "url")
+            let m_type = std.text.ascii_lower_str(extract_attr(trimmed, "type"))
+            let m_size = extract_attr(trimmed, "filesize")
+            if !m_url.is_empty() {
+                let prio = classify_torrent_url(m_url, m_type, true)
+                if prio > url_priority {
+                    item.torrent_url = m_url
+                    url_priority = prio
+                }
+            }
+            if item.size_bytes == 0 && !m_size.is_empty() {
+                if parse_decimal_u64(m_size) is .Some(sz) {
+                    item.size_bytes = sz
+                }
+            }
+        }
+
+        if is_self_closing {
+            pos = gt + 1
+            continue
+        }
+
+        // Container tags like `<torrent>...</torrent>` wrap nested child elements (`<contentLength>`, `<magnetURI>`, etc.):
+        // step inside them so the main loop visits their children!
+        if local == "torrent" {
+            pos = gt + 1
+            continue
+        }
+
+        // Leaf text elements: extract inner text (preserving CDATA & decoding entities) up to matching close tag.
+        if is_leaf_item_tag(local) {
+            let close_res = find_closing_block(block, gt + 1, local)
+            let text_val = std.text.trim(extract_xml_text(block[(gt + 1)..close_res.0]))
+
+            if local == "title" {
+                if item.title.is_empty() { item.title = text_val }
+            } else if local == "guid" || (is_atom && local == "id") {
+                if item.guid.is_empty() { item.guid = text_val }
+            } else if local == "link" && !is_atom {
+                if !text_val.is_empty() {
+                    if item.link.is_empty() { item.link = text_val.clone() }
+                    let prio = classify_torrent_url(text_val, "", false)
+                    if prio > url_priority {
+                        item.torrent_url = text_val
+                        url_priority = prio
+                    }
+                }
+            } else if local == "magneturi" {
+                if !text_val.is_empty() {
+                    let prio = classify_torrent_url(text_val, "", true)
+                    if prio > url_priority {
+                        item.torrent_url = text_val
+                        url_priority = prio
+                    }
+                }
+            } else if local == "pubdate" || local == "published" || local == "updated" || local == "date" {
+                if item.pub_date.is_empty() { item.pub_date = text_val }
+            } else if local == "contentlength" || local == "size" {
+                if item.size_bytes == 0 {
+                    if parse_decimal_u64(text_val) is .Some(sz) {
+                        item.size_bytes = sz
+                    }
+                }
+            }
+
+            pos = close_res.1
+            continue
+        }
+
+        pos = gt + 1
+    }
+
+    // Normalize fallbacks so every item has consistent torrent_url, link, and guid.
+    if item.torrent_url.is_empty() && !item.link.is_empty() {
+        item.torrent_url = item.link.clone()
+    }
+    if item.link.is_empty() && !item.torrent_url.is_empty() {
+        item.link = item.torrent_url.clone()
+    }
+    if item.guid.is_empty() {
+        if !item.torrent_url.is_empty() {
+            item.guid = item.torrent_url.clone()
+        } else if !item.link.is_empty() {
+            item.guid = item.link.clone()
+        } else {
+            item.guid = item.title.clone()
+        }
+    }
+
+    item
+}
+
+priv fn is_leaf_item_tag(local: str) -> bool {
+    local == "title"
+        || local == "guid"
+        || local == "id"
+        || local == "link"
+        || local == "pubdate"
+        || local == "published"
+        || local == "updated"
+        || local == "date"
+        || local == "contentlength"
+        || local == "size"
+        || local == "magneturi"
+}
+
+priv fn classify_torrent_url(url: str, mime_type: str, is_enclosure: bool) -> u8 {
+    let lower = std.text.ascii_lower_str(url)
+    if lower.starts_with("magnet:") {
+        return 4u8
+    }
+    if mime_type.contains("bittorrent") || lower.ends_with(".torrent") || lower.contains(".torrent?") {
+        return 3u8
+    }
+    if is_enclosure {
+        return 2u8
+    }
+    1u8
+}
+
+/// Extract text content from an XML element body, expanding `<![CDATA[...]]>` verbatim,
+/// stripping XML comments, and decoding XML entities outside CDATA.
+priv fn extract_xml_text(body: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        if matches_bytes_at(body, pos, "<![CDATA[") {
+            let end_cd = find_subslice(body, pos + 9, "]]>")
+            match end_cd {
+                .Some(e) => {
+                    out.push_bytes(body[(pos + 9)..e])
+                    pos = e + 3
+                }
+                .None => {
+                    out.push_bytes(body[(pos + 9)..n])
+                    pos = n
+                }
+            }
+            continue
+        }
+        if matches_bytes_at(body, pos, "<!--") {
+            let end_c = find_subslice(body, pos + 4, "-->")
+            pos = match end_c { .Some(e) => e + 3, .None => n }
+            continue
+        }
+        // Scan literal chunk until next CDATA or comment start.
+        let chunk_start = pos
+        while pos < n {
+            if body[pos] == '<' && (matches_bytes_at(body, pos, "<![CDATA[") || matches_bytes_at(body, pos, "<!--")) {
+                break
+            }
+            pos += 1
+        }
+        if pos > chunk_start {
+            let raw_chunk = std.text.from_utf8_lossy(body[chunk_start..pos])
+            out.push_str(decode_xml_entities(raw_chunk))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Find the matching `</local_name>` closing tag starting from `start`, properly skipping
+/// comments, CDATA sections, and nested occurrences of the same tag name.
+/// Returns `(content_end_offset, offset_after_closing_tag)`.
+priv fn find_closing_block(bytes: [u8], start: u64, target_local: str) -> (u64, u64) {
+    let n = bytes.len()
+    let pos = start
+    let depth: u64 = 1
+
+    while pos < n {
+        let lt_opt = find_byte_from(bytes, pos, '<')
+        let .Some(lt) = lt_opt else {
+            return (n, n)
+        }
+        if matches_bytes_at(bytes, lt, "<!--") {
+            let end_c = find_subslice(bytes, lt + 4, "-->")
+            pos = match end_c { .Some(e) => e + 3, .None => n }
+            continue
+        }
+        if matches_bytes_at(bytes, lt, "<![CDATA[") {
+            let end_cd = find_subslice(bytes, lt + 9, "]]>")
+            pos = match end_cd { .Some(e) => e + 3, .None => n }
+            continue
+        }
+        let gt_opt = find_tag_end(bytes, lt + 1)
+        let .Some(gt) = gt_opt else {
+            return (n, n)
+        }
+        let inner = std.text.trim(std.text.from_utf8_lossy(bytes[(lt + 1)..gt]))
+        if inner.starts_with("/") {
+            let name = local_xml_name(extract_tag_name_lower(std.text.trim(strip_first_byte(inner))))
+            if name == target_local {
+                depth -= 1
+                if depth == 0 {
+                    return (lt, gt + 1)
+                }
+            }
+        } else if !inner.starts_with("!") && !inner.starts_with("?") && !inner.ends_with("/") {
+            let name = local_xml_name(extract_tag_name_lower(inner))
+            if name == target_local {
+                depth += 1
+            }
+        }
+        pos = gt + 1
+    }
+    (n, n)
+}
+
+/// Extract an XML attribute value (case-insensitive attribute name, single or double quotes)
+/// from the interior of a start/self-closing tag, decoding XML entities.
+priv fn extract_attr(tag_inner: str, target_attr: str) -> str {
+    let bytes = std.bytes.of_str(tag_inner)
+    let n = bytes.len()
+    let target_lower = std.text.ascii_lower_str(target_attr)
+    let pos: u64 = 0
+
+    // Skip tag name.
+    while pos < n && !is_xml_ws(bytes[pos]) && bytes[pos] != '/' {
+        pos += 1
+    }
+
+    while pos < n {
+        while pos < n && (is_xml_ws(bytes[pos]) || bytes[pos] == '/') {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let name_start = pos
+        while pos < n && !is_xml_ws(bytes[pos]) && bytes[pos] != '=' && bytes[pos] != '/' {
+            pos += 1
+        }
+        let attr_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[name_start..pos]))
+        while pos < n && is_xml_ws(bytes[pos]) {
+            pos += 1
+        }
+        if pos >= n || bytes[pos] != '=' {
+            continue
+        }
+        pos += 1 // skip '='
+        while pos < n && is_xml_ws(bytes[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let val = ""
+        if bytes[pos] == '"' || bytes[pos] == '\'' {
+            let quote = bytes[pos]
+            pos += 1
+            let val_start = pos
+            while pos < n && bytes[pos] != quote {
+                pos += 1
+            }
+            val = decode_xml_entities(std.text.from_utf8_lossy(bytes[val_start..pos]))
+            if pos < n {
+                pos += 1
+            }
+        } else {
+            let val_start = pos
+            while pos < n && !is_xml_ws(bytes[pos]) && bytes[pos] != '/' {
+                pos += 1
+            }
+            val = decode_xml_entities(std.text.from_utf8_lossy(bytes[val_start..pos]))
+        }
+        if attr_name == target_lower {
+            return std.text.trim(val)
+        }
+    }
+    ""
+}
+
+priv fn extract_tag_name_lower(trimmed_inner: str) -> str {
+    let bytes = std.bytes.of_str(trimmed_inner)
+    let end: u64 = 0
+    while end < bytes.len() && !is_xml_ws(bytes[end]) && bytes[end] != '/' {
+        end += 1
+    }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..end]))
+}
+
+priv fn local_xml_name(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            return std.text.from_utf8_lossy(bytes[(i + 1)..bytes.len()])
+        }
+    }
+    name.clone()
+}
+
+priv fn strip_first_byte(s: str) -> str {
+    if s.len() <= 1 {
+        return ""
+    }
+    let b = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(b[1..b.len()])
+}
+
+/// Find the closing `>` of an XML tag, respecting quoted attribute values so `>` inside
+/// `"..."` or `'...'` does not prematurely end the tag.
+priv fn find_tag_end(bytes: [u8], start: u64) -> Option<u64> {
+    let in_quote: u8 = 0u8
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if in_quote != 0u8 {
+            if b == in_quote {
+                in_quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+        } else if b == '>' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_single_entity(entity: str) -> Option<str> {
+    if entity == "amp" { return .Some("&") }
+    if entity == "lt" { return .Some("<") }
+    if entity == "gt" { return .Some(">") }
+    if entity == "quot" { return .Some("\"") }
+    if entity == "apos" { return .Some("'") }
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let raw = std.bytes.of_str(entity)
+        if raw.len() <= 2 || raw.len() > 8 {
+            return .None
+        }
+        let cp: u32 = 0u32
+        for i in 2..raw.len() {
+            let d = hex_digit_val(raw[i])
+            let .Some(dv) = d else { return .None }
+            cp = cp * 16u32 + dv
+            if cp > 0x10FFFFu32 { return .None }
+        }
+        return scalar_to_str(cp)
+    }
+    if entity.starts_with("#") {
+        let raw = std.bytes.of_str(entity)
+        if raw.len() <= 1 || raw.len() > 8 {
+            return .None
+        }
+        let cp: u32 = 0u32
+        for i in 1..raw.len() {
+            let b = raw[i]
+            if b < '0' || b > '9' { return .None }
+            cp = cp * 10u32 + (b - '0').to_u32()
+            if cp > 0x10FFFFu32 { return .None }
+        }
+        return scalar_to_str(cp)
+    }
+    .None
+}
+
+priv fn scalar_to_str(cp: u32) -> Option<str> {
+    if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return .None
+    }
+    .Some(std.text.from_scalar(cp))
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+priv fn parse_decimal_u64(s: str) -> Option<u64> {
+    let trimmed = std.text.trim(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.text.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn find_byte_from(bytes: [u8], start: u64, target: u8) -> Option<u64> {
+    for i in start..bytes.len() {
+        if bytes[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_byte_within(bytes: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    let lim = std.num.min(end, bytes.len())
+    for i in start..lim {
+        if bytes[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn matches_bytes_at(bytes: [u8], at: u64, needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if at + nb.len() > bytes.len() {
+        return false
+    }
+    for i in 0..nb.len() {
+        if bytes[at + i] != nb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subslice(bytes: [u8], start: u64, needle: str) -> Option<u64> {
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || start + nb.len() > bytes.len() {
+        return .None
+    }
+    let last = bytes.len() - nb.len() + 1
+    for i in start..last {
+        if bytes[i] == nb[0] && matches_bytes_at(bytes, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn json_str_any(root: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if root.get_view(k1) is .Some(v) { return v.as_str() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_str() }
+    }
+    .None
+}
+
+priv fn json_bool_any(root: std.json.Value, k1: str, k2: str) -> Option<bool> {
+    if root.get_view(k1) is .Some(v) { return v.as_bool() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_bool() }
+    }
+    .None
+}
+
+priv fn json_u64_any(root: std.json.Value, k1: str, k2: str) -> Option<u64> {
+    if root.get_view(k1) is .Some(v) { return v.as_u64() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_u64() }
+    }
+    .None
+}
+
+priv fn json_i64_any(root: std.json.Value, k1: str, k2: str) -> Option<i64> {
+    if root.get_view(k1) is .Some(v) { return v.as_i64() }
+    if k2 != k1 {
+        if root.get_view(k2) is .Some(v) { return v.as_i64() }
+    }
+    .None
+}
