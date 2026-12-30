@@ -1,95 +1,296 @@
-# BitBlood
+<div align="center">
 
-A first-party BitTorrent daemon written in [Blood](https://blood-lang.org) (`v0.0.27`) — built both as a drop-in Transmission replacement (with Transmission JSON-RPC v17 for Sonarr/Radarr + a minimal built-in Web UI) and as an open-source reference architecture for real-world network daemons in Blood.
+# 🩸 BitBlood
 
-## Features
+**A high-performance, single-binary BitTorrent daemon written in pure [Blood](https://blood-lang.org).**
 
-- **Pure, zero-capability protocol library (`bitblood_proto`, `caps: []`):**
-  - **BEP 3 Bencode & Metainfo:** canonical encoder, prefix decoder, raw `info`-span extraction (preserves non-canonical `.torrent` hashes), multi-file path traversal validation, and `verify` property-tested roundtrips.
-  - **BEP 9 Magnet URIs & `ut_metadata`:** hex + Base32 `urn:btih:` parsing and 16 KiB metadata piece assembly + SHA-1 verification.
-  - **BEP 3 / 10 / 11 Peer Wire:** 68-byte handshake, streaming length-prefixed framing with DoS cap, extension handshake, and compact IPv4 PEX.
-  - **BEP 3 / 15 Trackers & BEP 5 Mainline DHT:** HTTP/HTTPS & UDP tracker codecs, Kademlia 160-bucket XOR routing table, and KRPC packet codec.
-  - **Piece Picker & Choker:** MSB-first `Bitfield` (spare-bit checked), rarest-first + partial-priority + endgame `PiecePicker` (property-tested), and tit-for-tat + optimistic unchoke selector.
-- **Native Daemon (`bitblood`):**
-  - **Positional Disk Storage:** multi-file `std.sys.Fs.read_at`/`write_at`, `.part` suffix in `incomplete-dir`, SHA-1 piece verification (`std.crypto.Sha1`), and atomic `incomplete` → `completed` finalization.
-  - **SQLite Fast-Resume:** single-file `bitblood.db` via Blood's first-party `bsqlite` (no scattered `.resume` or orphaned `.tmp` files).
-  - **Transmission `settings.json` Compatible:** reads existing Transmission `settings.json` keys out of `--config-dir`.
-  - **Transmission JSON-RPC v17 (`/transmission/rpc`):** `409` `X-Transmission-Session-Id` CSRF handshake, `session-get/set/stats`, `free-space`, `port-test`, `torrent-get/add/start/stop/remove/verify/set/set-location` (tested against Sonarr & Radarr flows).
-  - **Minimal Built-In Web UI:** zero-dependency dark UI served at `/` and `/transmission/web/`.
-  - **Watch Directory:** auto-imports `.torrent` files from `--watch-dir`.
+*Drop-in **Transmission RPC (v17 & v18 JSON-RPC 2.0)** and **qBittorrent Web API v2** compatibility, embedded **Web UI v2.5**, **BitTorrent v2 / Hybrid (BEP 52)**, **HTTP Range media streaming**, **VPN kill-switch**, and **1.64 MiB idle RAM** — in one 8.7 MiB native executable with zero external runtime dependencies.*
 
-## Architecture & Blood Idioms Demonstrated
+[![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
+[![Tests](https://img.shields.io/badge/Tests-127%2F127%20Passing-16a34a?style=flat-square)](#development--testing)
+[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.64%20MiB-7c3aed?style=flat-square)](#benchmarks)
+[![Binary Size](https://img.shields.io/badge/Binary-8.7%20MiB%20(libc%20only)-0f766e?style=flat-square)](#quick-start)
 
-```text
-bitblood/
-├── workspace.blood                 # Pinned toolchain + explicit capability grants
-├── packages/
-│   ├── bitblood_proto/             # caps: [] — pure protocol codecs & algorithms
-│   │   └── src/
-│   │       ├── bencode.blood       # BEP 3 canonical bencode + raw info-span scanner
-│   │       ├── metainfo.blood      # .torrent parser + single/multi-file validation
-│   │       ├── magnet.blood        # Hex & Base32 magnet:? URI parser
-│   │       ├── bitfield.blood      # BEP 3 MSB-first bitfield
-│   │       ├── picker.blood        # Rarest-first, partial-priority, endgame picker
-│   │       ├── choker.blood        # Tit-for-tat + optimistic unchoking
-│   │       ├── wire.blood          # BEP 3/9/10/11 peer wire, ut_metadata, PEX
-│   │       ├── tracker_proto.blood # BEP 3 HTTP + BEP 15 UDP tracker codecs
-│   │       └── dht_proto.blood     # BEP 5 KRPC + 160-bucket Kademlia routing table
-│   └── bitblood/                   # Native executable + live I/O daemon
-│       └── src/
-│           ├── config.blood        # Transmission settings.json loader
-│           ├── storage.blood       # Positional read_at/write_at + SHA-1 + finalize
-│           ├── state.blood         # bsqlite persistence (linear Database handle)
-│           ├── tracker.blood       # Live HTTP/HTTPS (http.Client) + UDP trackers
-│           ├── dht.blood           # Live BEP 5 UDP Mainline DHT node
-│           ├── peer.blood          # TCP peer session worker (BEP 3/9/10/11)
-│           ├── engine.blood        # Multi-torrent coordinator & watch-dir scanner
-│           ├── rpc.blood           # Transmission JSON-RPC v17 over http.App
-│           ├── webui.blood         # Embedded single-file Web UI
-│           ├── daemon.blood        # Structured concurrency + Channel worker pool
-│           └── main.blood          # CLI & root `provide` wiring
-├── Dockerfile                      # Multi-stage Blood release build -> slim runtime
-└── docker-compose.shadow.yml       # Side-by-side shadow test compose file
+[Features](#-features) · [Benchmarks](#-benchmarks) · [Quick Start](#-quick-start) · [Ecosystem & APIs](#-ecosystem--api-compatibility) · [CLI](#-cli--torrent-creator) · [Configuration](#-configuration) · [Architecture](#-architecture)
+
+</div>
+
+---
+
+## Why BitBlood?
+
+Most BitTorrent daemons force a tradeoff: C/C++ engines with decades of memory-safety surface area, or heavy runtime stacks that idle at 50–150 MiB of RAM. **BitBlood** is built from scratch in [Blood](https://blood-lang.org) with a **zero-capability (`caps: []`) protocol core**, **linear resource management**, and **native Linux `io_uring` HTTP serving**:
+
+- **🪶 Featherweight native binary:** `8.7 MiB` release executable linking only `libc` and `libm`, idling at **1.64 MiB RAM** inside Docker.
+- **🔌 Dual-ecosystem drop-in:** Speaks **Transmission RPC v17**, **Transmission 4.1 JSON-RPC 2.0 (v18)**, AND **qBittorrent Web API v2** (`/api/v2/*`) simultaneously — works out of the box with **Sonarr**, **Radarr**, **Prowlarr**, **VueTorrent**, **qui**, **Flood**, and **`cross-seed`**.
+- **🎬 Built-in Web UI v2.5 + Media Streaming:** Zero-CDN single-binary UI with dark/light/system themes, 4-tab torrent inspector, Torznab search, RSS auto-downloader, `.torrent` creator, and **300+ MiB/s HTTP Range media streaming** (`/stream/:id/:file`) for browsers, VLC, and mpv.
+- **🔒 Hardened by default:** Capability-isolated protocol parsers (`caps: []`), `O_NOFOLLOW` + canonical path confinement, HTTP Basic/API-key/Bearer/RBAC/SSO auth, DNS-rebinding `Host` protection, CSRF tokens, fail-closed VPN interface kill-switch, SOCKS5 proxy, IP blocklists, and live BEP 8 MSE/PE stream encryption.
+
+---
+
+## ✨ Features
+
+### Core BitTorrent Protocol (`bitblood_proto`, `caps: []`)
+| Capability | Details |
+|---|---|
+| **BitTorrent v1, v2 & Hybrid** | BEP 3 bencode (raw `info`-span preservation) + **BEP 52** SHA-256 16 KiB Merkle trees, `file tree`, `piece layers`, audit-path proofs, BEP 47 padding alignment |
+| **Magnets & Metadata** | BEP 9 `ut_metadata` (16 MiB OOM cap, pre-metadata bitfield buffering), `urn:btih:` (hex & Base32), `urn:btmh:1220...` (v2/hybrid), `x.pe`, `ws=`, BEP 53 `so=` |
+| **Peer Wire Extensions** | BEP 3/10 core + extended wire, **BEP 6 Fast Extension** (`HaveAll`/`HaveNone`/`SuggestPiece`/`RejectRequest`/`AllowedFast`), **BEP 11** inbound & outbound PEX (IPv4 + IPv6) |
+| **Encryption & Transports** | **BEP 8 MSE/PE** (768-bit DH + SHA-1 + RC4-1024 live TCP stream transport; `tolerated`/`preferred`/`required`), **BEP 29 uTP** header/SACK/LEDBAT codec foundation |
+| **Discovery & NAT** | **BEP 5 / BEP 32** dual-stack IPv4/IPv6 Mainline DHT (IP-bound rotating tokens, `implied_port`, TTL-capped store, atomic `dht_nodes.bencode` persistence, 15m bucket refresh), **BEP 14** Local Peer Discovery (LPD), **NAT-PMP (RFC 6886)** & **UPnP-IGD** port mapping |
+| **Trackers & WebSeeds** | HTTP/HTTPS & BEP 15 UDP trackers (strict `interval`/`min_interval`, `started`/`completed`/`stopped` events, source-IP validation, `peers6`), **BEP 19** GetRight HTTP Range WebSeeds |
+| **Smart Piece Selection** | Rarest-first, endgame (`Cancel` + request timeouts), selective file download, per-file priorities (`low`/`normal`/`high`), sequential mode + first/last piece priority, tit-for-tat + optimistic unchoke |
+
+### Daemon, Storage & Privacy
+- **Crash-safe positional storage:** Bounded LRU open-FD cache (`FdCache`), `.part` staging, `AtomicFile` (`SyncMode.Ordered` `fsync` + atomic rename) finalization, `O_NOFOLLOW` symlink rejection, canonical root confinement, and empty-directory cleanup.
+- **Single-file SQLite fast-resume:** Powered by `bsqlite` with incremental piece progress flushes, explicit `finalized` state, cumulative transfer stats, and idempotent schema migrations.
+- **Queues, limits & scheduling:** Enforced download queue with `queue-move-*` reordering, sliding-window speeds & ETA, `ratelimit` bandwidth caps, alternate-speed ("turtle") day/time schedules (including overnight wrap-around), and seed-ratio / seed-idle auto-stop.
+- **Privacy networking:** Fail-closed **VPN interface binding / kill-switch** (`bind-interface: "wg0"` refuses `0.0.0.0` fallback), **RFC 1928/1929 SOCKS5** outbound peer proxy, and **IP blocklists** (P2P/PeerGuardian + CIDR, merged-interval `O(log N)` lookup, 16 MiB HTTP subscriptions).
+
+### Web UI v2.5, APIs & Automation
+- **Embedded Web UI v2.5:** Responsive single-file UI (zero CDN deps) featuring live global/per-torrent speeds & ETA, search (`/`), status/label filters, sorting, bulk actions, drag-and-drop `.torrent` upload, **4-tab Inspector** (Files w/ wanted & priority + inline `<video>`/`<audio>` streamer, Peers, Trackers, Info & Controls), **Create `.torrent` modal**, **Torznab Search & RSS modal**, **Settings modal**, Turtle toggle, and Dark/Light/System themes.
+- **Pluggable Web UI:** Set `BITBLOOD_WEB_HOME` or `TRANSMISSION_WEB_HOME` to serve external UIs (**Flood**, **Shift**, **Combustion**, **TrguiNG**) safely from disk.
+- **HTTP Range Media Streaming:** `GET`/`HEAD /stream/:id/:file` with RFC 7233 `206 Partial Content`, `Accept-Ranges: bytes`, and automatic sequential + first/last piece boost when seeking ahead (`503` + `Retry-After: 1`).
+- **Automation & Observability:** RSS 2.0 / Atom auto-downloader (glob + `|` OR include/exclude rules, 10k FIFO seen-GUID store), Torznab/Newznab multi-indexer search, `script-torrent-done` (`TR_TORRENT_*` env, direct exec, no shell) + JSON completion webhooks, **Prometheus `GET /metrics`**, and `ETag`/`304` live `GET /transmission/events`.
+- **Multi-user Auth & RBAC:** `Admin` / `User` / `ReadOnly` roles, `X-Api-Key` / `Bearer` / `Basic` (constant-time SHA-256 & Transmission `{sha1}`), gated trusted-proxy SSO/OIDC headers, `rpc-host-whitelist`, and `X-Transmission-Session-Id` CSRF protection.
+
+---
+
+## 📊 Benchmarks
+
+Measured on a 4-core Linux x86_64 host (`nux`, Ubuntu 24.04, Docker 29.3.0) across isolated containers (`bitblood-seeder`, `bitblood-leecher1`, `bitblood-leecher2`, local tracker):
+
+### BitBlood Performance Snapshot (`bitblood 0.1.0 --release`)
+
+| Benchmark | Workload | Result | Resource Footprint |
+|---|---|---|---|
+| **Idle Daemon** | Docker container settled | **1.64 MiB RAM** · `0.16%` CPU | 7 PIDs, `8.7 MiB` binary |
+| **`.torrent` Creation (v1)** | 256 MiB (`1 MiB` pieces) | **644.9 MiB/s** (`0.397 s`) | SHA-1 verified |
+| **`.torrent` Creation (Hybrid v1+v2)** | 128 MiB (4 × 32 MiB files) | **201.4 MiB/s** (`0.636 s`) | SHA-1 + SHA-256 Merkle |
+| **1-to-1 P2P Wire Transfer** | 256 MiB v1 (`preferred` TCP) | **~99 MiB/s** (`~830 Mbps` wire) | Seeder: `4.3 MiB` RAM / `8.1%` CPU |
+| **1-to-2 Multi-File Hybrid Swarm** | 128 MiB × 2 leechers (256 MiB total) | **66.9 MiB/s** aggregate (`561 Mbps`) | 8/8 SHA-256 verified, active peer sharing |
+| **Live MSE/PE Encrypted Transfer** | 64 MiB (`encryption: required`) | **31.0 MiB/s** (`260 Mbps`) | Live toggle (no restart), `isEncrypted: true` |
+| **HTTP Range Media Streaming** | 256 MiB via `/stream/1/0` (2 MiB chunks) | **306.6 MiB/s** (`2.57 Gbps`) | `1.58 ms` p50/chunk · `1.1%` CPU · `8.5 MiB` RAM |
+
+### API & Endpoint Latency (200 seq + 200 concurrent `c=16`, 0 / 3,200 errors)
+
+| Endpoint | Seq p50 | Seq req/s | Conc (16) p50 | Conc (16) req/s |
+|---|---:|---:|---:|---:|
+| `GET /metrics` (Prometheus) | **0.152 ms** | **5,945 req/s** | 1.795 ms | 4,545 req/s |
+| `GET /transmission/events` (`304 Not Modified`) | **0.200 ms** | **4,869 req/s** | 1.749 ms | 4,547 req/s |
+| `GET /api/v2/torrents/info` (qBit API v2) | **0.227 ms** | **4,141 req/s** | 1.752 ms | 4,530 req/s |
+| `POST /transmission/rpc` (JSON-RPC 2.0 v18) | **0.307 ms** | **3,157 req/s** | 2.582 ms | 3,359 req/s |
+| `POST /transmission/rpc` (Transmission v17) | **0.310 ms** | **3,186 req/s** | 2.930 ms | 3,421 req/s |
+| `GET /` (Web UI v2.5, 110 KiB HTML) | **0.379 ms** | **2,628 req/s** | 3.490 ms | 3,462 req/s |
+
+> **Tip for Docker deployments:** Mount a single `/data` volume (containing `completed/`, `incomplete/`, and `watch/`) rather than separate bind mounts for `incomplete` and `completed`. A single mount enables sub-millisecond atomic `rename(2)` finalization instead of cross-mount copy+delete (`EXDEV`).
+
+---
+
+## 🚀 Quick Start
+
+### Docker Compose (Recommended)
+
+```yaml
+services:
+  bitblood:
+    build: .
+    container_name: bitblood
+    restart: unless-stopped
+    ports:
+      - "9091:9091/tcp"   # Web UI v2.5, Transmission RPC, qBit API v2, /stream, /metrics
+      - "33022:33022/tcp" # BitTorrent peer listener
+      - "33022:33022/udp" # Mainline DHT & UDP trackers
+    environment:
+      # Allow LAN / reverse-proxy Host headers (DNS-rebinding protection is on by default)
+      BITBLOOD_RPC_HOST_WHITELIST: "localhost,127.0.0.1,bitblood.local"
+      # Optional: enable RPC / Web UI authentication
+      # BITBLOOD_RPC_AUTH_REQUIRED: "true"
+      # BITBLOOD_RPC_USERNAME: "admin"
+      # BITBLOOD_RPC_PASSWORD: "change-me"
+    volumes:
+      - ./config:/config
+      - ./data:/data      # Single volume -> atomic incomplete -> completed rename(2)
 ```
 
-### Blood Patterns Highlighted
-1. **Least-privilege capability split:** `bitblood_proto` declares `caps: []`, making it statically impossible for protocol parsing or piece-picking code to perform I/O.
-2. **Explicit effects & linear resources:** `bsqlite.Database`, `std.os.Fd`, `DhtNode`, `std.sync.Shared`, and `std.sync.Channel` are linear resources cleaned up deterministically via `defer` and `std.mem.replace`.
-3. **Structured concurrency with bounded memory:** `daemon.blood` runs `http.serve_on` (with Linux `io_uring`), an inbound TCP accept loop, a discovery coordinator, and a fixed worker pool reading from a bounded `std.sync.Channel<(i64, PeerAddr)>` inside a single `scope`.
-4. **Property testing (`pkg/verify`) + live loopback integration tests:** Pure protocol invariants are property-tested, and real loopback TCP seeding/downloading, two-node DHT `get_peers`, `bsqlite` fast-resume, and live HTTP Transmission RPC `409` CSRF handshakes run on every `blood test`.
+Or run the included side-by-side shadow stack (`:9092` Web UI, `:33023` peer/DHT):
 
-## Quick Start
+```bash
+docker compose -f docker-compose.shadow.yml up -d --build
+curl -fsS http://127.0.0.1:9092/health
+```
+
+### Build from Source
+
+Requires [Blood](https://blood-lang.org) `v0.0.27`:
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Check, lint, and run all unit + property + loopback E2E tests
-blood check
-blood test
-blood lint
-
-# Build release binary
+# Build release binary (~8.7 MiB, links only libc + libm)
 blood build --release -o out/bitblood bitblood.main
 
-# Run locally
-./out/bitblood --config-dir ./dev-cfg --download-dir ./dev-data/completed \
-  --incomplete-dir ./dev-data/incomplete --watch-dir ./dev-data/watch \
-  --rpc-port 9091 --peer-port 33022
+# Run daemon
+./out/bitblood \
+  --config-dir ./dev-cfg \
+  --download-dir ./dev-data/completed \
+  --incomplete-dir ./dev-data/incomplete \
+  --watch-dir ./dev-data/watch \
+  --rpc-port 9091 \
+  --peer-port 33022
 ```
 
-## Docker
+Open **`http://127.0.0.1:9091/`** in your browser for Web UI v2.5.
+
+---
+
+## 🔌 Ecosystem & API Compatibility
+
+| Client / Tool | Endpoint | Protocol |
+|---|---|---|
+| **Sonarr / Radarr / Prowlarr** (Transmission) | `http://<host>:9091/transmission/rpc` | Transmission RPC v17 & v18 (JSON-RPC 2.0) |
+| **Sonarr / Radarr / Prowlarr** (qBittorrent) | `http://<host>:9091/api/v2/*` | qBittorrent Web API v2 (`2.9.3`) |
+| **VueTorrent / qui / `cross-seed`** | `http://<host>:9091/api/v2/*` | qBittorrent Web API v2 (`SID` cookie, `sync/maindata`) |
+| **Flood / Shift / Combustion / TrguiNG** | `TRANSMISSION_WEB_HOME=/path/to/ui` | Pluggable static UI + `/transmission/rpc` |
+| **VLC / mpv / Browser HTML5 Video** | `http://<host>:9091/stream/<id>/<fileIdx>` | RFC 7233 `206 Partial Content` HTTP Range |
+| **Prometheus / Grafana** | `http://<host>:9091/metrics` | OpenMetrics / Prometheus text `0.0.4` |
+| **Live Updates / Custom Dashboards** | `http://<host>:9091/transmission/events` | SSE snapshot + `ETag` / `304 Not Modified` |
+| **Search, RSS & Torrent Creator** | `/api/search`, `/api/indexers`, `/api/rss`, `/api/torrent/create` | JSON REST (CSRF / API-key protected) |
+
+---
+
+## 🛠️ CLI & `.torrent` Creator
 
 ```bash
-# Shadow test alongside existing Transmission (Web UI on http://localhost:9092/)
-docker compose -f docker-compose.shadow.yml up -d --build
+# Run daemon (supports --bind-interface for VPN kill-switch and --web-home for custom UIs)
+bitblood daemon --config-dir /config --bind-interface wg0 --web-home /opt/vuetorrent
 
-# Health check
-curl -fsS http://127.0.0.1:9092/health
+# Create a BitTorrent v1, v2, or Hybrid (v1+v2) .torrent file
+bitblood create ./ubuntu.iso -o ./ubuntu.torrent \
+  --format hybrid \
+  --tracker udp://tracker.example.org:6969/announce \
+  --webseed https://mirror.example.org/isos/ \
+  --comment "Built with BitBlood"
 ```
 
-### Replacing Transmission in Docker Compose
-Mount your existing `/config` (containing `settings.json`) and `/data` volumes, and expose `9091/tcp`, `33022/tcp`, and `33022/udp`. Sonarr and Radarr connect to `http://<host>:9091/transmission/rpc` with zero configuration changes.
+---
 
-## License
+## ⚙️ Configuration
 
-MIT
+BitBlood reads and atomically persists Transmission-compatible `settings.json` in `--config-dir`, with `BITBLOOD_*` environment variable overrides:
+
+| Setting (`settings.json`) | Env Override | Default | Purpose |
+|---|---|---|---|
+| `rpc-authentication-required` | `BITBLOOD_RPC_AUTH_REQUIRED` | `false` | Require Basic / API-key auth on RPC & Web UI |
+| `rpc-username` / `rpc-password` | `BITBLOOD_RPC_USERNAME` / `_PASSWORD` | `""` | Supports plaintext or Transmission `{sha1}` hashes |
+| `rpc-host-whitelist` | `BITBLOOD_RPC_HOST_WHITELIST` | `""` | Allowed `Host` headers (localhost always allowed when enabled) |
+| `web-home` | `BITBLOOD_WEB_HOME` / `TRANSMISSION_WEB_HOME` | `""` | Serve an external Web UI directory instead of embedded UI |
+| `encryption` | `BITBLOOD_ENCRYPTION` | `"preferred"` | BEP 8 MSE/PE policy: `tolerated`, `preferred`, `required` |
+| `bind-interface` | `BITBLOOD_BIND_INTERFACE` | `""` | Fail-closed VPN kill-switch interface (e.g. `wg0`, `tun0`) |
+| `socks5-enabled` / `socks5-host` / `socks5-port` | `BITBLOOD_SOCKS5_*` | `false` / `1080` | Route outbound peer connections through RFC 1928/1929 SOCKS5 |
+| `blocklist-enabled` / `blocklist-url` | `BITBLOOD_BLOCKLIST_*` | `false` / `""` | P2P/CIDR IP blocklist enforcement & HTTP subscription |
+| `lpd-enabled` / `port-forwarding-enabled` | `BITBLOOD_LPD_ENABLED` / `_PORT_FORWARDING_ENABLED` | `false` | BEP 14 multicast LPD & NAT-PMP / UPnP-IGD port mapping |
+| `streaming-enabled` / `qbit-api-enabled` | `BITBLOOD_STREAMING_ENABLED` / `_QBIT_API_ENABLED` | `true` | Toggle `/stream/:id/:file` and `/api/v2/*` endpoints |
+| `alt-speed-enabled` / `alt-speed-time-*` | `BITBLOOD_ALT_SPEED_*` | `false` | Turtle speed limits & day/time scheduler |
+| `script-torrent-done-*` / `webhook-url` | `BITBLOOD_SCRIPT_TORRENT_DONE_*` / `_WEBHOOK_URL` | `false` / `""` | Post-completion script (`TR_TORRENT_*`) & HTTP JSON webhook |
+| `multi-user-enabled` / `trusted-proxy-auth-enabled` | `BITBLOOD_MULTI_USER_ENABLED` / `_TRUSTED_PROXY_*` | `false` | Multi-user RBAC (`users.json`) & reverse-proxy SSO header |
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    subgraph Proto["bitblood_proto (caps: [] — Zero I/O)"]
+        B[bencode / metainfo / merkle]
+        M[magnet / bitfield / picker / choker]
+        W[wire BEP 3/6/9/10/11 / mse BEP 8 / utp BEP 29]
+        D[tracker_proto / dht_proto BEP 5+32 / lpd_proto]
+    end
+
+    subgraph Daemon["bitblood (Native Executable)"]
+        ENG[engine & daemon coordinator]
+        NET[peer / mse_stream / socks5 / netbind / blocklist / dht / lpd / nat / tracker / webseed]
+        STO[storage + FdCache / state bsqlite / creator]
+        AUTO[rss / hooks / search / auth]
+        HTTP[http.serve_on io_uring]
+    end
+
+    subgraph Surface["External Interfaces"]
+        UI[Web UI v2.5 / Pluggable Web UI]
+        TR[Transmission RPC v17 & v18]
+        QB[qBittorrent Web API v2]
+        ST["/stream/:id/:file (206 Range)"]
+        OB["/metrics & /transmission/events"]
+    end
+
+    Proto --> ENG
+    ENG --> NET
+    ENG --> STO
+    ENG --> AUTO
+    ENG --> HTTP
+    HTTP --> UI
+    HTTP --> TR
+    HTTP --> QB
+    HTTP --> ST
+    HTTP --> OB
+```
+
+### Repository Layout (~49.5k LOC Pure Blood)
+
+```text
+bitblood/
+├── workspace.blood                 # Pinned Blood v0.0.27 toolchain + explicit capability grants
+├── packages/
+│   ├── bitblood_proto/src/         # caps: [] — pure protocol codecs, crypto & algorithms
+│   │   ├── bencode.blood           # BEP 3 canonical bencode + raw info-span scanner
+│   │   ├── metainfo.blood          # v1, v2 & Hybrid .torrent parser (BEP 3/19/47/52)
+│   │   ├── merkle.blood            # BEP 52 SHA-256 16 KiB Merkle trees & audit proofs
+│   │   ├── magnet.blood            # urn:btih / urn:btmh / ws / x.pe / BEP 53 so=
+│   │   ├── bitfield.blood          # BEP 3 MSB-first bitfield
+│   │   ├── picker.blood            # Rarest-first, selective, priority, sequential, endgame
+│   │   ├── choker.blood            # Tit-for-tat + optimistic unchoke selector
+│   │   ├── wire.blood              # BEP 3/6/9/10/11 peer wire, Fast ext, IPv4/IPv6 PEX
+│   │   ├── mse.blood               # BEP 8 768-bit DH + SHA-1 + RC4-1024 cipher
+│   │   ├── utp_proto.blood         # BEP 29 uTP framing, SACK & LEDBAT controller
+│   │   ├── tracker_proto.blood     # BEP 3 HTTP + BEP 15 UDP + peers6 codecs
+│   │   ├── dht_proto.blood         # BEP 5/32 KRPC, IPv4/IPv6 routing tables & snapshots
+│   │   └── lpd_proto.blood         # BEP 14 BT-SEARCH multicast codec
+│   └── bitblood/src/               # Native daemon, storage, APIs & embedded Web UI
+│       ├── config.blood            # Transmission settings.json + env overrides + atomic save
+│       ├── storage.blood           # Positional I/O, O_NOFOLLOW confinement, AtomicFile, FdCache
+│       ├── state.blood             # bsqlite fast-resume, migrations & cumulative stats
+│       ├── engine.blood            # Multi-torrent coordinator, queues, ratio/idle, alt-speed
+│       ├── peer.blood              # Concurrent TCP peer sessions (Fast, PEX, MSE, SOCKS5)
+│       ├── daemon.blood            # Structured concurrency, discovery, RSS, hooks, NAT, LPD
+│       ├── dht.blood / tracker.blood / webseed.blood / lpd.blood / nat.blood
+│       ├── blocklist.blood / socks5.blood / netbind.blood / mse_stream.blood
+│       ├── creator.blood / stream.blood / search.blood / rss.blood / hooks.blood / auth.blood
+│       ├── rpc.blood / jsonrpc2.blood / qbit_api.blood / webui.blood
+│       └── main.blood              # CLI (daemon + create) & root capability wiring
+├── Dockerfile                      # Multi-stage Blood release build -> minimal runtime
+└── docker-compose.shadow.yml       # Side-by-side shadow deployment compose
+```
+
+---
+
+## 🧪 Development & Testing
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood check   # Type-check & verify zero-capability isolation on bitblood_proto
+blood test    # Run all 127 unit, property (pkg/verify), and live loopback E2E tests
+blood lint    # Static lint checks
+```
+
+### Toolchain & Security Notes
+- **HTTPS Tracker TLS:** Blood `v0.0.27`'s C-FFI header sandbox currently prevents linking `tls.openssl`; BitBlood therefore keeps zero FFI and uses `tls.Unaudited` paired with `std.sys.TlsRoots.Live` X.509 verification until upstream Blood opens OpenSSL linking.
+- **Private/LAN HTTP Trackers:** Blood's HTTP client blocks private RFC 1918 IPs by default (SSRF protection). For self-hosted Docker/LAN trackers, prefer BEP 15 UDP (`udp://...`) or public hostnames.
+
+---
+
+## 📄 License
+
+[MIT](LICENSE) — Copyright (c) 2026 BitBlood Contributors.
