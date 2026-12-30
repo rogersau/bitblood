@@ -1,5 +1,22 @@
 namespace bitblood.rpc_tests
 
+// Simple loopback HTTP server layer serving a `.torrent` payload for testing `torrent-add` HTTP URLs.
+priv const ROUTE_TEST_TORRENT: u32 = 1u32
+
+priv layer TorrentFixtureApp(payload: std.sync.Shared<std.sync.Mutex<Vec<u8>>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/sample.torrent", ROUTE_TEST_TORRENT)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == ROUTE_TEST_TORRENT {
+            let data = std.sync.Shared.with_mutex(payload) { v => v.clone() }
+            return http.Response.bytes(200u16, data)
+                .with_header("Content-Type", "application/x-bittorrent")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
 test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
     provide {
         std.sys.Host,
@@ -40,7 +57,12 @@ test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
 
         // 2. torrent-add via base64 metainfo (Sonarr/Radarr path)
         let payload: Vec<u8> = Vec.filled(16384, 0x77u8)
-        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("Show.S01E01.mkv", payload, 16384, .None)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent(
+            "Show.S01E01.mkv",
+            payload,
+            16384,
+            .Some("http://tracker.example.org/announce"),
+        )
         let b64 = std.enc.base64_str(raw_t, std.enc.Base64.Standard)
         let add_args = std.json.decode<std.json.Value>(
             "{\"metainfo\":${std.json.encode(b64)},\"paused\":false,\"labels\":[\"tv\"]}",
@@ -61,11 +83,67 @@ test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
         let mag_v = std.json.decode<std.json.Value>(mag_raw)?
         assert mag_v.get("result")?.as_str() == .Some("success")
 
-        // 4. torrent-get returns both torrents with Sonarr/Radarr fields
+        // 4. torrent-get returns both torrents with full Transmission v17 fields when `fields` omitted
         let tg_raw = bitblood.rpc.dispatch_rpc(shared, "torrent-get", std.json.Value.Null, .Some(4))
         let tg_v = std.json.decode<std.json.Value>(tg_raw)?
         let torrents = tg_v.get("arguments")?.get("torrents")?
         assert torrents.len() == 2
+        let t0 = torrents.at(0)?
+        assert t0.get("files")?.len() == 1
+        assert t0.get("files")?.at(0)?.get("name")?.as_str() == .Some("Show.S01E01.mkv")
+        assert t0.get("files")?.at(0)?.get("length")?.as_u64() == .Some(16384)
+        assert t0.get("fileStats")?.len() == 1
+        assert t0.get("wanted")?.len() == 1
+        assert t0.get("priorities")?.len() == 1
+        assert t0.get("trackers")?.len() == 1
+        assert t0.get("trackers")?.at(0)?.get("announce")?.as_str() == .Some("http://tracker.example.org/announce")
+        assert t0.get("trackerStats")?.len() == 1
+        assert t0.get("peers")?.is_array()
+        let mag_link = t0.get("magnetLink")?.as_str() ?? ""
+        assert mag_link.starts_with("magnet:?xt=urn:btih:")
+        assert mag_link.contains("Show.S01E01.mkv")
+
+        // 4b. torrent-get honors requested `fields` array strictly
+        let filtered_args = std.json.decode<std.json.Value>(
+            "{\"ids\":[${tid}],\"fields\":[\"id\",\"name\",\"magnetLink\",\"files\",\"trackers\"]}",
+        )?
+        let tf_raw = bitblood.rpc.dispatch_rpc(shared, "torrent-get", filtered_args, .Some(41))
+        let tf_v = std.json.decode<std.json.Value>(tf_raw)?
+        let tf0 = tf_v.get("arguments")?.get("torrents")?.at(0)?
+        assert tf0.get("id")?.as_i64() == .Some(tid)
+        assert tf0.get("name")?.as_str() == .Some("Show.S01E01.mkv")
+        assert tf0.get("magnetLink")?.as_str().is_some()
+        assert tf0.get("files")?.len() == 1
+        assert tf0.get("trackers")?.len() == 1
+        assert tf0.get_view("totalSize").is_none()
+        assert tf0.get_view("peers").is_none()
+        assert tf0.get_view("downloadDir").is_none()
+
+        // 4c. torrent-set updates limits, ratio settings, trackers, and labels
+        let set_args = std.json.decode<std.json.Value>(
+            "{\"ids\":[${tid}],\"downloadLimit\":500,\"downloadLimited\":true,\"uploadLimit\":250,\"uploadLimited\":true,\"seedRatioLimit\":1.5,\"seedRatioMode\":1,\"honorsSessionLimits\":false,\"trackerAdd\":[\"http://tracker2.example.org/announce\"],\"trackerRemove\":[0]}",
+        )?
+        let set_v = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-set", set_args, .None),
+        )?
+        assert set_v.get("result")?.as_str() == .Some("success")
+        let after_set = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-get",
+                std.json.decode<std.json.Value>("{\"ids\":[${tid}]}")?,
+                .None,
+            ),
+        )?
+        let ts0 = after_set.get("arguments")?.get("torrents")?.at(0)?
+        assert ts0.get("downloadLimit")?.as_u64() == .Some(500)
+        assert ts0.get("downloadLimited")?.as_bool() == .Some(true)
+        assert ts0.get("uploadLimit")?.as_u64() == .Some(250)
+        assert ts0.get("uploadLimited")?.as_bool() == .Some(true)
+        assert ts0.get("seedRatioMode")?.as_i64() == .Some(1)
+        assert ts0.get("honorsSessionLimits")?.as_bool() == .Some(false)
+        assert ts0.get("trackers")?.len() == 1
+        assert ts0.get("trackers")?.at(0)?.get("announce")?.as_str() == .Some("http://tracker2.example.org/announce")
 
         // 5. torrent-stop & torrent-remove
         let stop_args = std.json.decode<std.json.Value>("{\"ids\":[${tid}]}")?
@@ -150,4 +228,430 @@ test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
             assert r_ok.text()?.contains("\"rpc-version\":17")
         }
     }
+}
+
+test "RPC Basic Auth, Host DNS-rebinding rejection, and custom rpc-url" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_auth_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Verify Transmission salted SHA-1 password verification + plaintext verification.
+        let hashed_pw = bitblood.config.hash_transmission_password("s3cr3t:pass", "AbCd1234")
+        assert hashed_pw.starts_with("{")
+        assert hashed_pw.len() == 49
+        assert bitblood.config.verify_rpc_password(hashed_pw, "s3cr3t:pass")
+        assert !bitblood.config.verify_rpc_password(hashed_pw, "wrong")
+        assert bitblood.config.verify_rpc_password("plainpw", "plainpw")
+        assert !bitblood.config.verify_rpc_password("plainpw", "other")
+
+        // Verify IP whitelist matching (exact, wildcard, CIDR).
+        assert bitblood.rpc.is_ip_allowed("127.0.0.1", "127.0.0.1,::1")
+        assert bitblood.rpc.is_ip_allowed("::1", "127.0.0.1,::1")
+        assert bitblood.rpc.is_ip_allowed("192.168.42.15", "127.0.0.1,192.168.*.*")
+        assert bitblood.rpc.is_ip_allowed("10.20.30.40", "10.0.0.0/8")
+        assert !bitblood.rpc.is_ip_allowed("172.16.0.1", "127.0.0.1,10.0.0.0/8,192.168.1.0/24")
+
+        // Verify Host header DNS rebinding unit checks.
+        let host_cfg = bitblood.config.DaemonConfig {
+            rpc_host_whitelist_enabled: true,
+            rpc_host_whitelist: "bitblood.lan,*.home.local",
+        }
+        assert bitblood.rpc.is_host_allowed("localhost:9091", host_cfg)
+        assert bitblood.rpc.is_host_allowed("127.0.0.1:9091", host_cfg)
+        assert bitblood.rpc.is_host_allowed("[::1]:9091", host_cfg)
+        assert bitblood.rpc.is_host_allowed("bitblood.lan:9091", host_cfg)
+        assert bitblood.rpc.is_host_allowed("nas.home.local", host_cfg)
+        assert !bitblood.rpc.is_host_allowed("evil.attacker.com:9091", host_cfg)
+        assert !bitblood.rpc.is_host_allowed("", host_cfg)
+
+        // Spin up live RPC server with Basic Auth ({sha1} hash), Host whitelist, and custom rpc-url `/custom/`.
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: tmp.join("completed")?,
+            incomplete_dir: tmp.join("incomplete")?,
+            watch_dir: tmp.join("watch")?,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_url: "/custom/",
+            rpc_authentication_required: true,
+            rpc_username: "admin",
+            rpc_password: hashed_pw,
+            rpc_host_whitelist_enabled: true,
+            rpc_host_whitelist: "trusted.local",
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, tmp.join("bitblood.db")?)
+        let expected_sid = eng.session_id.clone()
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // 1. Default /transmission/rpc is 404 when rpc-url is /custom/
+            let r404 = http.Client.get("http://127.0.0.1:${port}/transmission/rpc")?
+            assert r404.status == 404u16
+
+            // 2. Unauthenticated RPC and Web UI requests must return 401 + WWW-Authenticate
+            let r401_rpc = http.Client.get("http://127.0.0.1:${port}/custom/rpc")?
+            assert r401_rpc.status == 401u16
+            let www_auth = r401_rpc.header("WWW-Authenticate") ?? ""
+            assert www_auth.contains("Basic")
+            assert www_auth.contains("BitBlood")
+
+            let r401_ui = http.Client.get("http://127.0.0.1:${port}/custom/web/")?
+            assert r401_ui.status == 401u16
+
+            // 3. Wrong credentials return 401
+            let bad_b64 = std.enc.base64_str(std.bytes.of_str("admin:wrongpass"), std.enc.Base64.Standard)
+            let bad_opts = http.RequestOptions {
+                headers: [("Authorization", "Basic ${bad_b64}")],
+            }
+            let r401_bad = http.Client.get("http://127.0.0.1:${port}/custom/rpc", bad_opts)?
+            assert r401_bad.status == 401u16
+
+            // 4. Valid credentials get 409 CSRF handshake -> 200 on POST, and 200 on Web UI
+            let good_b64 = std.enc.base64_str(std.bytes.of_str("admin:s3cr3t:pass"), std.enc.Base64.Standard)
+            let good_get_opts = http.RequestOptions {
+                headers: [("Authorization", "Basic ${good_b64}")],
+            }
+            let r409 = http.Client.get("http://127.0.0.1:${port}/custom/rpc", good_get_opts)?
+            assert r409.status == 409u16
+            let sid = r409.header("X-Transmission-Session-Id") ?? ""
+            assert sid == expected_sid
+
+            let good_ui_opts = http.RequestOptions {
+                headers: [("Authorization", "Basic ${good_b64}")],
+            }
+            let r_ui = http.Client.get("http://127.0.0.1:${port}/custom/web/", good_ui_opts)?
+            assert r_ui.status == 200u16
+            assert r_ui.text()?.contains("/custom/rpc")
+
+            let good_post_opts = http.RequestOptions {
+                headers: [
+                    ("Authorization", "Basic ${good_b64}"),
+                    ("Content-Type", "application/json"),
+                    ("X-Transmission-Session-Id", sid),
+                ],
+            }
+            let r200 = http.Client.post(
+                "http://127.0.0.1:${port}/custom/rpc",
+                http.ClientBody.Text("{\"method\":\"session-get\",\"tag\":7}"),
+                good_post_opts,
+            )?
+            assert r200.status == 200u16
+            assert r200.text()?.contains("\"result\":\"success\"")
+
+            // 5. DNS rebinding attack: forged Host header on raw TCP socket must return 421
+            let sock = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move sock)
+            let raw_req = "GET /custom/rpc HTTP/1.1\r\nHost: evil.rebind.example:9091\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(sock, std.bytes.of_str(raw_req))?
+            let rx = std.bytes.Bytes.with_capacity(1024)
+            let _ = std.sys.Net.recv_upto(sock, mut rx, 1024)?
+            let status_line = rx.to_str() ?? ""
+            assert status_line.starts_with("HTTP/1.1 421")
+        }
+    }
+}
+
+test "Path confinement, torrent-set-location move, HTTP torrent-add, free-space, port-test, and session-set persistence" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_confine_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let config_dir = tmp.join("config")?
+        let completed_dir = tmp.join("completed")?
+        let incomplete_dir = tmp.join("incomplete")?
+        let watch_dir = tmp.join("watch")?
+        let outside_dir = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(completed_dir)?
+        std.sys.Fs.make_dir_all(incomplete_dir)?
+        std.sys.Fs.make_dir_all(watch_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            download_dir: completed_dir.clone(),
+            incomplete_dir: incomplete_dir.clone(),
+            incomplete_dir_enabled: false,
+            watch_dir: watch_dir.clone(),
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            peer_port: 0u16,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, tmp.join("bitblood.db")?)
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let payload: Vec<u8> = Vec.filled(16384, 0x5Au8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("confined.bin", payload, 16384, .None)
+        let b64 = std.enc.base64_str(raw_t, std.enc.Base64.Standard)
+
+        // 1. Reject `..` traversal and outside `download-dir` on `torrent-add`
+        let bad_dl1 = std.json.decode<std.json.Value>(
+            "{\"metainfo\":${std.json.encode(b64)},\"download-dir\":${std.json.encode("${completed_dir}/../outside")}}",
+        )?
+        let res_bad_dl1 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", bad_dl1, .None),
+        )?
+        assert res_bad_dl1.get("result")?.as_str() != .Some("success")
+
+        let bad_dl2 = std.json.decode<std.json.Value>(
+            "{\"metainfo\":${std.json.encode(b64)},\"download-dir\":${std.json.encode(outside_dir)}}",
+        )?
+        let res_bad_dl2 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", bad_dl2, .None),
+        )?
+        assert res_bad_dl2.get("result")?.as_str() != .Some("success")
+
+        // 2. Reject outside local `filename` (including file:// and symlink escape!)
+        let outside_torrent = std.path.join(outside_dir, "secret.torrent")
+        std.sys.Fs.write(outside_torrent, raw_t.clone())?
+        let bad_fn1 = std.json.decode<std.json.Value>(
+            "{\"filename\":${std.json.encode(outside_torrent)}}",
+        )?
+        let res_bad_fn1 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", bad_fn1, .None),
+        )?
+        assert res_bad_fn1.get("result")?.as_str() != .Some("success")
+
+        let bad_fn2 = std.json.decode<std.json.Value>(
+            "{\"filename\":${std.json.encode("file://${outside_torrent}")}}",
+        )?
+        let res_bad_fn2 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", bad_fn2, .None),
+        )?
+        assert res_bad_fn2.get("result")?.as_str() != .Some("success")
+
+        let escape_link = std.path.join(watch_dir, "escape.torrent")
+        std.sys.Fs.symlink(outside_torrent, escape_link)?
+        let bad_fn3 = std.json.decode<std.json.Value>(
+            "{\"filename\":${std.json.encode(escape_link)}}",
+        )?
+        let res_bad_fn3 = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", bad_fn3, .None),
+        )?
+        assert res_bad_fn3.get("result")?.as_str() != .Some("success")
+
+        // 3. Confined local `.torrent` inside watch_dir succeeds, and `torrent-set-location` with `move: true` moves data!
+        let ok_torrent = std.path.join(watch_dir, "ok.torrent")
+        std.sys.Fs.write(ok_torrent, raw_t)?
+        // Pre-seed completed file on disk so torrent is finalized and has on-disk data to move.
+        std.sys.Fs.write(std.path.join(completed_dir, "confined.bin"), payload)?
+        let ok_add = std.json.decode<std.json.Value>(
+            "{\"filename\":${std.json.encode(ok_torrent)}}",
+        )?
+        let res_ok_add = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-add", ok_add, .None),
+        )?
+        assert res_ok_add.get("result")?.as_str() == .Some("success")
+        let tid = res_ok_add.get("arguments")?.get("torrent-added")?.get("id")?.as_i64() ?? -1
+        assert tid > 0
+
+        // Reject outside `torrent-set-location`
+        let bad_loc = std.json.decode<std.json.Value>(
+            "{\"ids\":[${tid}],\"location\":${std.json.encode(outside_dir)},\"move\":true}",
+        )?
+        let res_bad_loc = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-set-location", bad_loc, .None),
+        )?
+        assert res_bad_loc.get("result")?.as_str() != .Some("success")
+
+        // Valid confined `torrent-set-location` with `move: true` moves file on disk
+        let sub_dest = std.path.join(completed_dir, "moved_sub")
+        let good_loc = std.json.decode<std.json.Value>(
+            "{\"ids\":[${tid}],\"location\":${std.json.encode(sub_dest)},\"move\":true}",
+        )?
+        let res_good_loc = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "torrent-set-location", good_loc, .None),
+        )?
+        assert res_good_loc.get("result")?.as_str() == .Some("success")
+        assert std.sys.Fs.exists(std.path.join(sub_dest, "confined.bin"))?
+        assert !std.sys.Fs.exists(std.path.join(completed_dir, "confined.bin"))?
+
+        // 4. `torrent-add` via `http://` URL fetches safely over loopback HTTP
+        let payload2: Vec<u8> = Vec.filled(16384, 0x3Cu8)
+        let raw_t2 = bitblood_proto.metainfo.build_single_file_torrent("from-http.iso", payload2, 16384, .None)
+        let fix_shared = std.sync.Shared.new_mutex(move raw_t2)
+        defer std.sync.Shared.release_mutex(move fix_shared)
+        let fix_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move fix_listener)
+        let fix_port = std.sys.Net.local_port(fix_listener)?
+        let fix_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move fix_stop)
+
+        scope {
+            let fix_task = fork {
+                let fp = fix_shared.share()
+                defer std.sync.Shared.release_mutex(move fp)
+                let fs = fix_stop.share()
+                defer std.sync.Shared.release_atomic(move fs)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { TorrentFixtureApp(fp) } {
+                    try {
+                        http.serve_on(fix_listener, opts) { _ms =>
+                            let s = std.sync.Shared.with(fs) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if s { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(fix_stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move fix_task)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let url_args = std.json.decode<std.json.Value>(
+                "{\"filename\":\"http://127.0.0.1:${fix_port}/sample.torrent\"}",
+            )?
+            let url_res = std.json.decode<std.json.Value>(
+                bitblood.rpc.dispatch_rpc(shared, "torrent-add", url_args, .None),
+            )?
+            assert url_res.get("result")?.as_str() == .Some("success")
+            assert url_res.get("arguments")?.get("torrent-added")?.get("name")?.as_str() == .Some("from-http.iso")
+        }
+
+        // 5. `free-space` reports real filesystem stats (not hardcoded 1 TiB) and rejects outside paths
+        let fs_args = std.json.decode<std.json.Value>("{\"path\":${std.json.encode(completed_dir)}}")?
+        let fs_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "free-space", fs_args, .None),
+        )?
+        assert fs_res.get("result")?.as_str() == .Some("success")
+        let avail = fs_res.get("arguments")?.get("size-bytes")?.as_u64() ?? 0
+        let total = fs_res.get("arguments")?.get("total_size")?.as_u64() ?? 0
+        assert total > 0
+        assert avail <= total
+        assert !(avail == 1099511627776 && total == 2199023255552)
+
+        let fs_bad = std.json.decode<std.json.Value>("{\"path\":${std.json.encode(outside_dir)}}")?
+        let fs_bad_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "free-space", fs_bad, .None),
+        )?
+        assert fs_bad_res.get("result")?.as_str() != .Some("success")
+
+        // 6. `port-test` probes honestly: false when closed, true when bound
+        let pt_closed = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "port-test", std.json.Value.Null, .None),
+        )?
+        assert pt_closed.get("arguments")?.get("port-is-open")?.as_bool() == .Some(false)
+
+        let peer_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move peer_l)
+        let peer_p = std.sys.Net.local_port(peer_l)?
+        std.sync.Shared.with_mutex(shared) { mut e => e.config.peer_port = peer_p }
+        let pt_open = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "port-test", std.json.Value.Null, .None),
+        )?
+        assert pt_open.get("arguments")?.get("port-is-open")?.as_bool() == .Some(true)
+
+        // 7. `session-set` persists updated settings atomically to `settings.json`
+        let ss_args = std.json.decode<std.json.Value>(
+            "{\"speed-limit-up\":1234,\"speed-limit-down\":567,\"speed-limit-down-enabled\":true,\"download-queue-size\":9,\"seedRatioLimit\":1.75,\"seedRatioLimited\":true}",
+        )?
+        let ss_res = std.json.decode<std.json.Value>(
+            bitblood.rpc.dispatch_rpc(shared, "session-set", ss_args, .None),
+        )?
+        assert ss_res.get("result")?.as_str() == .Some("success")
+
+        let reloaded = bitblood.config.load_settings_json(config_dir)
+        assert reloaded.speed_limit_up_kbps == 1234
+        assert reloaded.speed_limit_down_kbps == 567
+        assert reloaded.speed_limit_down_enabled
+        assert reloaded.download_queue_size == 9
+        assert reloaded.seed_ratio_limit_x100 == 175
+        assert reloaded.seed_ratio_limited
+
+        // 8. Security settings round-trip via `save_to_file` / `apply_settings_json_str`
+        let sec_cfg = bitblood.config.DaemonConfig {
+            config_dir: config_dir.clone(),
+            rpc_authentication_required: true,
+            rpc_username: "sonarr",
+            rpc_password: bitblood.config.hash_transmission_password("my-api-pass", "12345678"),
+            rpc_whitelist: "127.0.0.1,10.0.0.0/8",
+            rpc_whitelist_enabled: true,
+            rpc_host_whitelist: "bitblood.local,*.lan",
+            rpc_host_whitelist_enabled: true,
+            rpc_url: "/bt/",
+        }
+        let custom_settings_path = tmp.join("sec_settings.json")?
+        bitblood.config.save_to_file(sec_cfg.clone(), custom_settings_path)?
+        let sec_loaded = bitblood.config.DaemonConfig.default()
+        bitblood.config.apply_settings_json_str(mut sec_loaded, std.sys.Fs.read_text(custom_settings_path)?)
+        assert sec_loaded.rpc_authentication_required
+        assert sec_loaded.rpc_username == "sonarr"
+        assert bitblood.config.verify_rpc_password(sec_loaded.rpc_password, "my-api-pass")
+        assert sec_loaded.rpc_whitelist == "127.0.0.1,10.0.0.0/8"
+        assert sec_loaded.rpc_whitelist_enabled
+        assert sec_loaded.rpc_host_whitelist == "bitblood.local,*.lan"
+        assert sec_loaded.rpc_host_whitelist_enabled
+        assert sec_loaded.rpc_url == "/bt/"
+    }
+}
+
+test "Web UI HTML P0 sanity checks" {
+    let html_default = bitblood.webui.index_html()
+    assert html_default.contains("BitBlood")
+    assert html_default.contains("id=\"toasts\"")
+    assert html_default.contains("showToast(")
+    assert html_default.contains("torrent-duplicate")
+    assert html_default.contains("window.confirm(")
+    assert html_default.contains("refreshInFlight")
+    assert html_default.contains("rateDownload")
+    assert html_default.contains("rateUpload")
+    assert html_default.contains("eta")
+    assert html_default.contains("metadataPercentComplete")
+    assert html_default.contains("resolveRpcUrl()")
+    assert !html_default.contains("fetch(\"/transmission/rpc\"")
+
+    let html_custom = bitblood.webui.index_html_for("/my-bt/")
+    assert html_custom.contains("/my-bt/rpc")
 }
