@@ -1,0 +1,10 @@
+{
+  "name": "bitblood",
+  "compatibility_date": "2026-12-31",
+  "assets": {
+    "directory": "./site"
+  },
+  "routes": [
+    { "pattern": "bitblood.maybalco.com", "custom_domain": true }
+  ]
+}

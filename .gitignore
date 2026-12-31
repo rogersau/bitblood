@@ -4,3 +4,5 @@
 *.db-wal
 *.db-shm
 .blood-cache
+site/assets/*.mp4
+.wrangler
