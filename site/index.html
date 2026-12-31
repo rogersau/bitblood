@@ -3,18 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BitBlood — Native BitTorrent Daemon &amp; WireGuard VPN Sidecar in Pure Blood</title>
-  <meta name="description" content="BitTorrent at 787 MiB/s in 1.79 MiB of RAM. Pure-Blood BitTorrent daemon &amp; WireGuard VPN sidecar with Transmission RPC, qBittorrent API v2, embedded Web UI, and SOCKS5/HTTP proxies." />
+  <title>BitBlood — 1.8 MiB RAM. 6.6 Gbps BitTorrent.</title>
+  <meta name="description" content="1.8 MiB RAM. 6.6 Gbps P2P wire speed. 27.9 Gbps WireGuard VPN proxy. Single-binary BitTorrent daemon &amp; VPN sidecar written in pure Blood." />
   <meta name="theme-color" content="#07080c" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://bitblood.maybalco.com/" />
-  <meta property="og:title" content="BitBlood — 787 MiB/s BitTorrent in 1.79 MiB of RAM" />
-  <meta property="og:description" content="Ultra-lightweight BitTorrent daemon &amp; WireGuard VPN sidecar written in pure Blood. 3.5× faster than qBittorrent, 101.9× faster than Transmission." />
-  <meta property="og:image" content="https://bitblood.maybalco.com/assets/benchmarks-dark.png" />
+  <meta property="og:title" content="BitBlood — 1.8 MiB RAM. 6.6 Gbps BitTorrent." />
+  <meta property="og:description" content="102× faster than Transmission. 3.5× faster than qBittorrent. 15 MB FROM scratch Docker + built-in 27.9 Gbps BloodVPN." />
+  <meta property="og:image" content="https://bitblood.maybalco.com/assets/launch-poster.png" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="BitBlood — Native BitTorrent Daemon &amp; WireGuard VPN in Pure Blood" />
-  <meta name="twitter:description" content="787 MiB/s wire speed · 1.79 MiB idle RAM · 15.4 MB FROM scratch Docker · Transmission &amp; qBit APIs · Embedded Web UI." />
-  <meta name="twitter:image" content="https://bitblood.maybalco.com/assets/benchmarks-dark.png" />
+  <meta name="twitter:title" content="BitBlood — 1.8 MiB RAM. 6.6 Gbps BitTorrent." />
+  <meta name="twitter:description" content="102× faster than Transmission · 1.8 MiB idle RAM · 15 MB FROM scratch · 27.9 Gbps WireGuard proxy." />
+  <meta name="twitter:image" content="https://bitblood.maybalco.com/assets/launch-poster.png" />
   <link rel="canonical" href="https://bitblood.maybalco.com/" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -23,19 +23,15 @@
   <style>
     :root {
       --bg: #07080c;
-      --bg-2: #0d1018;
-      --card: rgba(18, 22, 33, 0.72);
-      --card-solid: #121621;
+      --card: rgba(16, 20, 31, 0.78);
       --border: rgba(255, 255, 255, 0.08);
       --border-strong: rgba(255, 255, 255, 0.16);
       --text: #f3f5fb;
       --muted: #94a0b8;
       --crimson: #f43f5e;
       --crimson-2: #e11d48;
-      --crimson-glow: rgba(244, 63, 94, 0.32);
       --emerald: #34d399;
       --blue: #38bdf8;
-      --amber: #fbbf24;
       --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
       --sans: 'Inter', system-ui, -apple-system, sans-serif;
     }
@@ -44,38 +40,33 @@
     html { scroll-behavior: smooth; background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
     body {
       background:
-        radial-gradient(ellipse 80% 50% at 50% -12%, rgba(225, 29, 72, 0.24), transparent 62%),
-        radial-gradient(ellipse 50% 40% at 85% 22%, rgba(190, 18, 60, 0.12), transparent 65%),
+        radial-gradient(ellipse 80% 45% at 50% -10%, rgba(225, 29, 72, 0.26), transparent 62%),
         var(--bg);
       min-height: 100vh;
       overflow-x: hidden;
     }
     a { color: inherit; text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 
-    .container { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
-
-    /* Nav */
     nav {
       position: sticky; top: 0; z-index: 50;
       backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
-      background: rgba(7, 8, 12, 0.72);
+      background: rgba(7, 8, 12, 0.76);
       border-bottom: 1px solid var(--border);
     }
-    .nav-inner {
-      height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 20px;
-    }
+    .nav-inner { height: 60px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; letter-spacing: -0.02em; }
     .brand-dot {
-      width: 12px; height: 12px; border-radius: 50%;
+      width: 11px; height: 11px; border-radius: 50%;
       background: radial-gradient(circle at 35% 35%, #ff6b8b, var(--crimson-2));
       box-shadow: 0 0 16px var(--crimson);
     }
-    .nav-links { display: flex; align-items: center; gap: 24px; font-size: 14px; color: var(--muted); }
-    .nav-links a:hover { color: var(--text); }
+    .nav-links { display: flex; align-items: center; gap: 24px; font-size: 13.5px; color: var(--muted); }
+    .nav-links a:hover { color: #fff; }
     .nav-cta { display: flex; align-items: center; gap: 10px; }
     .pill-btn {
       display: inline-flex; align-items: center; gap: 8px;
-      padding: 8px 15px; border-radius: 999px; font-size: 13px; font-weight: 600;
+      padding: 8px 16px; border-radius: 999px; font-size: 13px; font-weight: 600;
       border: 1px solid var(--border-strong); background: rgba(255,255,255,0.04);
       transition: all 0.16s ease; cursor: pointer; color: var(--text);
     }
@@ -83,181 +74,186 @@
     .pill-btn.primary {
       background: linear-gradient(135deg, #f43f5e, #be123c);
       border-color: rgba(255, 107, 139, 0.5);
-      box-shadow: 0 8px 28px rgba(225, 29, 72, 0.38);
+      box-shadow: 0 8px 28px rgba(225, 29, 72, 0.42);
     }
-    .pill-btn.primary:hover { filter: brightness(1.1); box-shadow: 0 10px 34px rgba(225, 29, 72, 0.55); }
+    .pill-btn.primary:hover { filter: brightness(1.08); }
 
     /* Hero */
-    .hero { padding: 48px 0 36px; text-align: center; }
+    .hero { padding: 44px 0 32px; text-align: center; }
     .eyebrow {
       display: inline-flex; align-items: center; gap: 8px;
-      padding: 6px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
-      background: rgba(244, 63, 94, 0.11); border: 1px solid rgba(244, 63, 94, 0.28);
-      color: #fda4af; margin-bottom: 22px; letter-spacing: 0.01em;
+      padding: 5px 13px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.30);
+      color: #fda4af; margin-bottom: 18px; font-family: var(--mono);
     }
     .eyebrow .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--crimson); box-shadow: 0 0 10px var(--crimson); animation: pulse 2s infinite; }
-    @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.82); } }
+    @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
 
     h1 {
-      font-size: clamp(2.5rem, 6vw, 4.6rem); font-weight: 900; line-height: 1.03;
-      letter-spacing: -0.04em; max-width: 900px; margin: 0 auto 20px;
+      font-size: clamp(2.6rem, 6.4vw, 4.9rem); font-weight: 900; line-height: 1.0;
+      letter-spacing: -0.045em; max-width: 920px; margin: 0 auto 16px;
     }
     .grad {
-      background: linear-gradient(135deg, #fff 0%, #ffe4e6 42%, #fb7185 75%, #e11d48 100%);
+      background: linear-gradient(135deg, #fff 0%, #ffe4e6 42%, #fb7185 74%, #e11d48 100%);
       -webkit-background-clip: text; background-clip: text; color: transparent;
     }
     .hero-sub {
-      font-size: clamp(1rem, 1.8vw, 1.22rem); color: var(--muted); max-width: 680px;
-      margin: 0 auto 30px; line-height: 1.55;
+      font-size: clamp(1rem, 1.7vw, 1.18rem); color: var(--muted); max-width: 620px;
+      margin: 0 auto 26px; line-height: 1.5;
     }
-    .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 32px; }
-    .hero-actions .pill-btn { padding: 12px 22px; font-size: 14.5px; }
+    .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 30px; }
+    .hero-actions .pill-btn { padding: 11px 22px; font-size: 14px; }
 
     /* Cinema Launch Film */
     .cinema-wrap {
       position: relative; border-radius: 20px; overflow: hidden;
-      border: 1px solid rgba(244, 63, 94, 0.32);
+      border: 1px solid rgba(244, 63, 94, 0.36);
       background: #040508;
-      box-shadow: 0 32px 100px rgba(0,0,0,0.78), 0 0 90px rgba(225, 29, 72, 0.22);
+      box-shadow: 0 32px 100px rgba(0,0,0,0.82), 0 0 90px rgba(225, 29, 72, 0.24);
       aspect-ratio: 16 / 9;
     }
-    .cinema-wrap video {
-      width: 100%; height: 100%; object-fit: cover; display: block;
-    }
+    .cinema-wrap video { width: 100%; height: 100%; object-fit: cover; display: block; }
     .cinema-overlay {
       position: absolute; inset: 0;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
-      background: radial-gradient(circle at center, rgba(7,8,12,0.18), rgba(7,8,12,0.62));
+      background: radial-gradient(circle at center, rgba(7,8,12,0.12), rgba(7,8,12,0.58));
       transition: opacity 0.28s ease; cursor: pointer;
     }
     .cinema-overlay.hidden { opacity: 0; pointer-events: none; }
     .play-ring {
       width: 82px; height: 82px; border-radius: 50%;
-      background: linear-gradient(135deg, rgba(244,63,94,0.95), rgba(190,18,60,0.95));
+      background: linear-gradient(135deg, rgba(244,63,94,0.96), rgba(190,18,60,0.96));
       display: grid; place-items: center;
-      box-shadow: 0 0 0 12px rgba(244,63,94,0.18), 0 18px 46px rgba(225,29,72,0.6);
+      box-shadow: 0 0 0 12px rgba(244,63,94,0.18), 0 18px 46px rgba(225,29,72,0.65);
       transition: transform 0.2s ease;
     }
     .cinema-overlay:hover .play-ring { transform: scale(1.08); }
     .play-ring svg { width: 32px; height: 32px; fill: #fff; margin-left: 4px; }
     .cinema-label {
       font-family: var(--mono); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase;
-      color: #ffe4e6; background: rgba(7,8,12,0.72); padding: 6px 14px; border-radius: 999px;
-      border: 1px solid rgba(255,255,255,0.14);
+      color: #ffe4e6; background: rgba(7,8,12,0.78); padding: 6px 14px; border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.16);
     }
     .cinema-badge {
       position: absolute; top: 14px; left: 16px; z-index: 4;
       font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em;
       padding: 5px 11px; border-radius: 999px;
-      background: rgba(7,8,12,0.76); border: 1px solid rgba(255,255,255,0.14); color: #cbd5e1;
+      background: rgba(7,8,12,0.78); border: 1px solid rgba(255,255,255,0.14); color: #cbd5e1;
       pointer-events: none;
     }
 
     /* Metric Strip */
-    .metrics {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin: 42px 0 84px;
-    }
+    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 34px 0 64px; }
     .metric {
       background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-      padding: 22px 20px; text-align: left; backdrop-filter: blur(10px);
+      padding: 20px 18px; text-align: left;
     }
-    .metric .num {
-      font-family: var(--mono); font-size: clamp(1.5rem, 2.5vw, 2.15rem); font-weight: 800;
-      letter-spacing: -0.03em; color: #fff;
-    }
+    .metric .num { font-family: var(--mono); font-size: clamp(1.5rem, 2.5vw, 2.2rem); font-weight: 800; letter-spacing: -0.03em; }
     .metric .num span { color: var(--crimson); }
-    .metric .lbl { font-size: 13px; font-weight: 600; color: #cbd5e1; margin-top: 6px; }
-    .metric .sub { font-size: 12px; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
+    .metric .lbl { font-size: 13px; font-weight: 600; color: #cbd5e1; margin-top: 5px; }
+    .metric .sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
 
-    /* Sections */
-    section { padding: 72px 0; border-top: 1px solid var(--border); }
-    .sec-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 32px; }
-    .sec-kicker { font-family: var(--mono); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--crimson); font-weight: 700; margin-bottom: 8px; }
-    h2 { font-size: clamp(1.8rem, 3.4vw, 2.6rem); font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; }
-    .sec-desc { color: var(--muted); max-width: 560px; font-size: 15px; line-height: 1.55; }
+    section { padding: 60px 0; border-top: 1px solid var(--border); }
+    .sec-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 26px; }
+    .sec-kicker { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--crimson); font-weight: 700; margin-bottom: 6px; }
+    h2 { font-size: clamp(1.75rem, 3.2vw, 2.45rem); font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; }
 
-    /* Tabs */
+    /* Live Interactive Race Box */
+    .race-box {
+      background: var(--card); border: 1px solid rgba(244,63,94,0.28); border-radius: 18px;
+      padding: 26px; margin-bottom: 22px;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.4);
+    }
+    .race-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 22px; }
+    .race-clock { font-family: var(--mono); font-size: 22px; font-weight: 800; color: #fda4af; }
+    .race-row { margin-bottom: 18px; }
+    .race-row:last-child { margin-bottom: 0; }
+    .race-meta { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 7px; font-size: 14px; gap: 10px; }
+    .race-name { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .race-badge {
+      font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: rgba(52,211,153,0.16); color: var(--emerald); font-weight: 700;
+    }
+    .race-stat { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--muted); }
+    .race-stat.done { color: var(--emerald); }
+    .bar-track { height: 16px; background: rgba(255,255,255,0.05); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; width: 0%; }
+    .bar-fill.bb { background: linear-gradient(90deg, #be123c, #fb7185); box-shadow: 0 0 24px rgba(244,63,94,0.6); }
+    .bar-fill.qbt { background: linear-gradient(90deg, #2563eb, #38bdf8); }
+    .bar-fill.tx { background: linear-gradient(90deg, #475569, #64748b); }
+    .bench-img { width: 100%; border-radius: 16px; border: 1px solid var(--border); display: block; }
+
+    /* Visual Pipeline Diagram */
+    .pipeline {
+      display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 14px;
+      margin-bottom: 24px;
+    }
+    .pipe-node {
+      background: var(--card); border: 1px solid var(--border-strong); border-radius: 16px;
+      padding: 22px 18px; text-align: center;
+    }
+    .pipe-node.vpn { border-color: rgba(52,211,153,0.45); background: linear-gradient(180deg, rgba(52,211,153,0.08), var(--card)); }
+    .pipe-node.bt { border-color: rgba(244,63,94,0.45); background: linear-gradient(180deg, rgba(244,63,94,0.08), var(--card)); }
+    .pipe-node.px { border-color: rgba(56,189,248,0.45); background: linear-gradient(180deg, rgba(56,189,248,0.08), var(--card)); }
+    .pipe-k { font-family: var(--mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+    .pipe-v { font-family: var(--mono); font-size: 26px; font-weight: 800; margin: 8px 0 4px; color: #fff; }
+    .pipe-s { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+    .pipe-arrow { font-family: var(--mono); font-size: 20px; color: var(--crimson); font-weight: 800; text-align: center; }
+
+    .compat-strip {
+      display: flex; flex-wrap: wrap; gap: 10px; justify-content: center;
+    }
+    .compat-pill {
+      font-family: var(--mono); font-size: 12px; padding: 8px 14px; border-radius: 999px;
+      background: rgba(255,255,255,0.03); border: 1px solid var(--border); color: #cbd5e1;
+    }
+
+    /* Tabs & Browser */
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
     .tab {
       font-family: var(--mono); font-size: 12.5px; font-weight: 600;
       padding: 8px 14px; border-radius: 10px; cursor: pointer;
       background: rgba(255,255,255,0.03); border: 1px solid var(--border); color: var(--muted);
-      transition: all 0.15s;
     }
-    .tab:hover { color: var(--text); border-color: var(--border-strong); }
-    .tab.active { background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.5); color: #fff; }
+    .tab.active { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.52); color: #fff; }
 
-    /* Interactive Benchmarks */
-    .bench-card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
-      padding: 28px; margin-bottom: 24px;
-    }
-    .bench-row { margin-bottom: 20px; }
-    .bench-row:last-child { margin-bottom: 0; }
-    .bench-meta { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 14px; }
-    .bench-name { font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .bench-tag {
-      font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 999px;
-      background: rgba(244,63,94,0.18); color: #fda4af; font-weight: 700;
-    }
-    .bench-val { font-family: var(--mono); font-weight: 700; font-size: 14px; }
-    .bar-track { height: 14px; background: rgba(255,255,255,0.05); border-radius: 999px; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
-    .bar-fill.bb { background: linear-gradient(90deg, #e11d48, #fb7185); box-shadow: 0 0 24px rgba(244,63,94,0.5); }
-    .bar-fill.qbt { background: linear-gradient(90deg, #2563eb, #38bdf8); }
-    .bar-fill.tx { background: linear-gradient(90deg, #475569, #64748b); }
-    .bench-img {
-      width: 100%; border-radius: 16px; border: 1px solid var(--border); display: block;
-      box-shadow: 0 20px 60px rgba(0,0,0,0.45);
-    }
-
-    /* Web UI Browser Frame */
     .browser-frame {
       border-radius: 18px; overflow: hidden; border: 1px solid var(--border-strong);
       background: #0c0e14; box-shadow: 0 28px 80px rgba(0,0,0,0.65);
     }
     .browser-bar {
-      height: 42px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between;
+      height: 40px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between;
       background: #131722; border-bottom: 1px solid var(--border);
     }
     .dots { display: flex; gap: 7px; }
-    .dots i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+    .dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
     .dots i:nth-child(1) { background: #ef4444; }
     .dots i:nth-child(2) { background: #f59e0b; }
     .dots i:nth-child(3) { background: #22c55e; }
-    .url-pill {
-      font-family: var(--mono); font-size: 12px; color: var(--muted);
-      background: rgba(255,255,255,0.05); padding: 4px 16px; border-radius: 7px;
-      border: 1px solid var(--border);
-    }
+    .url-pill { font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: rgba(255,255,255,0.05); padding: 4px 14px; border-radius: 7px; border: 1px solid var(--border); }
     .browser-frame img { width: 100%; display: block; }
 
     /* Variants + Install */
-    .variants-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
+    .variants-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 18px; }
     .variant {
       background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-      padding: 24px; cursor: pointer; transition: all 0.16s ease; position: relative;
+      padding: 20px; cursor: pointer; transition: all 0.16s ease;
     }
     .variant:hover { border-color: var(--border-strong); transform: translateY(-2px); }
     .variant.active {
-      border-color: rgba(244, 63, 94, 0.65);
-      background: linear-gradient(180deg, rgba(244, 63, 94, 0.1), rgba(18, 22, 33, 0.85));
-      box-shadow: 0 16px 40px rgba(225, 29, 72, 0.15);
+      border-color: rgba(244, 63, 94, 0.68);
+      background: linear-gradient(180deg, rgba(244, 63, 94, 0.12), rgba(16, 20, 31, 0.9));
     }
-    .variant-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-    .variant h3 { font-size: 18px; font-weight: 800; }
+    .variant-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .variant h3 { font-size: 17px; font-weight: 800; }
     .size-pill {
-      font-family: var(--mono); font-size: 12px; font-weight: 700;
-      padding: 4px 10px; border-radius: 999px;
-      background: rgba(52, 211, 153, 0.12); color: var(--emerald); border: 1px solid rgba(52,211,153,0.28);
+      font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+      padding: 3px 9px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--emerald); border: 1px solid rgba(52,211,153,0.3);
     }
-    .variant p { font-size: 13.5px; color: var(--muted); line-height: 1.5; margin-bottom: 14px; }
-    .variant-stats { font-family: var(--mono); font-size: 12px; color: #cbd5e1; display: flex; gap: 14px; }
+    .variant-stats { font-family: var(--mono); font-size: 12px; color: var(--muted); display: flex; gap: 12px; }
 
-    .code-box {
-      background: #0a0c12; border: 1px solid var(--border-strong); border-radius: 16px;
-      overflow: hidden;
-    }
+    .code-box { background: #0a0c12; border: 1px solid var(--border-strong); border-radius: 16px; overflow: hidden; }
     .code-head {
       display: flex; justify-content: space-between; align-items: center;
       padding: 10px 16px; background: rgba(255,255,255,0.03); border-bottom: 1px solid var(--border);
@@ -266,27 +262,12 @@
     .copy-btn {
       font-family: var(--mono); font-size: 12px; font-weight: 600;
       padding: 5px 12px; border-radius: 8px; cursor: pointer;
-      background: rgba(255,255,255,0.07); border: 1px solid var(--border-strong); color: #fff;
+      background: rgba(255,255,255,0.08); border: 1px solid var(--border-strong); color: #fff;
     }
-    .copy-btn:hover { background: rgba(244,63,94,0.22); border-color: rgba(244,63,94,0.5); }
-    pre {
-      padding: 20px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.65; color: #e2e8f0;
-    }
-    pre .c { color: #64748b; }
+    .copy-btn:hover { background: rgba(244,63,94,0.24); border-color: rgba(244,63,94,0.55); }
+    pre { padding: 18px 20px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.65; color: #e2e8f0; }
 
-    /* Feature Grid */
-    .feat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-    .feat {
-      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px;
-    }
-    .feat h3 { font-size: 15.5px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
-    .feat p { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
-    .feat code { font-family: var(--mono); font-size: 12px; color: #fda4af; background: rgba(244,63,94,0.1); padding: 1px 6px; border-radius: 5px; }
-
-    footer {
-      border-top: 1px solid var(--border); padding: 40px 0 56px;
-      color: var(--muted); font-size: 13.5px;
-    }
+    footer { border-top: 1px solid var(--border); padding: 36px 0 48px; color: var(--muted); font-size: 13px; }
     .foot-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; }
     .foot-links { display: flex; flex-wrap: wrap; gap: 20px; }
     .foot-links a:hover { color: #fff; }
@@ -294,22 +275,20 @@
     @media (max-width: 860px) {
       .nav-links { display: none; }
       .metrics { grid-template-columns: repeat(2, 1fr); }
-      .variants-grid, .feat-grid { grid-template-columns: 1fr; }
+      .variants-grid, .pipeline { grid-template-columns: 1fr; }
+      .pipe-arrow { transform: rotate(90deg); }
     }
   </style>
 </head>
 <body>
   <nav>
     <div class="container nav-inner">
-      <a class="brand" href="#">
-        <span class="brand-dot"></span>
-        <span>BitBlood</span>
-      </a>
+      <a class="brand" href="#"><span class="brand-dot"></span><span>BitBlood</span></a>
       <div class="nav-links">
-        <a href="#benchmarks">Benchmarks</a>
+        <a href="#race">Live Race</a>
         <a href="#webui">Web UI</a>
+        <a href="#stack">Stack</a>
         <a href="#install">Install</a>
-        <a href="#bloodvpn">BloodVPN</a>
       </div>
       <div class="nav-cta">
         <a class="pill-btn" href="https://github.com/rogersau/bitblood" target="_blank" rel="noreferrer">GitHub</a>
@@ -323,74 +302,97 @@
       <div class="container">
         <a class="eyebrow" href="https://github.com/rogersau/bitblood/releases/tag/v0.1.0" target="_blank" rel="noreferrer">
           <span class="pulse"></span>
-          <span>v0.1.0 Live · Pure Blood · 152/152 Tests Passing</span>
+          <span>v0.1.0 · PURE BLOOD · 152/152 TESTS</span>
         </a>
-        <h1><span class="grad">787 MiB/s BitTorrent.<br/>1.79 MiB of RAM.</span></h1>
+        <h1><span class="grad">1.8 MiB RAM.<br/>6.6 Gbps BitTorrent.</span></h1>
         <p class="hero-sub">
-          A native BitTorrent daemon &amp; WireGuard VPN sidecar written in pure Blood.
-          Drop-in Transmission &amp; qBittorrent APIs, embedded Web UI, and 27.9 Gbps proxies in a <code>FROM scratch</code> container.
+          102× faster than Transmission. 3.5× faster than qBittorrent.
+          A native BitTorrent daemon &amp; 27.9 Gbps WireGuard VPN in one <code>FROM scratch</code> binary.
         </p>
         <div class="hero-actions">
-          <a class="pill-btn primary" href="#install">Get BitBlood</a>
-          <a class="pill-btn" href="#benchmarks">See Benchmarks</a>
-          <a class="pill-btn" href="https://github.com/rogersau/bitblood" target="_blank" rel="noreferrer">View Source ↗</a>
+          <a class="pill-btn primary" href="#install">Install Now</a>
+          <a class="pill-btn" href="#race">Watch Live Race</a>
+          <a class="pill-btn" href="https://github.com/rogersau/bitblood" target="_blank" rel="noreferrer">GitHub ↗</a>
         </div>
 
         <div class="cinema-wrap" id="launch-video">
-          <span class="cinema-badge">RENDERED IN BLOOD · BLOODSHOT 1080p60</span>
+          <span class="cinema-badge">RENDERED IN BLOOD · BLOODSHOT</span>
           <video id="launchPlayer" src="./assets/bitblood-launch.mp4" poster="./assets/launch-poster.png" playsinline loop preload="metadata"></video>
           <div class="cinema-overlay" id="playOverlay" role="button" tabindex="0" aria-label="Play BitBlood launch film with sound">
-            <div class="play-ring">
-              <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-            </div>
+            <div class="play-ring"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>
             <div class="cinema-label">Play Launch Film · Sound On</div>
           </div>
         </div>
 
         <div class="metrics">
           <div class="metric">
-            <div class="num">787.6 <span>MiB/s</span></div>
-            <div class="lbl">1-to-1 Wire Speed</div>
-            <div class="sub">3.45× qBit · 101.9× Tx</div>
-          </div>
-          <div class="metric">
             <div class="num">1.79 <span>MiB</span></div>
             <div class="lbl">Idle Container RAM</div>
-            <div class="sub">9.6× leaner than qBit</div>
+            <div class="sub">1.04 MiB BloodVPN · 9.6× leaner</div>
+          </div>
+          <div class="metric">
+            <div class="num">6.61 <span>Gbps</span></div>
+            <div class="lbl">1-to-1 P2P Wire Speed</div>
+            <div class="sub">16.1 Gbps loopback · 102× Tx</div>
+          </div>
+          <div class="metric">
+            <div class="num">27.9 <span>Gbps</span></div>
+            <div class="lbl">BloodVPN Proxy Speed</div>
+            <div class="sub">0.57ms p50 · wg0 + nftables</div>
           </div>
           <div class="metric">
             <div class="num">15.4 <span>MB</span></div>
-            <div class="lbl">FROM scratch Image</div>
+            <div class="lbl">FROM scratch Docker</div>
             <div class="sub">11.4 MB VPN · 22.1 MB All</div>
-          </div>
-          <div class="metric">
-            <div class="num">5,249 <span>req/s</span></div>
-            <div class="lbl">/api/v2/torrents/info</div>
-            <div class="sub">0.18 ms p50 · 0 errors</div>
           </div>
         </div>
       </div>
     </header>
 
-    <section id="benchmarks">
+    <section id="race">
       <div class="container">
         <div class="sec-head">
           <div>
-            <div class="sec-kicker">Apples-to-Apples Docker Benchmarks</div>
-            <h2>Built to embarrass bloat.</h2>
+            <div class="sec-kicker">Real-Time 256 MiB Transfer Replay</div>
+            <h2>Don't read charts. Watch them race.</h2>
           </div>
-          <div class="tabs" id="benchTabs">
-            <button class="tab active" data-bench="p2p">1-to-1 P2P</button>
-            <button class="tab" data-bench="swarm">Hybrid Swarm</button>
-            <button class="tab" data-bench="mse">MSE Encrypted</button>
-            <button class="tab" data-bench="api">qBit API v2</button>
-            <button class="tab" data-bench="ram">Idle RAM</button>
+          <button class="pill-btn primary" id="replayRaceBtn">▶ Replay 256 MiB Race</button>
+        </div>
+
+        <div class="race-box">
+          <div class="race-top">
+            <div style="font-family:var(--mono);font-size:12.5px;color:var(--muted)">
+              Actual measured Docker wall times · 1:1 real-time clock (same host, identical payload &amp; tracker)
+            </div>
+            <div class="race-clock" id="raceClock">T+0.00s</div>
+          </div>
+
+          <div class="race-row">
+            <div class="race-meta">
+              <div class="race-name">BitBlood v0.1.0 <span class="race-badge" id="bbBadge" style="opacity:0">WINNER · 0.54s</span></div>
+              <div class="race-stat" id="bbStat">0%</div>
+            </div>
+            <div class="bar-track"><div class="bar-fill bb" id="bbBar"></div></div>
+          </div>
+
+          <div class="race-row">
+            <div class="race-meta">
+              <div class="race-name">qBittorrent 4.6.3 (libtorrent 2.0.10)</div>
+              <div class="race-stat" id="qbtStat">0%</div>
+            </div>
+            <div class="bar-track"><div class="bar-fill qbt" id="qbtBar"></div></div>
+          </div>
+
+          <div class="race-row">
+            <div class="race-meta">
+              <div class="race-name">Transmission 4.0.5</div>
+              <div class="race-stat" id="txStat">0%</div>
+            </div>
+            <div class="bar-track"><div class="bar-fill tx" id="txBar"></div></div>
           </div>
         </div>
 
-        <div class="bench-card" id="benchBars"></div>
-
-        <img class="bench-img" src="./assets/benchmarks-dark.png" alt="BitBlood vs qBittorrent 4.6.3 vs Transmission 4.0.5 full benchmark summary" loading="lazy" />
+        <img class="bench-img" src="./assets/benchmarks-dark.png" alt="BitBlood vs qBittorrent vs Transmission full Docker benchmarks" loading="lazy" />
       </div>
     </section>
 
@@ -399,11 +401,11 @@
         <div class="sec-head">
           <div>
             <div class="sec-kicker">Zero-CDN Embedded Web UI v2.5</div>
-            <h2>Instant UI. Baked into the binary.</h2>
+            <h2>Zero dependencies. Instant UI.</h2>
           </div>
           <div class="tabs" id="uiThemeTabs">
-            <button class="tab active" data-ui="dark">Dark Mode</button>
-            <button class="tab" data-ui="light">Light Mode</button>
+            <button class="tab active" data-ui="dark">Dark</button>
+            <button class="tab" data-ui="light">Light</button>
           </div>
         </div>
 
@@ -411,9 +413,51 @@
           <div class="browser-bar">
             <div class="dots"><i></i><i></i><i></i></div>
             <div class="url-pill">http://127.0.0.1:9091/</div>
-            <div style="font-family:var(--mono);font-size:11px;color:var(--emerald)">● Live SSE / ETag 304</div>
+            <div style="font-family:var(--mono);font-size:11px;color:var(--emerald)">● 2.61 Gbps /stream · ETag 304</div>
           </div>
           <img id="webuiImg" src="./assets/webui-dark.png" alt="BitBlood embedded Web UI v2.5" loading="lazy" />
+        </div>
+      </div>
+    </section>
+
+    <section id="stack">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">All-in-One Architecture</div>
+            <h2>One 22 MB container. Zero leaks.</h2>
+          </div>
+        </div>
+
+        <div class="pipeline">
+          <div class="pipe-node bt">
+            <div class="pipe-k">BitBlood Daemon</div>
+            <div class="pipe-v">1.8 MiB RAM</div>
+            <div class="pipe-s">6.0 Gbps Hybrid v2 · 5,249 req/s API</div>
+          </div>
+          <div class="pipe-arrow">⟶</div>
+          <div class="pipe-node vpn">
+            <div class="pipe-k">BloodVPN Kill-Switch</div>
+            <div class="pipe-v">1.0 MiB RAM</div>
+            <div class="pipe-s">wg0 + nftables · Native PIA 60d PF</div>
+          </div>
+          <div class="pipe-arrow">⟶</div>
+          <div class="pipe-node px">
+            <div class="pipe-k">Built-in Proxies</div>
+            <div class="pipe-v">27.9 Gbps</div>
+            <div class="pipe-s">HTTP CONNECT &amp; SOCKS5 · 0.57ms p50</div>
+          </div>
+        </div>
+
+        <div class="compat-strip">
+          <span class="compat-pill">Transmission RPC v17/v18</span>
+          <span class="compat-pill">qBittorrent Web API v2</span>
+          <span class="compat-pill">Sonarr · Radarr · Prowlarr</span>
+          <span class="compat-pill">VueTorrent · cross-seed</span>
+          <span class="compat-pill">BEP 52 v2/Hybrid</span>
+          <span class="compat-pill">BEP 8 MSE · 3.1 Gbps</span>
+          <span class="compat-pill">AirVPN · Proton · PIA</span>
+          <span class="compat-pill">caps: [] Zero-I/O Proto</span>
         </div>
       </div>
     </section>
@@ -422,84 +466,32 @@
       <div class="container">
         <div class="sec-head">
           <div>
-            <div class="sec-kicker">Three Variants · Docker or Bare Metal</div>
-            <h2>Pick your footprint.</h2>
+            <div class="sec-kicker">Docker FROM scratch or Native Linux x86_64</div>
+            <h2>Run in 10 seconds.</h2>
           </div>
-          <p class="sec-desc">Every Docker target builds <code>FROM scratch</code>. Prefer bare metal? Grab standalone Linux x86_64 binaries linking only <code>libc</code> + <code>libm</code>.</p>
         </div>
 
         <div class="variants-grid" id="variantCards">
           <div class="variant active" data-variant="all">
-            <div class="variant-top">
-              <h3>All-in-One</h3>
-              <span class="size-pill">22.1 MB</span>
-            </div>
-            <p>BloodVPN brings up the fail-closed <code>nftables</code> kill-switch &amp; WireGuard first, scrubs secrets, auto-syncs ports, and supervises BitBlood cleanly.</p>
-            <div class="variant-stats"><span>2.87 MiB RAM</span><span>:all</span></div>
+            <div class="variant-top"><h3>All-in-One</h3><span class="size-pill">22.1 MB</span></div>
+            <div class="variant-stats"><span>2.87 MiB RAM</span><span>BT + VPN + Proxies</span></div>
           </div>
           <div class="variant" data-variant="bt">
-            <div class="variant-top">
-              <h3>BitBlood (BT-Only)</h3>
-              <span class="size-pill">15.4 MB</span>
-            </div>
-            <p>Non-root (<code>1000:1000</code>) BitTorrent daemon + Web UI v2.5, Transmission RPC, qBit API v2, and HTTP Range media streaming. Zero <code>NET_ADMIN</code>.</p>
-            <div class="variant-stats"><span>1.79 MiB RAM</span><span>:latest</span></div>
+            <div class="variant-top"><h3>BitBlood (BT-Only)</h3><span class="size-pill">15.4 MB</span></div>
+            <div class="variant-stats"><span>1.79 MiB RAM</span><span>Non-root 1000:1000</span></div>
           </div>
           <div class="variant" data-variant="vpn">
-            <div class="variant-top">
-              <h3>BloodVPN Sidecar</h3>
-              <span class="size-pill">11.4 MB</span>
-            </div>
-            <p>Pure-Blood Gluetun replacement: native PIA WireGuard + 60-day PF, AirVPN, Proton NAT-PMP, and 27.9 Gbps SOCKS5/HTTP proxies.</p>
-            <div class="variant-stats"><span>1.04 MiB RAM</span><span>:vpn</span></div>
+            <div class="variant-top"><h3>BloodVPN Sidecar</h3><span class="size-pill">11.4 MB</span></div>
+            <div class="variant-stats"><span>1.04 MiB RAM</span><span>Gluetun replacement</span></div>
           </div>
         </div>
 
         <div class="code-box">
           <div class="code-head">
-            <span id="codeTitle">All-in-One — Docker Compose &amp; Native Binary</span>
+            <span id="codeTitle">All-in-One — Docker or Native Binary</span>
             <button class="copy-btn" id="copyCodeBtn">Copy</button>
           </div>
           <pre id="codeContent"></pre>
-        </div>
-      </div>
-    </section>
-
-    <section id="bloodvpn">
-      <div class="container">
-        <div class="sec-head">
-          <div>
-            <div class="sec-kicker">Ecosystem &amp; Capabilities</div>
-            <h2>Drop-in everywhere.</h2>
-          </div>
-          <p class="sec-desc">Zero-I/O protocol crates (<code>caps: []</code>) isolate every parser, Merkle verifier, MSE cipher, and firewall rule compiler at compile time.</p>
-        </div>
-
-        <div class="feat-grid">
-          <div class="feat">
-            <h3>🔌 Dual API Native</h3>
-            <p>Speaks <code>/transmission/rpc</code> (v17 &amp; v18 JSON-RPC 2.0) and <code>/api/v2/*</code> (qBittorrent 2.9.3) simultaneously — drop into Sonarr, Radarr, Prowlarr, VueTorrent &amp; <code>cross-seed</code>.</p>
-          </div>
-          <div class="feat">
-            <h3>🛡️ BloodVPN Built-In</h3>
-            <p>Kernel WireGuard + atomic <code>nftables</code> kill-switch, native PIA WireGuard + 60-day port forwarding (zero <code>.conf</code>), AirVPN static ports, Proton NAT-PMP, and <code>22.6 / 27.9 Gbps</code> SOCKS5/HTTP proxies.</p>
-          </div>
-          <div class="feat">
-            <h3>🎬 2.61 Gbps /stream</h3>
-            <p>Stream any torrent file straight to VLC, mpv, or browser HTML5 video via RFC 7233 <code>206 Partial Content</code> with automatic sequential piece priority boost.</p>
-          </div>
-          <div class="feat">
-            <h3>🧬 BitTorrent v2 &amp; Hybrid</h3>
-            <p>Full BEP 52 SHA-256 Merkle verification, parallel multi-core <code>bitblood create</code> at <code>1,193 MiB/s</code>, BEP 8 MSE/PE RC4 encryption at <code>369 MiB/s</code>, PEX, DHT, LPD &amp; WebSeeds.</p>
-          </div>
-          <div class="feat">
-            <h3>🔍 Search, RSS &amp; Hooks</h3>
-            <p>Built-in Torznab/Newznab multi-indexer search, RSS 2.0/Atom regex auto-downloader, <code>TR_TORRENT_*</code> completion scripts, JSON webhooks &amp; Prometheus <code>/metrics</code>.</p>
-          </div>
-          <div class="feat">
-            <h3>🔒 Zero-I/O Protocol Core</h3>
-            <p><code>bitblood_proto</code> and <code>bloodvpn_proto</code> declare <code>caps: []</code> — Blood's effect system guarantees no network, disk, or syscall access inside protocol parsers.</p>
-          </div>
         </div>
       </div>
     </section>
@@ -508,12 +500,12 @@
   <footer>
     <div class="container foot-inner">
       <div>
-        <strong style="color:#fff">🩸 BitBlood</strong> · MIT License · A <a href="https://maybalco.com" target="_blank" rel="noreferrer" style="color:#fda4af;font-weight:600">Maybal Co.</a> project from Sydney.
+        <strong style="color:#fff">🩸 BitBlood</strong> · MIT · A <a href="https://maybalco.com" target="_blank" rel="noreferrer" style="color:#fda4af;font-weight:600">Maybal Co.</a> project.
       </div>
       <div class="foot-links">
         <a href="https://github.com/rogersau/bitblood" target="_blank" rel="noreferrer">GitHub</a>
         <a href="https://github.com/rogersau/bitblood/releases/latest" target="_blank" rel="noreferrer">Releases</a>
-        <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Blood Lang</a>
+        <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Blood</a>
         <a href="https://maybalco.com" target="_blank" rel="noreferrer">maybalco.com</a>
       </div>
     </div>
@@ -533,66 +525,72 @@
     overlay.addEventListener('click', startCinema);
     overlay.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startCinema(); } });
 
-    // Interactive benchmark data (measured on nux, single /data mount, identical payloads)
-    const BENCH = {
-      p2p: {
-        rows: [
-          { name: 'BitBlood v0.1.0', tag: '3.45× qBit · 101.9× Tx', val: '787.6 MiB/s wire (472.0 E2E)', pct: 100, cls: 'bb' },
-          { name: 'qBittorrent 4.6.3 (libtorrent 2.0.10)', val: '228.1 MiB/s wire (135.7 E2E)', pct: 29.0, cls: 'qbt' },
-          { name: 'Transmission 4.0.5', val: '7.7 MiB/s wire (5.7 E2E)', pct: 1.5, cls: 'tx' },
-        ]
-      },
-      swarm: {
-        rows: [
-          { name: 'BitBlood v0.1.0', tag: '4.22× qBit · 80.7× Tx', val: '715.7 MiB/s aggregate (0.36s)', pct: 100, cls: 'bb' },
-          { name: 'qBittorrent 4.6.3', val: '169.5 MiB/s aggregate (1.51s)', pct: 23.7, cls: 'qbt' },
-          { name: 'Transmission 4.0.5', val: '8.9 MiB/s aggregate (28.86s)', pct: 1.8, cls: 'tx' },
-        ]
-      },
-      mse: {
-        rows: [
-          { name: 'BitBlood v0.1.0', tag: '4.10× qBit · 52.1× Tx', val: '369.1 MiB/s encrypted wire', pct: 100, cls: 'bb' },
-          { name: 'qBittorrent 4.6.3', val: '90.0 MiB/s encrypted wire', pct: 24.4, cls: 'qbt' },
-          { name: 'Transmission 4.0.5', val: '7.1 MiB/s encrypted wire', pct: 2.2, cls: 'tx' },
-        ]
-      },
-      api: {
-        rows: [
-          { name: 'BitBlood v0.1.0', tag: '4.96× faster · 0.18ms p50', val: '5,249 req/s (/api/v2/torrents/info)', pct: 100, cls: 'bb' },
-          { name: 'qBittorrent 4.6.3', val: '1,059 req/s (/api/v2/torrents/info)', pct: 20.2, cls: 'qbt' },
-          { name: 'Transmission 4.0.5 (RPC)', val: '3,109 req/s (/transmission/rpc vs 4,158 BitBlood)', pct: 59.2, cls: 'tx' },
-        ]
-      },
-      ram: {
-        rows: [
-          { name: 'BitBlood v0.1.0', tag: '9.6× leaner than qBit', val: '1.79 MiB idle RAM (15.4 MB image)', pct: 10.5, cls: 'bb' },
-          { name: 'Transmission 4.0.5', val: '2.73 MiB idle RAM (92.2 MB image)', pct: 16.0, cls: 'tx' },
-          { name: 'qBittorrent 4.6.3', val: '17.11 MiB idle RAM (163.9 MB image)', pct: 100, cls: 'qbt' },
-        ]
-      }
-    };
+    // Real-Time 256 MiB Race Simulator (actual measured wall times: 0.542s vs 1.887s vs 44.672s)
+    const bbBar = document.getElementById('bbBar');
+    const qbtBar = document.getElementById('qbtBar');
+    const txBar = document.getElementById('txBar');
+    const bbStat = document.getElementById('bbStat');
+    const qbtStat = document.getElementById('qbtStat');
+    const txStat = document.getElementById('txStat');
+    const bbBadge = document.getElementById('bbBadge');
+    const raceClock = document.getElementById('raceClock');
+    let raceRaf = null;
+    let raceStarted = false;
 
-    const benchBars = document.getElementById('benchBars');
-    function renderBench(key) {
-      const d = BENCH[key];
-      benchBars.innerHTML = d.rows.map(r => `
-        <div class="bench-row">
-          <div class="bench-meta">
-            <div class="bench-name">${r.name}${r.tag ? `<span class="bench-tag">${r.tag}</span>` : ''}</div>
-            <div class="bench-val">${r.val}</div>
-          </div>
-          <div class="bar-track"><div class="bar-fill ${r.cls}" style="width:${r.pct}%"></div></div>
-        </div>
-      `).join('');
+    function runRace() {
+      if (raceRaf) cancelAnimationFrame(raceRaf);
+      const t0 = performance.now();
+      bbBadge.style.opacity = '0';
+      function step(now) {
+        const s = (now - t0) / 1000;
+        const pBB = Math.min(1, s / 0.542);
+        const pQBT = Math.min(1, s / 1.887);
+        const pTX = Math.min(1, s / 44.672);
+
+        bbBar.style.width = (pBB * 100).toFixed(2) + '%';
+        qbtBar.style.width = (pQBT * 100).toFixed(2) + '%';
+        txBar.style.width = Math.max(0.8, pTX * 100).toFixed(2) + '%';
+
+        if (pBB >= 1) {
+          bbBadge.style.opacity = '1';
+          bbStat.textContent = 'DONE in 0.54s (6.61 Gbps wire)';
+          bbStat.className = 'race-stat done';
+        } else {
+          bbStat.textContent = Math.round(pBB * 100) + '%';
+          bbStat.className = 'race-stat';
+        }
+
+        if (pQBT >= 1) {
+          qbtStat.textContent = 'DONE in 1.89s (1.91 Gbps wire)';
+          qbtStat.className = 'race-stat done';
+        } else {
+          qbtStat.textContent = Math.round(pQBT * 100) + '%';
+          qbtStat.className = 'race-stat';
+        }
+
+        if (pTX >= 1) {
+          txStat.textContent = 'DONE in 44.67s (65 Mbps wire)';
+          txStat.className = 'race-stat done';
+        } else {
+          const eta = Math.max(0, 44.67 - s).toFixed(1);
+          txStat.textContent = (pTX * 100).toFixed(1) + '% — still going (ETA ' + eta + 's)...';
+          txStat.className = 'race-stat';
+        }
+
+        raceClock.textContent = 'T+' + s.toFixed(2) + 's';
+        if (s < 44.8) raceRaf = requestAnimationFrame(step);
+      }
+      raceRaf = requestAnimationFrame(step);
     }
-    renderBench('p2p');
-    document.getElementById('benchTabs').addEventListener('click', (e) => {
-      const btn = e.target.closest('.tab');
-      if (!btn) return;
-      document.querySelectorAll('#benchTabs .tab').forEach(t => t.classList.remove('active'));
-      btn.classList.add('active');
-      renderBench(btn.dataset.bench);
-    });
+
+    document.getElementById('replayRaceBtn').addEventListener('click', runRace);
+    const raceObserver = new IntersectionObserver((entries) => {
+      if (entries[0].isIntersecting && !raceStarted) {
+        raceStarted = true;
+        runRace();
+      }
+    }, { threshold: 0.35 });
+    raceObserver.observe(document.getElementById('race'));
 
     // Web UI theme switch
     document.getElementById('uiThemeTabs').addEventListener('click', (e) => {
@@ -607,7 +605,7 @@
     const SNIPPETS = {
       all: {
         title: 'All-in-One (22.1 MB FROM scratch) — Docker or Native Binary',
-        code: `# Docker (native PIA WireGuard + 60-day PF + kill-switch + proxies + BitBlood)
+        code: `# Docker (native PIA WireGuard + 60d PF + kill-switch + proxies + BitBlood)
 docker run -d --name bitblood-all --cap-add=NET_ADMIN \\
   --sysctl net.ipv4.conf.all.src_valid_mark=1 \\
   -p 9091:9091 -p 1080:1080 -p 8888:8888 -p 8000:8000 \\
@@ -616,7 +614,7 @@ docker run -d --name bitblood-all --cap-add=NET_ADMIN \\
   -e FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24 \\
   -v ./config:/config -v ./data:/data ghcr.io/rogersau/bitblood:all
 
-# Or bare-metal Linux x86_64 (no Docker)
+# Native Linux x86_64 (no Docker)
 curl -fsSL https://github.com/rogersau/bitblood/releases/latest/download/bitblood-all-linux-x86_64.tar.gz | tar -xz
 sudo VPN_PROVIDER=pia PIA_USER=... PIA_PASS=... PIA_REGION=aus VPN_PORT_FORWARDING=pia \\
   ./bloodvpn --exec ./bitblood -- --config-dir ./cfg`
@@ -629,7 +627,7 @@ docker run -d --name bitblood \\
   -v ./config:/config -v ./data:/data \\
   ghcr.io/rogersau/bitblood:latest
 
-# Or bare-metal Linux x86_64 (9.2 MiB binary, libc + libm only)
+# Native Linux x86_64 (9.2 MiB binary, libc + libm only)
 curl -fsSL https://github.com/rogersau/bitblood/releases/latest/download/bitblood-linux-x86_64 -o bitblood
 chmod +x bitblood && ./bitblood --config-dir ./cfg --download-dir ./data/completed`
       },
@@ -644,7 +642,7 @@ docker run -d --name bloodvpn --cap-add=NET_ADMIN \\
   -e FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24 \\
   ghcr.io/rogersau/bitblood:vpn
 
-# Or bare-metal Linux x86_64 (1.9 MiB binary)
+# Native Linux x86_64 (1.9 MiB binary)
 curl -fsSL https://github.com/rogersau/bitblood/releases/latest/download/bloodvpn-linux-x86_64 -o bloodvpn
 chmod +x bloodvpn && sudo VPN_PROVIDER=pia PIA_USER=... PIA_PASS=... ./bloodvpn`
       }
