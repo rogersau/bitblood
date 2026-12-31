@@ -181,7 +181,74 @@
     .bar-fill.bb { background: linear-gradient(90deg, #be123c, #fb7185); box-shadow: 0 0 24px rgba(244,63,94,0.6); }
     .bar-fill.qbt { background: linear-gradient(90deg, #2563eb, #38bdf8); }
     .bar-fill.tx { background: linear-gradient(90deg, #475569, #64748b); }
-    .bench-img { width: 100%; border-radius: 16px; border: 1px solid var(--border); display: block; }
+
+    /* Interactive Benchmark Deck */
+    .bench-toolbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin: 28px 0 16px;
+    }
+    .bench-legend {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 16px;
+      font-family: var(--mono); font-size: 12px; color: var(--muted);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+    .legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+    .legend-dot.bb { background: var(--crimson); box-shadow: 0 0 10px rgba(244,63,94,0.65); }
+    .legend-dot.qbt { background: var(--blue); }
+    .legend-dot.tx { background: #64748b; }
+    .legend-dot.em { background: var(--emerald); }
+
+    .bench-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+    .bench-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+      padding: 22px 22px 20px; display: flex; flex-direction: column; gap: 16px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .bench-card:hover { border-color: rgba(244, 63, 94, 0.34); }
+    .bench-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .bench-card-title { font-size: 16px; font-weight: 800; letter-spacing: -0.02em; color: #fff; }
+    .bench-card-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .bench-chip {
+      font-family: var(--mono); font-size: 11px; font-weight: 700; white-space: nowrap;
+      padding: 4px 10px; border-radius: 999px;
+      background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(244, 63, 94, 0.35); color: #fda4af;
+    }
+    .bench-chip.em {
+      background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.35); color: var(--emerald);
+    }
+
+    .bench-group { display: flex; flex-direction: column; gap: 7px; }
+    .bench-group-head {
+      display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+      font-size: 12.5px; font-weight: 600; color: #e2e8f0;
+    }
+    .bench-group-note { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 500; }
+    .mini-row { display: grid; grid-template-columns: 88px 1fr 94px; align-items: center; gap: 10px; }
+    .mini-lbl { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mini-lbl.bb { color: #fff; font-weight: 700; }
+    .mini-track { height: 10px; background: rgba(255,255,255,0.05); border-radius: 999px; overflow: hidden; }
+    .mini-fill {
+      height: 100%; border-radius: 999px; width: 0%;
+      transition: width 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .mini-fill.bb { background: linear-gradient(90deg, #be123c, #fb7185); box-shadow: 0 0 14px rgba(244,63,94,0.45); }
+    .mini-fill.qbt { background: linear-gradient(90deg, #2563eb, #38bdf8); }
+    .mini-fill.tx { background: linear-gradient(90deg, #475569, #64748b); }
+    .mini-fill.em { background: linear-gradient(90deg, #059669, #34d399); box-shadow: 0 0 12px rgba(52,211,153,0.38); }
+    .mini-val { font-family: var(--mono); font-size: 11.5px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mini-val.bb { color: #fff; font-weight: 700; }
+    .mini-val.em { color: var(--emerald); font-weight: 700; }
+
+    .seedbox-callout {
+      margin-top: auto; padding: 11px 14px; border-radius: 12px;
+      background: rgba(52, 211, 153, 0.08); border: 1px solid rgba(52, 211, 153, 0.25);
+      font-family: var(--mono); font-size: 11.5px; color: #d1fae5;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .bench-footnote {
+      margin-top: 14px; font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+      text-align: center; line-height: 1.5;
+    }
 
     /* Visual Pipeline Diagram */
     .pipeline {
@@ -275,8 +342,9 @@
     @media (max-width: 860px) {
       .nav-links { display: none; }
       .metrics { grid-template-columns: repeat(2, 1fr); }
-      .variants-grid, .pipeline { grid-template-columns: 1fr; }
+      .variants-grid, .pipeline, .bench-grid { grid-template-columns: 1fr; }
       .pipe-arrow { transform: rotate(90deg); }
+      .mini-row { grid-template-columns: 76px 1fr 82px; gap: 8px; }
     }
   </style>
 </head>
@@ -353,23 +421,28 @@
       <div class="container">
         <div class="sec-head">
           <div>
-            <div class="sec-kicker">Real-Time 256 MiB Transfer Replay</div>
-            <h2>Don't read charts. Watch them race.</h2>
+            <div class="sec-kicker">Interactive Measured Benchmarks</div>
+            <h2>Real-time Docker race &amp; telemetry.</h2>
           </div>
-          <button class="pill-btn primary" id="replayRaceBtn">▶ Replay 256 MiB Race</button>
+          <div class="tabs" id="raceModeTabs">
+            <button class="tab active" data-race="p2p">256 MiB 1-to-1</button>
+            <button class="tab" data-race="swarm">256 MiB Hybrid Swarm</button>
+            <button class="tab" data-race="mse">64 MiB MSE Encrypted</button>
+            <button class="pill-btn primary" id="replayRaceBtn" style="padding:7px 14px;font-size:12.5px">▶ Replay</button>
+          </div>
         </div>
 
         <div class="race-box">
           <div class="race-top">
-            <div style="font-family:var(--mono);font-size:12.5px;color:var(--muted)">
-              Actual measured Docker wall times · 1:1 real-time clock (same host, identical payload &amp; tracker)
+            <div id="raceDesc" style="font-family:var(--mono);font-size:12.5px;color:var(--muted)">
+              256 MiB v1 1-to-1 P2P · 1:1 real-time measured wall clock (same host, single /data mount, local UDP tracker)
             </div>
             <div class="race-clock" id="raceClock">T+0.00s</div>
           </div>
 
           <div class="race-row">
             <div class="race-meta">
-              <div class="race-name">BitBlood v0.1.0 <span class="race-badge" id="bbBadge" style="opacity:0">WINNER · 0.54s</span></div>
+              <div class="race-name">BitBlood v0.1.0 <span class="race-badge" id="bbBadge" style="opacity:0">0.54s</span></div>
               <div class="race-stat" id="bbStat">0%</div>
             </div>
             <div class="bar-track"><div class="bar-fill bb" id="bbBar"></div></div>
@@ -392,7 +465,80 @@
           </div>
         </div>
 
-        <img class="bench-img" src="./assets/benchmarks-dark.png" alt="BitBlood vs qBittorrent vs Transmission full Docker benchmarks" loading="lazy" />
+        <div class="bench-toolbar">
+          <div class="bench-legend">
+            <span class="legend-item"><i class="legend-dot bb"></i>BitBlood 0.1.0 (Pure Blood)</span>
+            <span class="legend-item"><i class="legend-dot qbt"></i>qBittorrent 4.6.3</span>
+            <span class="legend-item"><i class="legend-dot tx"></i>Transmission 4.0.5</span>
+            <span class="legend-item"><i class="legend-dot em"></i>BloodVPN / Engine</span>
+          </div>
+          <div class="tabs" id="unitTabs">
+            <button class="tab active" data-unit="gbps">Gbps</button>
+            <button class="tab" data-unit="mibs">MiB/s</button>
+          </div>
+        </div>
+
+        <div class="bench-grid" id="benchDeck">
+          <!-- Card 1: P2P & Hashing Throughput -->
+          <div class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <div class="bench-card-title">P2P Wire &amp; Hashing Throughput</div>
+                <div class="bench-card-sub">Higher is faster · SHA-256 verified</div>
+              </div>
+              <span class="bench-chip">Up to 102× wire</span>
+            </div>
+            <div id="cardThroughput" style="display:flex;flex-direction:column;gap:14px"></div>
+          </div>
+
+          <!-- Card 2: Memory & Container Footprint -->
+          <div class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <div class="bench-card-title">Idle RAM &amp; Docker Image Size</div>
+                <div class="bench-card-sub">Lower is leaner · 3-node average</div>
+              </div>
+              <span class="bench-chip em">9.6× less RAM</span>
+            </div>
+            <div id="cardFootprint" style="display:flex;flex-direction:column;gap:14px"></div>
+            <div class="seedbox-callout">
+              <span>Live production seedbox (445 torrents · 2.41 TiB)</span>
+              <strong>6.77 MiB RSS</strong>
+            </div>
+          </div>
+
+          <!-- Card 3: API & RPC Throughput -->
+          <div class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <div class="bench-card-title">HTTP API &amp; RPC Throughput</div>
+                <div class="bench-card-sub">Concurrent c=16 keep-alive · 0 errors</div>
+              </div>
+              <span class="bench-chip">5,249 req/s</span>
+            </div>
+            <div id="cardApi" style="display:flex;flex-direction:column;gap:14px"></div>
+          </div>
+
+          <!-- Card 4: Pure Blood Engine & BloodVPN Ceilings -->
+          <div class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <div class="bench-card-title">BloodVPN &amp; Pure Blood Ceilings</div>
+                <div class="bench-card-sub">Kernel WireGuard · atomic nftables · zero-copy</div>
+              </div>
+              <span class="bench-chip em">27.9 Gbps peak</span>
+            </div>
+            <div id="cardEngine" style="display:flex;flex-direction:column;gap:14px"></div>
+            <div class="seedbox-callout">
+              <span>BloodVPN standalone container (FROM scratch)</span>
+              <strong>1.04 MiB RAM · 11.4 MB</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-footnote">
+          Measured sequentially (zero contention) on identical Linux Docker stacks · Intel Core i5-7260U (2C/4T) · ext4 single <code>/data</code> mount · local BEP 15 UDP tracker · 100% SHA-256 verified.
+        </div>
       </div>
     </section>
 
@@ -525,7 +671,28 @@
     overlay.addEventListener('click', startCinema);
     overlay.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startCinema(); } });
 
-    // Real-Time 256 MiB Race Simulator (actual measured wall times: 0.542s vs 1.887s vs 44.672s)
+    // Multi-Workload Real-Time Race Simulator (100% measured Docker wall times)
+    const RACES = {
+      p2p: {
+        desc: '256 MiB v1 1-to-1 P2P · 1:1 real-time measured wall clock (single /data mount, local UDP tracker)',
+        bb:  { t: 0.542, label: 'DONE 0.54s (6.61 Gbps wire)', badge: '0.54s · 6.61 Gbps' },
+        qbt: { t: 1.887, label: 'DONE 1.89s (1.91 Gbps wire)' },
+        tx:  { t: 44.672, label: 'DONE 44.67s (65 Mbps wire)' },
+      },
+      swarm: {
+        desc: '128 MiB × 2 Multi-File Hybrid v1+v2 Swarm (256 MiB delivered) · 1:1 real-time wall clock',
+        bb:  { t: 0.358, label: 'DONE 0.36s (6.00 Gbps agg)', badge: '0.36s · 6.00 Gbps' },
+        qbt: { t: 1.510, label: 'DONE 1.51s (1.42 Gbps agg)' },
+        tx:  { t: 28.859, label: 'DONE 28.86s (74 Mbps agg)' },
+      },
+      mse: {
+        desc: '64 MiB MSE/PE Encrypted Transfer (encryption=required) · 1:1 real-time wall clock',
+        bb:  { t: 0.324, label: 'DONE 0.32s (3.10 Gbps wire)', badge: '0.32s · 3.10 Gbps' },
+        qbt: { t: 1.083, label: 'DONE 1.08s (0.76 Gbps wire)' },
+        tx:  { t: 20.514, label: 'DONE 20.51s (59 Mbps wire)' },
+      }
+    };
+
     const bbBar = document.getElementById('bbBar');
     const qbtBar = document.getElementById('qbtBar');
     const txBar = document.getElementById('txBar');
@@ -534,18 +701,23 @@
     const txStat = document.getElementById('txStat');
     const bbBadge = document.getElementById('bbBadge');
     const raceClock = document.getElementById('raceClock');
+    const raceDesc = document.getElementById('raceDesc');
+    let raceMode = 'p2p';
     let raceRaf = null;
     let raceStarted = false;
 
     function runRace() {
       if (raceRaf) cancelAnimationFrame(raceRaf);
-      const t0 = performance.now();
+      const r = RACES[raceMode];
+      raceDesc.textContent = r.desc;
+      bbBadge.textContent = r.bb.badge;
       bbBadge.style.opacity = '0';
+      const t0 = performance.now();
       function step(now) {
         const s = (now - t0) / 1000;
-        const pBB = Math.min(1, s / 0.542);
-        const pQBT = Math.min(1, s / 1.887);
-        const pTX = Math.min(1, s / 44.672);
+        const pBB = Math.min(1, s / r.bb.t);
+        const pQBT = Math.min(1, s / r.qbt.t);
+        const pTX = Math.min(1, s / r.tx.t);
 
         bbBar.style.width = (pBB * 100).toFixed(2) + '%';
         qbtBar.style.width = (pQBT * 100).toFixed(2) + '%';
@@ -553,7 +725,7 @@
 
         if (pBB >= 1) {
           bbBadge.style.opacity = '1';
-          bbStat.textContent = 'DONE in 0.54s (6.61 Gbps wire)';
+          bbStat.textContent = r.bb.label;
           bbStat.className = 'race-stat done';
         } else {
           bbStat.textContent = Math.round(pBB * 100) + '%';
@@ -561,7 +733,7 @@
         }
 
         if (pQBT >= 1) {
-          qbtStat.textContent = 'DONE in 1.89s (1.91 Gbps wire)';
+          qbtStat.textContent = r.qbt.label;
           qbtStat.className = 'race-stat done';
         } else {
           qbtStat.textContent = Math.round(pQBT * 100) + '%';
@@ -569,28 +741,157 @@
         }
 
         if (pTX >= 1) {
-          txStat.textContent = 'DONE in 44.67s (65 Mbps wire)';
+          txStat.textContent = r.tx.label;
           txStat.className = 'race-stat done';
         } else {
-          const eta = Math.max(0, 44.67 - s).toFixed(1);
-          txStat.textContent = (pTX * 100).toFixed(1) + '% — still going (ETA ' + eta + 's)...';
+          const eta = Math.max(0, r.tx.t - s).toFixed(1);
+          txStat.textContent = (pTX * 100).toFixed(1) + '% (ETA ' + eta + 's)';
           txStat.className = 'race-stat';
         }
 
         raceClock.textContent = 'T+' + s.toFixed(2) + 's';
-        if (s < 44.8) raceRaf = requestAnimationFrame(step);
+        if (s < r.tx.t + 0.15) raceRaf = requestAnimationFrame(step);
       }
       raceRaf = requestAnimationFrame(step);
     }
 
     document.getElementById('replayRaceBtn').addEventListener('click', runRace);
+    document.getElementById('raceModeTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab[data-race]');
+      if (!btn) return;
+      document.querySelectorAll('#raceModeTabs .tab').forEach(t => t.classList.remove('active'));
+      btn.classList.add('active');
+      raceMode = btn.dataset.race;
+      runRace();
+    });
+
     const raceObserver = new IntersectionObserver((entries) => {
       if (entries[0].isIntersecting && !raceStarted) {
         raceStarted = true;
         runRace();
       }
-    }, { threshold: 0.35 });
+    }, { threshold: 0.25 });
     raceObserver.observe(document.getElementById('race'));
+
+    // Interactive Benchmark Deck (live unit toggle + scroll reveal)
+    let benchUnit = 'gbps';
+    let benchVisible = false;
+
+    function fmtRate(mibs, unit) {
+      if (unit === 'gbps') {
+        const g = (mibs * 8.388608) / 1000; // MiB/s -> decimal Gbps
+        return g >= 10 ? g.toFixed(1) + ' Gbps' : (g >= 1 ? g.toFixed(2) + ' Gbps' : Math.round(g * 1000) + ' Mbps');
+      }
+      return mibs >= 100 ? Math.round(mibs).toLocaleString() + ' MiB/s' : mibs.toFixed(1) + ' MiB/s';
+    }
+
+    function renderGroup(title, note, rows, animateNow) {
+      const max = Math.max(...rows.map(r => r.v));
+      return `
+        <div class="bench-group">
+          <div class="bench-group-head">
+            <span>${title}</span>
+            <span class="bench-group-note">${note}</span>
+          </div>
+          ${rows.map(r => {
+            const pct = Math.max(2.2, (r.v / max) * 100).toFixed(1);
+            return `
+              <div class="mini-row">
+                <div class="mini-lbl ${r.cls === 'bb' ? 'bb' : ''}">${r.name}</div>
+                <div class="mini-track"><div class="mini-fill ${r.cls}" data-w="${pct}%" style="width:${animateNow ? pct + '%' : '0%'}"></div></div>
+                <div class="mini-val ${r.cls === 'bb' || r.cls === 'em' ? r.cls : ''}">${r.txt}</div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderBenchDeck(animateNow) {
+      const u = benchUnit;
+      document.getElementById('cardThroughput').innerHTML = [
+        renderGroup('1-to-1 P2P Wire (256 MiB)', '3.5× vs qBT · 102× vs Tx', [
+          { name: 'BitBlood',     v: 787.6, cls: 'bb',  txt: fmtRate(787.6, u) },
+          { name: 'qBittorrent',  v: 228.1, cls: 'qbt', txt: fmtRate(228.1, u) },
+          { name: 'Transmission', v:   7.7, cls: 'tx',  txt: fmtRate(7.7, u) },
+        ], animateNow),
+        renderGroup('1-to-2 Hybrid v1+v2 Swarm', '4.2× vs qBT · 81× vs Tx', [
+          { name: 'BitBlood',     v: 715.7, cls: 'bb',  txt: fmtRate(715.7, u) },
+          { name: 'qBittorrent',  v: 169.5, cls: 'qbt', txt: fmtRate(169.5, u) },
+          { name: 'Transmission', v:   8.9, cls: 'tx',  txt: fmtRate(8.9, u) },
+        ], animateNow),
+        renderGroup('MSE/PE Encrypted Wire (64 MiB)', '4.1× vs qBT · 52× vs Tx', [
+          { name: 'BitBlood',     v: 369.1, cls: 'bb',  txt: fmtRate(369.1, u) },
+          { name: 'qBittorrent',  v:  90.0, cls: 'qbt', txt: fmtRate(90.0, u) },
+          { name: 'Transmission', v:   7.1, cls: 'tx',  txt: fmtRate(7.1, u) },
+        ], animateNow),
+        renderGroup('.torrent Creation (256 MiB v1)', '3.5× vs transmission-create', [
+          { name: 'BitBlood',     v: 1193.4, cls: 'bb', txt: fmtRate(1193.4, u) },
+          { name: 'Transmission', v:  339.8, cls: 'tx', txt: fmtRate(339.8, u) },
+        ], animateNow),
+      ].join('');
+
+      document.getElementById('cardFootprint').innerHTML = [
+        renderGroup('Idle Container RAM (3-node avg)', 'Lower is better', [
+          { name: 'BitBlood',     v:  1.79, cls: 'bb',  txt: '1.79 MiB' },
+          { name: 'Transmission', v:  2.73, cls: 'tx',  txt: '2.73 MiB' },
+          { name: 'qBittorrent',  v: 17.11, cls: 'qbt', txt: '17.11 MiB' },
+        ], animateNow),
+        renderGroup('Docker Image Size', 'FROM scratch vs Ubuntu base', [
+          { name: 'BitBlood',     v:  15.4, cls: 'bb',  txt: '15.4 MB' },
+          { name: 'All-in-One',   v:  22.1, cls: 'em',  txt: '22.1 MB' },
+          { name: 'Transmission', v:  92.2, cls: 'tx',  txt: '92.2 MB' },
+          { name: 'qBittorrent',  v: 163.9, cls: 'qbt', txt: '163.9 MB' },
+        ], animateNow),
+      ].join('');
+
+      document.getElementById('cardApi').innerHTML = [
+        renderGroup('GET /api/v2/torrents/info', '0.19ms vs 0.81ms p50', [
+          { name: 'BitBlood',    v: 5249, cls: 'bb',  txt: '5,249 req/s' },
+          { name: 'qBittorrent', v: 1059, cls: 'qbt', txt: '1,059 req/s' },
+        ], animateNow),
+        renderGroup('GET /api/v2/sync/maindata', '0.21ms vs 0.83ms p50', [
+          { name: 'BitBlood',    v: 4609, cls: 'bb',  txt: '4,609 req/s' },
+          { name: 'qBittorrent', v: 1144, cls: 'qbt', txt: '1,144 req/s' },
+        ], animateNow),
+        renderGroup('POST /transmission/rpc', '0.27ms vs 0.32ms p50', [
+          { name: 'BitBlood',     v: 3698, cls: 'bb', txt: '3,698 req/s' },
+          { name: 'Transmission', v: 3109, cls: 'tx', txt: '3,109 req/s' },
+        ], animateNow),
+      ].join('');
+
+      document.getElementById('cardEngine').innerHTML = [
+        renderGroup('BloodVPN & Pure Blood Throughput', 'Single native binaries', [
+          { name: 'HTTP Proxy',   v: 3326.0, cls: 'em',  txt: fmtRate(3326.0, u) },
+          { name: 'SOCKS5 Proxy', v: 2694.1, cls: 'em',  txt: fmtRate(2694.1, u) },
+          { name: 'Loopback TCP', v: 1919.3, cls: 'bb',  txt: fmtRate(1919.3, u) },
+          { name: 'HTTP /stream', v:  311.1, cls: 'qbt', txt: fmtRate(311.1, u) },
+        ], animateNow),
+      ].join('');
+    }
+
+    renderBenchDeck(false);
+
+    const benchObserver = new IntersectionObserver((entries) => {
+      if (entries[0].isIntersecting && !benchVisible) {
+        benchVisible = true;
+        requestAnimationFrame(() => {
+          document.querySelectorAll('#benchDeck .mini-fill').forEach(el => {
+            el.style.width = el.dataset.w;
+          });
+        });
+      }
+    }, { threshold: 0.15 });
+    benchObserver.observe(document.getElementById('benchDeck'));
+
+    document.getElementById('unitTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab[data-unit]');
+      if (!btn) return;
+      document.querySelectorAll('#unitTabs .tab').forEach(t => t.classList.remove('active'));
+      btn.classList.add('active');
+      benchUnit = btn.dataset.unit;
+      renderBenchDeck(true);
+    });
 
     // Web UI theme switch
     document.getElementById('uiThemeTabs').addEventListener('click', (e) => {
