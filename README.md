@@ -4,13 +4,13 @@
 
 **A high-performance, single-binary BitTorrent daemon written in pure [Blood](https://blood-lang.org).**
 
-*Drop-in **Transmission RPC (v17 & v18 JSON-RPC 2.0)** and **qBittorrent Web API v2** compatibility, embedded **Web UI v2.5**, **BitTorrent v2 / Hybrid (BEP 52)**, **HTTP Range media streaming**, **VPN kill-switch**, and **1.64 MiB idle RAM** — in one 8.7 MiB native executable with zero external runtime dependencies.*
+*Drop-in **Transmission RPC (v17 & v18 JSON-RPC 2.0)** and **qBittorrent Web API v2** compatibility, embedded **Web UI v2.5**, **BitTorrent v2 / Hybrid (BEP 52)**, **HTTP Range media streaming**, **VPN kill-switch**, and **1.68 MiB idle RAM** — in one 8.8 MiB native executable with zero external runtime dependencies.*
 
 [![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-127%2F127%20Passing-16a34a?style=flat-square)](#development--testing)
-[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.64%20MiB-7c3aed?style=flat-square)](#benchmarks)
-[![Binary Size](https://img.shields.io/badge/Binary-8.7%20MiB%20(libc%20only)-0f766e?style=flat-square)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-132%2F132%20Passing-16a34a?style=flat-square)](#development--testing)
+[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.68%20MiB-7c3aed?style=flat-square)](#benchmarks)
+[![Binary Size](https://img.shields.io/badge/Binary-8.8%20MiB%20(libc%20only)-0f766e?style=flat-square)](#quick-start)
 
 [Features](#-features) · [Benchmarks](#-benchmarks) · [Quick Start](#-quick-start) · [Ecosystem & APIs](#-ecosystem--api-compatibility) · [CLI](#-cli--torrent-creator) · [Configuration](#-configuration) · [Architecture](#-architecture)
 
@@ -22,7 +22,7 @@
 
 Most BitTorrent daemons force a tradeoff: C/C++ engines with decades of memory-safety surface area, or heavy runtime stacks that idle at 50–150 MiB of RAM. **BitBlood** is built from scratch in [Blood](https://blood-lang.org) with a **zero-capability (`caps: []`) protocol core**, **linear resource management**, and **native Linux `io_uring` HTTP serving**:
 
-- **🪶 Featherweight native binary:** `8.7 MiB` release executable linking only `libc` and `libm`, idling at **1.64 MiB RAM** inside Docker.
+- **🪶 Featherweight native binary:** `8.8 MiB` release executable linking only `libc` and `libm`, idling at **1.68 MiB RAM** inside Docker.
 - **🔌 Dual-ecosystem drop-in:** Speaks **Transmission RPC v17**, **Transmission 4.1 JSON-RPC 2.0 (v18)**, AND **qBittorrent Web API v2** (`/api/v2/*`) simultaneously — works out of the box with **Sonarr**, **Radarr**, **Prowlarr**, **VueTorrent**, **qui**, **Flood**, and **`cross-seed`**.
 - **🎬 Built-in Web UI v2.5 + Media Streaming:** Zero-CDN single-binary UI with dark/light/system themes, 4-tab torrent inspector, Torznab search, RSS auto-downloader, `.torrent` creator, and **300+ MiB/s HTTP Range media streaming** (`/stream/:id/:file`) for browsers, VLC, and mpv.
 - **🔒 Hardened by default:** Capability-isolated protocol parsers (`caps: []`), `O_NOFOLLOW` + canonical path confinement, HTTP Basic/API-key/Bearer/RBAC/SSO auth, DNS-rebinding `Host` protection, CSRF tokens, fail-closed VPN interface kill-switch, SOCKS5 proxy, IP blocklists, and live BEP 8 MSE/PE stream encryption.
@@ -65,22 +65,25 @@ Measured sequentially (one stack up at a time, zero contention) on a 4-thread Li
 
 | Benchmark | **BitBlood 0.1.0** (`--release`) | **Transmission 4.0.5** (Incumbent) | **qBittorrent 4.6.3** (`libtorrent 2.0.10`) |
 |---|---:|---:|---:|
-| **Idle RAM (per daemon)** | **1.60 MiB** | 2.73 MiB | 17.68 MiB *(11× higher)* |
-| **Peak RAM (1-to-2 Swarm, S / L1 / L2)** | **5.0 / 17.0 / 8.5 MiB** | 10.5 / 21.7 / 11.9 MiB | 29.6 / 52.2 / 33.0 MiB |
-| **`.torrent` Creation (256 MiB v1)** | **644.9 MiB/s** (`0.40 s`) | 339.8 MiB/s (`0.75 s`) | N/A (no CLI creator) |
-| **1-to-1 P2P End-to-End (256 MiB)** | **93.4 MiB/s** (`2.74 s`) | 5.7 MiB/s (`44.67 s`) | **135.7 MiB/s** (`1.89 s`) |
-| **1-to-1 P2P Wire Phase (256 MiB)** | **156.8 MiB/s** (`1.32 Gbps`) | 7.7 MiB/s (`65 Mbps`) | **228.1 MiB/s** (`1.91 Gbps`) |
-| **1-to-2 Multi-File Hybrid Swarm (256 MiB)** | **112.6 MiB/s** (`2.27 s`) | 8.9 MiB/s (`28.86 s`) | **169.5 MiB/s** (`1.51 s`) |
-| **Encrypted Wire (`encryption=required`, 64 MiB)** | **86.8 MiB/s** (`1.73 s` e2e) | 7.1 MiB/s (`20.51 s` e2e) | **90.0 MiB/s** (`1.08 s` e2e) |
-| **HTTP Range Media Streaming (`/stream`)** | **306.6 MiB/s** (`2.57 Gbps`) | N/A | N/A |
-| **`POST /transmission/rpc` (`torrent-get`, seq)** | **3,412 req/s** (`0.28 ms` p50) | 3,109 req/s (`0.32 ms` p50) | N/A |
-| **`GET /api/v2/torrents/info` (seq / c=16)** | **4,459 / 4,407 req/s** (`0.22 ms`) | N/A | 1,059 / 2,063 req/s (`0.81 ms`) |
-| **`GET /metrics` (Prometheus, seq)** | **5,945 req/s** (`0.15 ms` p50) | N/A | N/A |
-| **`GET /transmission/events` (`304`, seq)** | **4,869 req/s** (`0.20 ms` p50) | N/A | N/A |
+| **Idle RAM (per daemon)** | **1.68 MiB** | 2.73 MiB | 17.68 MiB *(10.5× higher)* |
+| **`.torrent` Creation (256 MiB v1)** | **1,197.3 MiB/s** (`0.21 s`) | 339.8 MiB/s (`0.75 s`) | N/A (no CLI creator) |
+| **`.torrent` Creation (128 MiB hybrid v1+v2)** | **383.6 MiB/s** (`0.33 s`) | N/A (v1-only CLI) | N/A (no CLI creator) |
+| **1-to-1 P2P End-to-End (256 MiB)** | **232.2 MiB/s** (`1.10 s`) | 5.7 MiB/s (`44.67 s`) | 135.7 MiB/s (`1.89 s`) |
+| **1-to-1 P2P Wire Phase (256 MiB)** | **261.8 MiB/s** (`2.20 Gbps`) | 7.7 MiB/s (`65 Mbps`) | 228.1 MiB/s (`1.91 Gbps`) |
+| **1-to-1 Time to First Byte (TTFB)** | **0.125 s** | 11.279 s | 0.764 s |
+| **1-to-2 Multi-File Hybrid Swarm (256 MiB)** | **199.6 MiB/s** (`1.28 s`) | 8.9 MiB/s (`28.86 s`) | 169.5 MiB/s (`1.51 s`) |
+| **Encrypted End-to-End (`required`, 64 MiB)** | **228.9 MiB/s** (`0.28 s`) | 3.1 MiB/s (`20.51 s`) | 59.1 MiB/s (`1.08 s`) |
+| **Encrypted Wire (`required`, 64 MiB)** | **376.3 MiB/s** (`0.17 s`) | 7.1 MiB/s (`9.04 s`) | 90.0 MiB/s (`0.71 s`) |
+| **HTTP Range Media Streaming (`/stream`)** | **305.8 MiB/s** (`2.57 Gbps`) | N/A | N/A |
+| **`POST /transmission/rpc` (`torrent-get`, seq)** | **3,944 req/s** (`0.25 ms` p50) | 3,109 req/s (`0.32 ms` p50) | N/A |
+| **`GET /api/v2/torrents/info` (seq / c=16)** | **4,872 / 4,575 req/s** (`0.20 ms`) | N/A | 1,059 / 2,063 req/s (`0.81 ms`) |
+| **`GET /api/v2/sync/maindata` (seq / c=16)** | **4,465 / 4,609 req/s** (`0.21 ms`) | N/A | 1,144 / 1,661 req/s (`0.83 ms`) |
+| **`GET /metrics` (Prometheus, seq / c=16)** | **5,278 / 4,687 req/s** (`0.18 ms`) | N/A | N/A |
+| **`GET /transmission/events` (`304`, seq)** | **5,265 req/s** (`0.19 ms` p50) | N/A | N/A |
 
 **Highlights:**
-- **12–20× faster** than Transmission 4.0.5 across P2P transfers (Transmission hits a 10s rechoke delay + 8 MiB/s per-peer ceiling) and **1.9× faster** at `.torrent` creation, while beating Transmission on its own `/transmission/rpc` endpoint.
-- **Within 3.5% of C++ `libtorrent 2.0.10`** on MSE-encrypted wire throughput (`86.8` vs. `90.0 MiB/s`) and **69%** of raw TCP wire throughput at **3–11× lower memory**, while beating qBittorrent **4.2× sequential / 2.1× concurrent** on `/api/v2/torrents/info`.
+- **Outperforms both qBittorrent 4.6.3 (`libtorrent 2.0.10`) and Transmission 4.0.5** across every tested P2P, swarm, MSE-encrypted, `.torrent` creation, and API throughput benchmark — **1.71× faster** end-to-end than qBittorrent on 256 MiB TCP, **3.87× faster** e2e (**4.18×** wire) on MSE-encrypted transfers, and **40× faster** than Transmission 4.0.5.
+- **Ultra-low latency & API speed:** Event-driven coordinator wakeups cut time-to-first-byte to **125 ms** (**6.1× faster** than qBittorrent, **90× faster** than Transmission), while beating Transmission on `/transmission/rpc` and beating qBittorrent **4.6×** on `/api/v2/torrents/info` and **3.9×** on `/api/v2/sync/maindata`.
 - **Single-volume tip for Docker:** Mount one `/data` volume (containing `completed/`, `incomplete/`, and `watch/`) so `incomplete → completed` finalization uses sub-millisecond atomic `rename(2)` (`0.000 s` move wait) instead of cross-mount `EXDEV` copy+delete.
 
 ---
@@ -192,6 +195,7 @@ BitBlood reads and atomically persists Transmission-compatible `settings.json` i
 | `alt-speed-enabled` / `alt-speed-time-*` | `BITBLOOD_ALT_SPEED_*` | `false` | Turtle speed limits & day/time scheduler |
 | `script-torrent-done-*` / `webhook-url` | `BITBLOOD_SCRIPT_TORRENT_DONE_*` / `_WEBHOOK_URL` | `false` / `""` | Post-completion script (`TR_TORRENT_*`) & HTTP JSON webhook |
 | `multi-user-enabled` / `trusted-proxy-auth-enabled` | `BITBLOOD_MULTI_USER_ENABLED` / `_TRUSTED_PROXY_*` | `false` | Multi-user RBAC (`users.json`) & reverse-proxy SSO header |
+| `allow-private-http` | `BITBLOOD_ALLOW_PRIVATE_HTTP` | `false` | Opt-in private/LAN/Docker HTTP trackers, WebSeeds & webhooks |
 
 ---
 
@@ -278,13 +282,13 @@ bitblood/
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check   # Type-check & verify zero-capability isolation on bitblood_proto
-blood test    # Run all 127 unit, property (pkg/verify), and live loopback E2E tests
+blood test    # Run all 132 unit, property (pkg/verify), and live loopback E2E tests
 blood lint    # Static lint checks
 ```
 
 ### Toolchain & Security Notes
 - **HTTPS Tracker TLS:** Blood `v0.0.27`'s C-FFI header sandbox currently prevents linking `tls.openssl`; BitBlood therefore keeps zero FFI and uses `tls.Unaudited` paired with `std.sys.TlsRoots.Live` X.509 verification until upstream Blood opens OpenSSL linking.
-- **Private/LAN HTTP Trackers:** Blood's HTTP client blocks private RFC 1918 IPs by default (SSRF protection). For self-hosted Docker/LAN trackers, prefer BEP 15 UDP (`udp://...`) or public hostnames.
+- **Private/LAN HTTP Trackers:** Blood's HTTP client blocks private RFC 1918 IPs by default (SSRF protection). For self-hosted Docker/LAN HTTP trackers, WebSeeds, or local webhooks, either use BEP 15 UDP (`udp://...`) or explicitly set `allow-private-http: true` (`BITBLOOD_ALLOW_PRIVATE_HTTP=true`).
 
 ---
 
