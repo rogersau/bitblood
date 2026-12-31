@@ -914,6 +914,33 @@ test "qBittorrent /api/v2/sync/maindata incremental rid deltas and torrents_remo
             assert info_all.len() == 1
             assert info_all.at(0)?.get("hash")?.as_str() == .Some(h1.clone())
             assert (info_all.at(0)?.get("magnet_uri")?.as_str() ?? "").starts_with("magnet:?xt=urn:btih:")
+
+            // 6. Verify /api/v2/torrents/info and /api/v2/sync/maindata?rid=0 caches invalidate
+            //    immediately on category, tag, and speed-limit mutations!
+            let info_hit = http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info")?.text()?
+            assert info_hit.contains(h1)
+
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/setCategory",
+                http.ClientBody.Text { data: "hashes=${h1}&category=linux" },
+                form_opts,
+            )?
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/addTags",
+                http.ClientBody.Text { data: "hashes=${h1}&tags=iso" },
+                form_opts,
+            )?
+            let info_after_cat = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info")?.text()?,
+            )?
+            assert info_after_cat.at(0)?.get("category")?.as_str() == .Some("linux")
+            assert info_after_cat.at(0)?.get("tags")?.as_str() == .Some("iso")
+
+            let md_full_after = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=0")?.text()?,
+            )?
+            assert md_full_after.get("torrents")?.get(h1)?.get("category")?.as_str() == .Some("linux")
+            assert md_full_after.get("torrents")?.get(h1)?.get("tags")?.as_str() == .Some("iso")
         }
     }
 }

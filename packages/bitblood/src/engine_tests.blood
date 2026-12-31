@@ -1406,3 +1406,55 @@ test "compact seeding reload via meta_summary_json, raw_info preservation, and l
         }
     }
 }
+
+test "SQLite torrent_boot_cache stays in sync and compact Bitfield round-trips" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_boot_cache_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let done_dir = tmp.join("done")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        let db_path = tmp.join("bitblood.db")?
+
+        let p1: Vec<u8> = Vec.filled(49152, 0x55u8)
+        let p2: Vec<u8> = Vec.filled(32768, 0x66u8)
+        let r1 = bitblood_proto.metainfo.build_single_file_torrent("BootOne.bin", p1, 16384, .Some("http://tr.test/announce"))
+        let r2 = bitblood_proto.metainfo.build_single_file_torrent("BootTwo.bin", p2, 16384, .Some("http://tr.test/announce"))
+        std.sys.Fs.write(std.path.join(done_dir, "BootOne.bin"), p1)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+        }
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        let a1 = eng1.add_torrent_bytes(r1, .None, false, ["keep"])?
+        let a2 = eng1.add_torrent_bytes(r2, .None, true, ["drop"])?
+        let shared1 = std.sync.Shared.new_mutex(move eng1)
+        defer std.sync.Shared.release_mutex(move shared1)
+
+        bitblood.engine.verify_torrents_unlocked(shared1, .Some([a1.id]))
+        std.sync.Shared.with_mutex(shared1) { mut eng =>
+            eng.remove_torrents([a2.id], false)
+        }
+
+        // Reload in fresh EngineState: reads from `torrent_boot_cache` fast path!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        assert eng2.torrents[0].id == a1.id
+        assert eng2.torrents[0].finalized
+        assert eng2.torrents[0].labels.len() == 1 && eng2.torrents[0].labels[0] == "keep"
+        if eng2.torrents[0].picker is .Some(p) {
+            assert p.compact_seeding
+            assert p.have.is_complete()
+            assert p.have.bytes.len() == 0
+            assert p.have.has(0) && p.have.has(2) && !p.have.has(3)
+            let wire_bf = p.have.to_bytes()
+            assert wire_bf.len() == 1 && wire_bf[0] == 0xE0u8
+        } else {
+            assert false
+        }
+    }
+}

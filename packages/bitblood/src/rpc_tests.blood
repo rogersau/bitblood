@@ -1776,3 +1776,137 @@ test "events O(1) state_version ETag 304 and torrent-get direct serialization pa
         }
     }
 }
+
+test "RPC fragment and full-response caches invalidate strictly on every mutation" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rpc_cache_inv_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dl_dir = tmp.join("dl")?
+        let sub_dir = tmp.join("dl/moved")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: false,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let raw1 = bitblood_proto.metainfo.build_single_file_torrent("CacheOne.bin", Vec.filled(16384, 0x11u8), 16384, .None)
+        let raw2 = bitblood_proto.metainfo.build_single_file_torrent("CacheTwo.bin", Vec.filled(16384, 0x22u8), 16384, .None)
+        let a1 = eng.add_torrent_bytes(raw1, .None, false, ["init"])?
+        let a2 = eng.add_torrent_bytes(raw2, .None, false, ["init"])?
+        let sid = eng.session_id.clone()
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(lsn, opts) { _ms =>
+                            let s = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if s { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
+
+            let rpc_url = "http://127.0.0.1:${port}/transmission/rpc"
+            let rpc_opts = http.RequestOptions {
+                headers: [
+                    ("X-Transmission-Session-Id", sid.clone()),
+                    ("Content-Type", "application/json"),
+                ],
+            }
+
+            // 1. Warm all caches (raw cache, full-response cache, per-torrent fragment cache, events, metrics)
+            let get_all_body = "{\"method\":\"torrent-get\",\"arguments\":{}}"
+            let get_ui_body = "{\"method\":\"torrent-get\",\"arguments\":{\"fields\":[\"id\",\"name\",\"status\",\"labels\",\"downloadDir\",\"downloadLimit\",\"queuePosition\"]},\"tag\":77}"
+            let r_all1 = std.json.decode<std.json.Value>(
+                http.Client.post(rpc_url, http.ClientBody.Text { data: get_all_body.clone() }, rpc_opts)?.text()?,
+            )?
+            assert r_all1.get("arguments")?.get("torrents")?.len() == 2
+            let r_ui1 = std.json.decode<std.json.Value>(
+                http.Client.post(rpc_url, http.ClientBody.Text { data: get_ui_body.clone() }, rpc_opts)?.text()?,
+            )?
+            assert r_ui1.get("tag")?.as_i64() == .Some(77)
+            let m1 = http.Client.get("http://127.0.0.1:${port}/metrics")?.text()?
+            assert m1.contains("bitblood_torrents_by_status{status=\"stopped\"} 0\n")
+            let ev1 = http.Client.get("http://127.0.0.1:${port}/transmission/events")?.text()?
+            assert ev1.contains("\"pausedTorrentCount\":0")
+
+            // Repeat calls hit O(1) caches identically.
+            let r_all1_hit = http.Client.post(rpc_url, http.ClientBody.Text { data: get_all_body.clone() }, rpc_opts)?.text()?
+            assert r_all1_hit.contains("CacheOne.bin") && r_all1_hit.contains("CacheTwo.bin")
+
+            // 2. Stop torrent 1 + set label + set downloadLimit + move location -> MUST invalidate all caches!
+            let _ = http.Client.post(rpc_url, http.ClientBody.Text { data: "{\"method\":\"torrent-stop\",\"arguments\":{\"ids\":[${a1.id}]}}" }, rpc_opts)?
+            let _ = http.Client.post(rpc_url, http.ClientBody.Text { data: "{\"method\":\"torrent-set\",\"arguments\":{\"ids\":[${a1.id}],\"labels\":[\"mutated\"],\"downloadLimit\":1234}}" }, rpc_opts)?
+            let _ = http.Client.post(rpc_url, http.ClientBody.Text { data: "{\"method\":\"torrent-set-location\",\"arguments\":{\"ids\":[${a1.id}],\"location\":${std.json.encode(sub_dir)},\"move\":false}}" }, rpc_opts)?
+            let _ = http.Client.post(rpc_url, http.ClientBody.Text { data: "{\"method\":\"queue-move-top\",\"arguments\":{\"ids\":[${a2.id}]}}" }, rpc_opts)?
+
+            let r_ui2 = std.json.decode<std.json.Value>(
+                http.Client.post(rpc_url, http.ClientBody.Text { data: get_ui_body.clone() }, rpc_opts)?.text()?,
+            )?
+            assert r_ui2.get("tag")?.as_i64() == .Some(77)
+            let t1_ui = r_ui2.get("arguments")?.get("torrents")?.at(0)?
+            let t2_ui = r_ui2.get("arguments")?.get("torrents")?.at(1)?
+            assert t1_ui.get("status")?.as_i64() == .Some(0)
+            assert t1_ui.get("labels")?.at(0)?.as_str() == .Some("mutated")
+            assert t1_ui.get("downloadLimit")?.as_u64() == .Some(1234)
+            assert t1_ui.get("downloadDir")?.as_str() == .Some(sub_dir.clone())
+            assert t1_ui.get("queuePosition")?.as_i64() == .Some(1)
+            assert t2_ui.get("queuePosition")?.as_i64() == .Some(0)
+
+            let r_all2 = std.json.decode<std.json.Value>(
+                http.Client.post(rpc_url, http.ClientBody.Text { data: get_all_body.clone() }, rpc_opts)?.text()?,
+            )?
+            assert r_all2.get("arguments")?.get("torrents")?.at(0)?.get("status")?.as_i64() == .Some(0)
+            assert r_all2.get("arguments")?.get("torrents")?.at(0)?.get("downloadLimit")?.as_u64() == .Some(1234)
+
+            let m2 = http.Client.get("http://127.0.0.1:${port}/metrics")?.text()?
+            assert m2.contains("bitblood_torrents_by_status{status=\"stopped\"} 1\n")
+            let ev2 = http.Client.get("http://127.0.0.1:${port}/transmission/events")?.text()?
+            assert ev2.contains("\"pausedTorrentCount\":1") && ev2.contains("\"mutated\"")
+
+            // 3. Remove torrent 2 -> torrent count & queuePosition normalize immediately!
+            let _ = http.Client.post(rpc_url, http.ClientBody.Text { data: "{\"method\":\"torrent-remove\",\"arguments\":{\"ids\":[${a2.id}]}}" }, rpc_opts)?
+            let r_all3 = std.json.decode<std.json.Value>(
+                http.Client.post(rpc_url, http.ClientBody.Text { data: get_all_body }, rpc_opts)?.text()?,
+            )?
+            assert r_all3.get("arguments")?.get("torrents")?.len() == 1
+            assert r_all3.get("arguments")?.get("torrents")?.at(0)?.get("queuePosition")?.as_i64() == .Some(0)
+            let m3 = http.Client.get("http://127.0.0.1:${port}/metrics")?.text()?
+            assert m3.contains("bitblood_torrents_total 1\n")
+        }
+    }
+}

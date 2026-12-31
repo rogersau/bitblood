@@ -4,14 +4,14 @@ pub const PIPELINE_DEPTH: u64 = 256
 pub const REQUEST_TIMEOUT_NS: u64 = 15000000000 // 15 seconds per block request
 pub const MAX_UPLOAD_QUEUE: u64 = 512
 pub const UPLOAD_BATCH_BLOCKS: u64 = 128
-pub const PEER_READ_BUF_BYTES: u64 = 524288 // 512 KiB socket read chunk
+pub const PEER_READ_BUF_BYTES: u64 = 1048576 // 1 MiB socket read chunk
 pub const MAX_PENDING_HAVES: u64 = 65536
 pub const PEX_INTERVAL_SECS: i64 = 60
 pub const PEX_MAX_PEERS_PER_MSG: u64 = 50
 pub const SESSION_FD_CACHE_SIZE: u64 = 16
 pub const MAX_ALLOWED_FAST: u64 = 64
-pub const PIECE_WRITE_QUEUE_CAP: u64 = 8
-pub const PIECE_WRITE_WORKERS: u64 = 2
+pub const PIECE_WRITE_QUEUE_CAP: u64 = 16
+pub const PIECE_WRITE_WORKERS: u64 = 4
 pub const INFLIGHT_SCAN_INTERVAL_NS: u64 = 250000000 // 250 ms between bulk timeout scans
 
 /// Offloaded piece verification + coalesced disk write job processed by the daemon worker pool.
@@ -50,24 +50,7 @@ pub fn run_piece_write_worker(
             break
         }
 
-        // Skip stale/duplicate PieceWriteJobs for already-finalized or already-verified pieces!
-        let already_done = std.sync.Shared.with_mutex(engine) { eng =>
-            let .Some(idx) = eng.find_by_id(job.torrent_id) else {
-                return true
-            }
-            if eng.torrents[idx].finalized {
-                return true
-            }
-            if eng.torrents[idx].picker is .Some(p) {
-                return p.have.has(job.piece.to_u64())
-            }
-            false
-        }
-        if already_done {
-            continue
-        }
-
-        // Refresh cached Metainfo/dir only on first piece or meta_gen bump (0 clones on hot path!).
+        // Refresh cached Metainfo/dir only on first piece or meta_gen bump (0 extra locks on hot path!).
         let need_refresh = if targets.get_view(job.torrent_id) is .Some(t) {
             t.meta_gen != job.meta_gen
         } else {
@@ -77,6 +60,14 @@ pub fn run_piece_write_worker(
             let fetched: Option<WorkerTorrentTarget> = std.sync.Shared.with_mutex(engine) { eng =>
                 let .Some(idx) = eng.find_by_id(job.torrent_id) else {
                     return .None
+                }
+                if eng.torrents[idx].finalized {
+                    return .None
+                }
+                if eng.torrents[idx].picker is .Some(p) {
+                    if p.have.has(job.piece.to_u64()) {
+                        return .None
+                    }
                 }
                 let .Some(m) = eng.torrents[idx].meta else {
                     return .None
@@ -107,7 +98,8 @@ pub fn run_piece_write_worker(
             continue
         }
         let piece_sz = target.meta.piece_size(job.piece.to_u64())
-        let valid = if job.ram_bytes is .Some(piece_bytes) {
+        let ram_opt = move job.ram_bytes
+        let valid = if ram_opt is .Some(piece_bytes) {
             if bitblood.storage.verify_piece_bytes(target.meta, job.piece.to_u64(), piece_bytes) {
                 try {
                     bitblood.storage.write_block_cached(
@@ -146,6 +138,7 @@ pub fn run_piece_write_worker(
             target.use_part,
             target.done_dir,
             mut fd_cache,
+            move ram_opt,
         )
         targets.insert(job.torrent_id, move target)
     }
@@ -470,6 +463,7 @@ priv fn run_outbound_peer_inner(
                 return .None
             }
             eng.torrents[idx].connected_peers.push(addr)
+            eng.mark_torrent_changed(idx)
             let s5 = bitblood.socks5.Socks5Config {
                 enabled: eng.config.socks5_enabled,
                 host: eng.config.socks5_host.clone(),
@@ -494,6 +488,7 @@ priv fn run_outbound_peer_inner(
         std.sync.Shared.with_mutex(engine) { mut eng =>
             if eng.find_by_id(torrent_id) is .Some(idx) {
                 remove_peer_addr(mut eng.torrents[idx].connected_peers, addr)
+                eng.mark_torrent_changed(idx)
             }
             if !handshake_ok {
                 eng.record_peer_failure(torrent_id, addr, now_s)
@@ -706,6 +701,7 @@ priv fn run_inbound_peer_with_addr_inner(
                 eng.allocate_inbound_peer_addr()
             }
             eng.torrents[idx].connected_peers.push(inbound_addr)
+            eng.mark_torrent_changed(idx)
             .Some((
                 eng.torrents[idx].id,
                 eng.peer_id,
@@ -720,6 +716,7 @@ priv fn run_inbound_peer_with_addr_inner(
         std.sync.Shared.with_mutex(engine) { mut eng =>
             if eng.find_by_id(torrent_id) is .Some(idx) {
                 remove_peer_addr(mut eng.torrents[idx].connected_peers, inbound_addr)
+                eng.mark_torrent_changed(idx)
             }
         }
     }
@@ -771,7 +768,7 @@ priv fn run_peer_session(
                 0
             }
             let bf: Option<Vec<u8>> = if eng.torrents[idx].picker is .Some(p) {
-                if p.have.have_count > 0 { .Some(p.have.bytes.clone()) } else { .None }
+                if p.have.have_count > 0 { .Some(p.have.to_bytes()) } else { .None }
             } else {
                 .None
             }
@@ -1752,50 +1749,11 @@ priv fn run_peer_session(
                             } else {
                                 upload_batch.truncate(before_hdr)
                             }
-                        } else if is_plain {
-                            // Plaintext contiguous multi-block run: 1 single pread() syscall into
-                            // upload_read_scratch, then zero-copy scatter-gather writev(2)
-                            // (`send_vectored2`) pairing 13-byte stack header + slice directly
-                            // (eliminates the scratch -> upload_batch copy & 2 MiB buffer!).
-                            if upload_batch.len() > 0 {
-                                try { stream.write_all_bytes_mut(mut upload_batch)? } catch { _ => return }
-                                upload_batch.clear()
-                            }
-                            upload_read_scratch.clear()
-                            let ok_rd = try {
-                                bitblood.storage.read_block_cached_into(
-                                    mut fd_cache,
-                                    meta,
-                                    cached_base,
-                                    cached_use_part,
-                                    first_req.piece,
-                                    first_req.offset,
-                                    run_len.to_u32(),
-                                    mut upload_read_scratch,
-                                )?
-                                true
-                            } catch {
-                                _ => false,
-                            }
-                            if ok_rd && upload_read_scratch.len() == run_len {
-                                let scratch_view = upload_read_scratch.view_of()
-                                let off_in_run: u64 = 0
-                                for rj in bi..run_end {
-                                    let rr = batch_reqs[rj]
-                                    let rlen = rr.length.to_u64()
-                                    let hdr = build_piece_hdr_13(rr.piece, rr.offset, rr.length)
-                                    try {
-                                        stream.write_vectored2_all(hdr, scratch_view[off_in_run..(off_in_run + rlen)])?
-                                    } catch {
-                                        _ => return,
-                                    }
-                                    off_in_run += rlen
-                                    sent_bytes += rlen
-                                }
-                            }
                         } else {
-                            // Encrypted contiguous multi-block run: 1 pread() + coalesced upload_batch
-                            // so in-place RC4 + Net.send run in a single pass.
+                            // Contiguous multi-block run (plaintext or encrypted): 1 single pread()
+                            // syscall into upload_read_scratch, pack all headers + blocks into
+                            // upload_batch in L2/L3 cache, and flush the entire batch in ONE
+                            // Net.send syscall (64x-128x fewer syscalls than per-block writev!).
                             upload_read_scratch.clear()
                             let ok_rd = try {
                                 bitblood.storage.read_block_cached_into(
@@ -1948,7 +1906,7 @@ priv fn flush_piece_batch(
             }
             let plen = picker.piece_len_at(pidx)
             let blk = rx_slice[abs_start..(abs_start + dlen)]
-            let stored_ram = eng.torrents[idx].put_piece_block(piece, plen, offset, blk)
+            let stored_ram = eng.torrents[idx].put_piece_block_pooled(mut eng.piece_buf_pool, piece, plen, offset, blk)
             if !stored_ram {
                 fb.push((piece, offset, abs_start, dlen))
             }
@@ -2071,6 +2029,7 @@ priv fn flush_piece_batch(
         cached_use_part,
         cached_done_dir,
         mut fd_cache,
+        .None,
     )
     true
 }
@@ -2084,11 +2043,15 @@ priv fn commit_verified_pieces(
     cached_use_part: bool,
     cached_done_dir: str,
     mut fd_cache: bitblood.storage.FdCache,
+    move recycled_buf: Option<Vec<u8>>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     // Commit all verified piece states under a SINGLE mutex acquisition.
     let ver_now_s = bitblood.engine.now_unix_secs()
     let (just_completed, finalize_meta_opt): (bool, Option<bitblood_proto.metainfo.Metainfo>) =
         std.sync.Shared.with_mutex(engine) { mut eng =>
+            if move recycled_buf is .Some(rbuf) {
+                eng.recycle_piece_buffer(move rbuf)
+            }
             let .Some(idx) = eng.find_by_id(torrent_id) else {
                 return (false, .None)
             }
@@ -2197,6 +2160,7 @@ priv fn commit_verified_pieces(
                     eng.server_state_rev = eng.state_version
                     let saved_fin = eng.torrents[idx].to_saved()
                     eng.torrents[idx].compact_if_seeding(!eng.db_path.is_empty())
+                    eng.maybe_clear_piece_buf_pool()
                     if eng.db_path.is_empty() {
                         (Option.None, ("", []))
                     } else {

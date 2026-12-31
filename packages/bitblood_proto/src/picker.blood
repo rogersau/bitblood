@@ -111,6 +111,7 @@ pub fn PiecePicker.new_compact_seeding(
     move have: bitblood_proto.bitfield.Bitfield,
 ) -> PiecePicker {
     let count = have.piece_count
+    have.compact_if_complete()
     PiecePicker {
         have: move have,
         availability: [],
@@ -155,6 +156,7 @@ pub fn PiecePicker.enter_seeding_mode(mut p: PiecePicker) {
     if !p.have.is_complete() || !p.all_wanted {
         return
     }
+    p.have.compact_if_complete()
     if !p.compact_seeding {
         p.availability = []
         p.piece_lengths = []

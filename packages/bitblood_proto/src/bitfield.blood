@@ -38,6 +38,74 @@ pub fn Bitfield.full(piece_count: u64) -> Bitfield {
     }
 }
 
+/// Construct a zero-byte compact complete bitfield (`have_count == piece_count`, `bytes = []`).
+/// Used by finalized seeding torrents so 100%-complete torrents allocate zero bitfield RAM.
+pub fn Bitfield.compact_full(piece_count: u64) -> Bitfield {
+    Bitfield {
+        bytes: [],
+        piece_count: piece_count,
+        have_count: piece_count,
+    }
+}
+
+/// Materialize raw BEP 3 wire bytes (constructing full `0xFF` bytes on demand when compacted).
+pub fn Bitfield.to_bytes(bf: Bitfield) -> Vec<u8> {
+    if bf.bytes.len() > 0 || bf.piece_count == 0 {
+        return bf.bytes.clone()
+    }
+    if bf.have_count == bf.piece_count {
+        let byte_len = (bf.piece_count + 7) / 8
+        let out = Vec.filled(byte_len, 0xFFu8)
+        let rem = bf.piece_count % 8
+        if rem != 0 && byte_len > 0 {
+            let mask: u8 = 0xFFu8 ^ ((1u8 << (8 - rem).to_u8()) - 1u8)
+            out[byte_len - 1] = mask
+        }
+        return out
+    }
+    Vec.filled((bf.piece_count + 7) / 8, 0u8)
+}
+
+/// Drop `bytes` allocation when the bitfield is 100% complete.
+pub fn Bitfield.compact_if_complete(mut bf: Bitfield) {
+    if bf.have_count == bf.piece_count && bf.bytes.len() > 0 {
+        bf.bytes = []
+    }
+}
+
+/// Parse BEP 3 wire bytes, returning a zero-byte compact complete bitfield when 100% full.
+pub fn Bitfield.from_bytes_compact(raw: [u8], piece_count: u64) -> Bitfield fails { BitfieldError } {
+    let want_len = (piece_count + 7) / 8
+    if raw.len() != want_len {
+        fail BitfieldError.WrongLength { got: raw.len(), want: want_len }
+    }
+    if piece_count == 0 {
+        return Bitfield.compact_full(0)
+    }
+    let rem = piece_count % 8
+    let last_full_mask: u8 = if rem == 0 { 0xFFu8 } else { 0xFFu8 ^ ((1u8 << (8 - rem).to_u8()) - 1u8) }
+    if rem != 0 {
+        let spare_mask: u8 = (1u8 << (8 - rem).to_u8()) - 1u8
+        if (raw[want_len - 1] & spare_mask) != 0u8 {
+            fail BitfieldError.NonZeroSpareBits
+        }
+    }
+    // Fast O(N/8) all-ones check for seeding torrents (avoids allocating `raw.to_vec()`!).
+    let all_full = raw[want_len - 1] == last_full_mask
+    if all_full {
+        for bi in 0..(want_len - 1) {
+            if raw[bi] != 0xFFu8 {
+                all_full = false
+                break
+            }
+        }
+    }
+    if all_full {
+        return Bitfield.compact_full(piece_count)
+    }
+    Bitfield.from_bytes(raw, piece_count)?
+}
+
 pub fn Bitfield.from_bytes(raw: [u8], piece_count: u64) -> Bitfield fails { BitfieldError } {
     let want_len = (piece_count + 7) / 8
     if raw.len() != want_len {
@@ -70,6 +138,12 @@ pub fn Bitfield.has(bf: Bitfield, index: u64) -> bool {
     if index >= bf.piece_count {
         return false
     }
+    if bf.have_count == bf.piece_count {
+        return true
+    }
+    if bf.bytes.len() == 0 {
+        return false
+    }
     let byte_idx = index / 8
     let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
     (bf.bytes[byte_idx] & bit_mask) != 0u8
@@ -79,6 +153,12 @@ pub fn Bitfield.has(bf: Bitfield, index: u64) -> bool {
 pub fn Bitfield.set(mut bf: Bitfield, index: u64) -> bool {
     if index >= bf.piece_count {
         return false
+    }
+    if bf.have_count == bf.piece_count {
+        return false
+    }
+    if bf.bytes.len() == 0 {
+        bf.bytes = Vec.filled((bf.piece_count + 7) / 8, 0u8)
     }
     let byte_idx = index / 8
     let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
@@ -95,6 +175,13 @@ pub fn Bitfield.set(mut bf: Bitfield, index: u64) -> bool {
 pub fn Bitfield.clear(mut bf: Bitfield, index: u64) -> bool {
     if index >= bf.piece_count {
         return false
+    }
+    if bf.bytes.len() == 0 {
+        if bf.have_count == bf.piece_count {
+            bf.bytes = bf.to_bytes()
+        } else {
+            return false
+        }
     }
     let byte_idx = index / 8
     let bit_mask: u8 = 0x80u8 >> (index % 8).to_u8()
@@ -116,6 +203,18 @@ pub fn Bitfield.missing_count(bf: Bitfield) -> u64 {
 }
 
 pub fn Bitfield.has_any_needed(peer: Bitfield, mine: Bitfield) -> bool {
+    if mine.have_count == mine.piece_count {
+        return false
+    }
+    if peer.have_count == peer.piece_count && peer.piece_count > 0 {
+        return mine.have_count < mine.piece_count
+    }
+    if peer.bytes.len() == 0 {
+        return false
+    }
+    if mine.bytes.len() == 0 {
+        return peer.have_count > 0
+    }
     let n = std.num.min(peer.bytes.len(), mine.bytes.len())
     for i in 0..n {
         if (peer.bytes[i] & (0xFFu8 ^ mine.bytes[i])) != 0u8 {

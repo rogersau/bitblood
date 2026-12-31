@@ -147,7 +147,7 @@ needs { std.sys.Fs, std.sys.Clock, http.Client } {
                 persist_opt = .Some((
                     eng.db_path.clone(),
                     eng.torrents[idx].id,
-                    picker.have.bytes.clone(),
+                    picker.have.to_bytes(),
                     eng.torrents[idx].downloaded,
                     eng.torrents[idx].uploaded,
                 ))
@@ -338,7 +338,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                 }
                 while !stop_requested(st) {
                     let sig_opt: Option<std.sys.Signal> = try {
-                        std.sys.Signals.wait(w, .Some(500000000))?
+                        std.sys.Signals.wait(w, .Some(1000000000))?
                     } catch {
                         _ => .None,
                     }
@@ -364,7 +364,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
             defer std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
             let opts = http.ServeOptions {
                 addr: http.ANY_ADDR,
-                tick_ms: .Some(500),
+                tick_ms: .Some(1000),
                 drain_ms: 2000,
             }
             provide { bitblood.rpc.RpcAppWithWake(e, qs, rpc_wake_sink) } {
@@ -408,7 +408,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                 if has_work {
                     bitblood.engine.process_verify_queue_unlocked_parallel(e)
                 } else {
-                    std.sys.Clock.sleep(std.time.Duration { ns: 500000000 })
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
                 }
             }
         }
@@ -495,7 +495,7 @@ priv fn run_inbound_accept_loop_inner(
         while !stop_requested(stop) {
             reap_finished_tasks(mut active)
             let ready = try {
-                bitblood.tracker.wait_readable(listener, 500)?
+                bitblood.tracker.wait_readable(listener, 1000)?
             } catch {
                 _ => false,
             }
@@ -1545,7 +1545,7 @@ priv fn run_coordinator(
         woke_by_event = false
         next_announce_s = earliest_next_ann
         if do_housekeeping || has_active_work {
-            next_housekeeping_s = if has_active_work { now + 1 } else { now + 5 }
+            next_housekeeping_s = if has_active_work { now + 1 } else { now + 15 }
         }
 
         // 3. Persist periodic dirty piece progress and queue/seed-limit state transitions outside the mutex.
@@ -1803,7 +1803,23 @@ priv fn run_coordinator(
             }
             close_dht_opt(std.mem.replace(mut dht_opt, Option.Some(move dht)))
         } else {
-            let wait_ns: u64 = if has_active_work { 200000000 } else { 1000000000 }
+            let wait_ns: u64 = if has_active_work {
+                200000000
+            } else {
+                // True next-deadline sleep (capped at 5s) for near-0% idle CPU; wakes in <0.1ms on wake_ch.
+                let now_wait = bitblood.engine.now_unix_secs()
+                let next_due = next_housekeeping_s
+                if next_watch_s < next_due { next_due = next_watch_s }
+                if next_announce_s < next_due { next_due = next_announce_s }
+                let delta_s: i64 = next_due - now_wait
+                if delta_s <= 0 {
+                    200000000
+                } else if delta_s >= 5 {
+                    5000000000
+                } else {
+                    delta_s.to_u64() * 1000000000
+                }
+            }
             if wake_ch.recv_timeout(wait_ns) is .Ok(_) {
                 woke_by_event = true
             }

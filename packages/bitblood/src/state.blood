@@ -130,6 +130,55 @@ CREATE TABLE IF NOT EXISTS torrents (
     // Safe idempotent migrations for pre-existing databases.
     migrate_torrents_columns(mut store)?
 
+    let boot_cache_sql = """
+CREATE TABLE IF NOT EXISTS torrent_boot_cache (
+    id INTEGER PRIMARY KEY,
+    info_hash TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    status INTEGER NOT NULL DEFAULT 4,
+    download_dir TEXT NOT NULL,
+    trackers_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    bitfield BLOB NOT NULL,
+    total_size INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT 0,
+    done_at INTEGER NOT NULL DEFAULT 0,
+    queue_position INTEGER NOT NULL DEFAULT 0,
+    is_private INTEGER NOT NULL DEFAULT 0,
+    error_string TEXT NOT NULL DEFAULT '',
+    finalized INTEGER NOT NULL DEFAULT 0,
+    file_wanted_json TEXT NOT NULL DEFAULT '[]',
+    file_priorities_json TEXT NOT NULL DEFAULT '[]',
+    sequential_download INTEGER NOT NULL DEFAULT 0,
+    first_last_priority INTEGER NOT NULL DEFAULT 0,
+    seed_ratio_limit_x100 INTEGER NOT NULL DEFAULT 200,
+    seed_ratio_mode INTEGER NOT NULL DEFAULT 0,
+    seed_idle_limit INTEGER NOT NULL DEFAULT 30,
+    seed_idle_mode INTEGER NOT NULL DEFAULT 0,
+    last_activity_ms INTEGER NOT NULL DEFAULT 0,
+    meta_summary_json TEXT NOT NULL DEFAULT ''
+)
+"""
+    try {
+        let _ = store.db.exec(boot_cache_sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+
+    let boot_meta_sql = """
+CREATE TABLE IF NOT EXISTS boot_cache_meta (
+    id INTEGER PRIMARY KEY,
+    synced INTEGER NOT NULL DEFAULT 0
+)
+"""
+    try {
+        let _ = store.db.exec(boot_meta_sql)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+
     let stats_sql = """
 CREATE TABLE IF NOT EXISTS session_stats (
     id INTEGER PRIMARY KEY,
@@ -269,7 +318,94 @@ INSERT INTO torrents (
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
-    store.db.last_insert_rowid()
+    let new_id = store.db.last_insert_rowid()
+    let t_copy = SavedTorrent {
+        id: new_id,
+        info_hash_hex: t.info_hash_hex.clone(),
+        name: t.name.clone(),
+        status: t.status,
+        download_dir: t.download_dir.clone(),
+        raw_info: [],
+        trackers: t.trackers.clone(),
+        labels: t.labels.clone(),
+        bitfield: t.bitfield.clone(),
+        total_size: t.total_size,
+        uploaded: t.uploaded,
+        downloaded: t.downloaded,
+        added_at: t.added_at,
+        done_at: t.done_at,
+        queue_position: t.queue_position,
+        is_private: t.is_private,
+        error_string: t.error_string.clone(),
+        finalized: t.finalized,
+        file_wanted: t.file_wanted.clone(),
+        file_priorities: t.file_priorities.clone(),
+        sequential_download: t.sequential_download,
+        first_last_priority: t.first_last_priority,
+        seed_ratio_limit_x100: t.seed_ratio_limit_x100,
+        seed_ratio_mode: t.seed_ratio_mode,
+        seed_idle_limit: t.seed_idle_limit,
+        seed_idle_mode: t.seed_idle_mode,
+        last_activity_ms: t.last_activity_ms,
+        meta_summary_json: t.meta_summary_json.clone(),
+    }
+    let _ = try store.upsert_boot_cache_row(t_copy)
+    new_id
+}
+
+/// Upsert one lightweight metadata row into `torrent_boot_cache` (no `raw_info` BLOB pages!).
+pub fn StateStore.upsert_boot_cache_row(mut store: StateStore, t: SavedTorrent) needs { std.sys.Fs } fails { StateError } {
+    let trackers_json = std.json.encode(t.trackers)
+    let labels_json = std.json.encode(t.labels)
+    let file_wanted_json = std.json.encode(t.file_wanted)
+    let file_priorities_json = encode_priorities_json(t.file_priorities)
+    let sql = """
+INSERT OR REPLACE INTO torrent_boot_cache (
+    id, info_hash, name, status, download_dir, trackers_json, labels_json,
+    bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
+    is_private, error_string, finalized,
+    file_wanted_json, file_priorities_json, sequential_download, first_last_priority,
+    seed_ratio_limit_x100, seed_ratio_mode, seed_idle_limit, seed_idle_mode, last_activity_ms,
+    meta_summary_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+)
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(t.id),
+        bsqlite.OwnedVal.text(t.info_hash_hex),
+        bsqlite.OwnedVal.text(t.name),
+        bsqlite.OwnedVal.Int(t.status),
+        bsqlite.OwnedVal.text(t.download_dir),
+        bsqlite.OwnedVal.text(trackers_json),
+        bsqlite.OwnedVal.text(labels_json),
+        bsqlite.OwnedVal.blob(t.bitfield),
+        bsqlite.OwnedVal.Int(t.total_size),
+        bsqlite.OwnedVal.Int(t.uploaded),
+        bsqlite.OwnedVal.Int(t.downloaded),
+        bsqlite.OwnedVal.Int(t.added_at),
+        bsqlite.OwnedVal.Int(t.done_at),
+        bsqlite.OwnedVal.Int(t.queue_position),
+        bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(t.error_string),
+        bsqlite.OwnedVal.Int(if t.finalized { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(file_wanted_json),
+        bsqlite.OwnedVal.text(file_priorities_json),
+        bsqlite.OwnedVal.Int(if t.sequential_download { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if t.first_last_priority { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(t.seed_ratio_limit_x100)),
+        bsqlite.OwnedVal.Int(t.seed_ratio_mode),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(t.seed_idle_limit)),
+        bsqlite.OwnedVal.Int(t.seed_idle_mode),
+        bsqlite.OwnedVal.Int(t.last_activity_ms),
+        bsqlite.OwnedVal.text(t.meta_summary_json),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
 }
 
 pub fn StateStore.save_torrent(mut store: StateStore, t: SavedTorrent) needs { std.sys.Fs } fails { StateError } {
@@ -337,6 +473,60 @@ WHERE id = ?25
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
+    let cache_sql = """
+UPDATE torrent_boot_cache SET
+    name = ?1,
+    status = ?2,
+    download_dir = ?3,
+    trackers_json = ?4,
+    labels_json = ?5,
+    bitfield = ?6,
+    total_size = ?7,
+    uploaded = ?8,
+    downloaded = ?9,
+    done_at = ?10,
+    queue_position = ?11,
+    is_private = ?12,
+    error_string = ?13,
+    finalized = ?14,
+    file_wanted_json = ?15,
+    file_priorities_json = ?16,
+    sequential_download = ?17,
+    first_last_priority = ?18,
+    seed_ratio_limit_x100 = ?19,
+    seed_ratio_mode = ?20,
+    seed_idle_limit = ?21,
+    seed_idle_mode = ?22,
+    last_activity_ms = ?23
+WHERE id = ?24
+"""
+    let cparams: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(t.name),
+        bsqlite.OwnedVal.Int(t.status),
+        bsqlite.OwnedVal.text(t.download_dir),
+        bsqlite.OwnedVal.text(trackers_json),
+        bsqlite.OwnedVal.text(labels_json),
+        bsqlite.OwnedVal.blob(t.bitfield),
+        bsqlite.OwnedVal.Int(t.total_size),
+        bsqlite.OwnedVal.Int(t.uploaded),
+        bsqlite.OwnedVal.Int(t.downloaded),
+        bsqlite.OwnedVal.Int(t.done_at),
+        bsqlite.OwnedVal.Int(t.queue_position),
+        bsqlite.OwnedVal.Int(if t.is_private { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(t.error_string),
+        bsqlite.OwnedVal.Int(if t.finalized { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(file_wanted_json),
+        bsqlite.OwnedVal.text(file_priorities_json),
+        bsqlite.OwnedVal.Int(if t.sequential_download { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if t.first_last_priority { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(t.seed_ratio_limit_x100)),
+        bsqlite.OwnedVal.Int(t.seed_ratio_mode),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(t.seed_idle_limit)),
+        bsqlite.OwnedVal.Int(t.seed_idle_mode),
+        bsqlite.OwnedVal.Int(t.last_activity_ms),
+        bsqlite.OwnedVal.Int(t.id),
+    ]
+    let _ = try store.db.exec_params(cache_sql, cparams)
 }
 
 /// Fast batch update for torrent `queue_position` and `status` after queue reordering/enforcement.
@@ -345,6 +535,7 @@ pub fn StateStore.save_queue_positions(
     updates: [(i64, i64, i64)],
 ) needs { std.sys.Fs } fails { StateError } {
     let sql = "UPDATE torrents SET queue_position = ?1, status = ?2 WHERE id = ?3"
+    let csql = "UPDATE torrent_boot_cache SET queue_position = ?1, status = ?2 WHERE id = ?3"
     for i in 0..updates.len() {
         let (tid, qpos, st) = updates[i]
         let params: Vec<bsqlite.OwnedVal> = [
@@ -357,6 +548,12 @@ pub fn StateStore.save_queue_positions(
         } catch {
             err => fail StateError.Db { msg: bsqlite.error_text(err) },
         }
+        let cparams: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(qpos),
+            bsqlite.OwnedVal.Int(st),
+            bsqlite.OwnedVal.Int(tid),
+        ]
+        let _ = try store.db.exec_params(csql, cparams)
     }
 }
 
@@ -380,6 +577,13 @@ pub fn StateStore.persist_progress(
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
+    let cparams: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.blob(bitfield),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(downloaded_ever)),
+        bsqlite.OwnedVal.Int(u64_to_i64_clamped(uploaded_ever)),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let _ = try store.db.exec_params("UPDATE torrent_boot_cache SET bitfield = ?1, downloaded = ?2, uploaded = ?3 WHERE id = ?4", cparams)
 }
 
 /// Fast incremental update for the torrent's `finalized` flag and `done_at` timestamp.
@@ -400,6 +604,12 @@ pub fn StateStore.set_finalized(
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
+    let cparams: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(if finalized { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(done_at),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let _ = try store.db.exec_params("UPDATE torrent_boot_cache SET finalized = ?1, done_at = ?2 WHERE id = ?3", cparams)
 }
 
 pub fn StateStore.delete_torrent(mut store: StateStore, id: i64) needs { std.sys.Fs } fails { StateError } {
@@ -409,6 +619,8 @@ pub fn StateStore.delete_torrent(mut store: StateStore, id: i64) needs { std.sys
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
+    let cparams: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let _ = try store.db.exec_params("DELETE FROM torrent_boot_cache WHERE id = ?1", cparams)
 }
 
 /// Save a lightweight `meta_summary_json` sidecar column (or clear) for fast zero-BLOB startup.
@@ -426,6 +638,11 @@ pub fn StateStore.save_meta_summary(
     } catch {
         err => fail StateError.Db { msg: bsqlite.error_text(err) },
     }
+    let cparams: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(summary_json),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let _ = try store.db.exec_params("UPDATE torrent_boot_cache SET meta_summary_json = ?1 WHERE id = ?2", cparams)
 }
 
 /// Load only the `raw_info` BLOB for a single torrent ID (for lazy `ut_metadata` upload,
@@ -448,9 +665,35 @@ pub fn StateStore.load_raw_info(mut store: StateStore, id: i64) -> Option<Vec<u8
     }
 }
 
-/// Load all persisted torrent rows WITHOUT materializing `raw_info` BLOBs into memory at once.
-/// Includes `meta_summary_json` so finalized seeding torrents restore with ZERO `raw_info` reads!
+/// Release unused SQLite page-cache/scratch memory back to the allocator after bulk startup loads.
+pub fn StateStore.shrink_memory(mut store: StateStore) needs { std.sys.Fs } {
+    let _ = try store.db.exec("PRAGMA shrink_memory;")
+}
+
+/// Load all persisted torrent rows WITHOUT touching the 18.5 MiB `torrents` table B-tree!
+/// Once `boot_cache_meta.synced = 1`, reads exclusively from `torrent_boot_cache` (~200 KiB for
+/// 450 torrents vs 4,700+ `raw_info` overflow pages -> ~60x fewer `pread64` syscalls on startup!).
+/// On first boot of any unmigrated/legacy DB (`synced = 0`), reads `torrents`, populates
+/// `torrent_boot_cache` in a single transaction, and marks `synced = 1`.
 pub fn StateStore.load_all_metadata_only(mut store: StateStore) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
+    let is_synced = match try store.db.query("SELECT synced FROM boot_cache_meta WHERE id = 1") {
+        .Ok(rs) => rs.len() > 0 && cell_i64(rs, 0, 0) == 1,
+        .Err(_) => false,
+    }
+    if is_synced {
+        let fast_sql = """
+SELECT id, info_hash, name, status, download_dir, X'', trackers_json, labels_json,
+       bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
+       is_private, error_string, finalized,
+       file_wanted_json, file_priorities_json, sequential_download, first_last_priority,
+       seed_ratio_limit_x100, seed_ratio_mode, seed_idle_limit, seed_idle_mode, last_activity_ms,
+       meta_summary_json
+FROM torrent_boot_cache ORDER BY id ASC
+"""
+        return load_rows_from_sql(mut store, fast_sql)?
+    }
+
+    // First boot on unmigrated/legacy DB: load from `torrents`, sync `torrent_boot_cache`, mark synced.
     let sql = """
 SELECT id, info_hash, name, status, download_dir, X'', trackers_json, labels_json,
        bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
@@ -460,7 +703,15 @@ SELECT id, info_hash, name, status, download_dir, X'', trackers_json, labels_jso
        meta_summary_json
 FROM torrents ORDER BY id ASC
 """
-    load_rows_from_sql(mut store, sql)?
+    let rows = load_rows_from_sql(mut store, sql)?
+    let _ = try store.db.exec("BEGIN TRANSACTION")
+    let _ = try store.db.exec("DELETE FROM torrent_boot_cache")
+    for ri in 0..rows.len() {
+        let _ = try store.upsert_boot_cache_row(rows[ri])
+    }
+    let _ = try store.db.exec("INSERT OR REPLACE INTO boot_cache_meta (id, synced) VALUES (1, 1)")
+    let _ = try store.db.exec("COMMIT")
+    rows
 }
 
 pub fn StateStore.load_all(mut store: StateStore) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
@@ -513,22 +764,10 @@ priv fn load_rows_from_sql(mut store: StateStore, sql: str) -> Vec<SavedTorrent>
         let last_activity_ms = cell_i64(rs, i, 26)
         let meta_summary_json = cell_str(rs, i, 27)
 
-        let trackers: Vec<str> = try {
-            std.json.decode<Vec<str>>(trackers_raw)?
-        } catch {
-            _ => [],
-        }
-        let labels: Vec<str> = try {
-            std.json.decode<Vec<str>>(labels_raw)?
-        } catch {
-            _ => [],
-        }
-        let file_wanted: Vec<bool> = try {
-            std.json.decode<Vec<bool>>(file_wanted_raw)?
-        } catch {
-            _ => [],
-        }
-        let file_priorities = decode_priorities_json(file_priorities_raw)
+        let trackers = decode_str_array_fast(trackers_raw)
+        let labels = decode_str_array_fast(labels_raw)
+        let file_wanted = decode_bool_array_fast(file_wanted_raw)
+        let file_priorities = decode_i8_array_fast(file_priorities_raw)
         out.push(SavedTorrent {
             id: id,
             info_hash_hex: info_hash_hex,
@@ -666,6 +905,107 @@ priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
     } else {
         ""
     }
+}
+
+priv fn decode_str_array_fast(raw: str) -> Vec<str> {
+    let bs: [u8] = raw
+    let n = bs.len()
+    if n < 2 || bs[0] != '[' || bs[n - 1] != ']' {
+        return try { std.json.decode<Vec<str>>(raw)? } catch { _ => [] }
+    }
+    if n == 2 {
+        return []
+    }
+    let out: Vec<str> = []
+    let pos: u64 = 1
+    while pos < n - 1 {
+        while pos < n - 1 && (bs[pos] == ' ' || bs[pos] == ',' || bs[pos] == '\t' || bs[pos] == '\n' || bs[pos] == '\r') {
+            pos += 1
+        }
+        if pos >= n - 1 {
+            break
+        }
+        if bs[pos] != '"' {
+            return try { std.json.decode<Vec<str>>(raw)? } catch { _ => [] }
+        }
+        pos += 1
+        let start = pos
+        while pos < n - 1 && bs[pos] != '"' {
+            if bs[pos] == '\\' {
+                // Fall back to full JSON decoder for escaped strings.
+                return try { std.json.decode<Vec<str>>(raw)? } catch { _ => [] }
+            }
+            pos += 1
+        }
+        if pos >= n - 1 {
+            return try { std.json.decode<Vec<str>>(raw)? } catch { _ => [] }
+        }
+        let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bs[start..pos])?) } catch { _ => .None }
+        if s_opt is .Some(s) {
+            out.push(s)
+        }
+        pos += 1
+    }
+    out
+}
+
+priv fn decode_bool_array_fast(raw: str) -> Vec<bool> {
+    let bs: [u8] = raw
+    let n = bs.len()
+    if n < 2 || bs[0] != '[' || bs[n - 1] != ']' {
+        return try { std.json.decode<Vec<bool>>(raw)? } catch { _ => [] }
+    }
+    if n == 2 {
+        return []
+    }
+    let out: Vec<bool> = []
+    let pos: u64 = 1
+    while pos < n - 1 {
+        let b = bs[pos]
+        if b == 't' && pos + 4 <= n - 1 {
+            out.push(true)
+            pos += 4
+        } else if b == 'f' && pos + 5 <= n - 1 {
+            out.push(false)
+            pos += 5
+        } else if b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1
+        } else {
+            return try { std.json.decode<Vec<bool>>(raw)? } catch { _ => [] }
+        }
+    }
+    out
+}
+
+priv fn decode_i8_array_fast(raw: str) -> Vec<i8> {
+    let bs: [u8] = raw
+    let n = bs.len()
+    if n < 2 || bs[0] != '[' || bs[n - 1] != ']' {
+        return decode_priorities_json(raw)
+    }
+    if n == 2 {
+        return []
+    }
+    let out: Vec<i8> = []
+    let pos: u64 = 1
+    while pos < n - 1 {
+        let b = bs[pos]
+        if b == '0' {
+            out.push(0i8)
+            pos += 1
+        } else if b == '1' {
+            out.push(1i8)
+            pos += 1
+        } else if b == '-' && pos + 1 < n - 1 && bs[pos + 1] == '1' {
+            out.push(-1i8)
+            pos += 2
+        } else if b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1
+        } else {
+            return decode_priorities_json(raw)
+        }
+    }
+    out
 }
 
 priv fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {

@@ -297,25 +297,29 @@ pub fn Rc4State.next_byte(mut st: Rc4State) -> u8 {
     st.s[(si.to_u64() + sj.to_u64()) & 255u64]
 }
 
-/// XOR `data[start..end]` in-place with the RC4 keystream (zero allocation, no-alias local S-box).
+/// XOR `data[start..end]` in-place with the RC4 keystream (zero allocation, no-alias local S-box,
+/// 8x unrolled PRGA loop with hoisted COW resolution).
 @overflow(wrap)
 pub fn Rc4State.apply_in_place_vec(mut st: Rc4State, mut data: Vec<u8>, start: u64, end: u64) {
     let limit = std.num.min(end, data.len())
     if start >= limit {
         return
     }
+    // Resolve any Vec copy-on-write once before entering the tight inner loop.
+    data[start] = data[start]
+
     let s = st.s
     let i: u64 = st.i.to_u64()
     let j: u64 = st.j.to_u64()
     let idx: u64 = start
-    while idx + 4u64 <= limit {
+    while idx + 8u64 <= limit {
         i = (i + 1u64) & 255u64
         let si0 = s[i]
         j = (j + si0.to_u64()) & 255u64
         let sj0 = s[j]
         s[i] = sj0
         s[j] = si0
-        data[idx] = data[idx] ^ s[(si0.to_u64() + sj0.to_u64()) & 255u64]
+        let k0 = s[(si0.to_u64() + sj0.to_u64()) & 255u64]
 
         i = (i + 1u64) & 255u64
         let si1 = s[i]
@@ -323,7 +327,7 @@ pub fn Rc4State.apply_in_place_vec(mut st: Rc4State, mut data: Vec<u8>, start: u
         let sj1 = s[j]
         s[i] = sj1
         s[j] = si1
-        data[idx + 1u64] = data[idx + 1u64] ^ s[(si1.to_u64() + sj1.to_u64()) & 255u64]
+        let k1 = s[(si1.to_u64() + sj1.to_u64()) & 255u64]
 
         i = (i + 1u64) & 255u64
         let si2 = s[i]
@@ -331,7 +335,7 @@ pub fn Rc4State.apply_in_place_vec(mut st: Rc4State, mut data: Vec<u8>, start: u
         let sj2 = s[j]
         s[i] = sj2
         s[j] = si2
-        data[idx + 2u64] = data[idx + 2u64] ^ s[(si2.to_u64() + sj2.to_u64()) & 255u64]
+        let k2 = s[(si2.to_u64() + sj2.to_u64()) & 255u64]
 
         i = (i + 1u64) & 255u64
         let si3 = s[i]
@@ -339,9 +343,50 @@ pub fn Rc4State.apply_in_place_vec(mut st: Rc4State, mut data: Vec<u8>, start: u
         let sj3 = s[j]
         s[i] = sj3
         s[j] = si3
-        data[idx + 3u64] = data[idx + 3u64] ^ s[(si3.to_u64() + sj3.to_u64()) & 255u64]
+        let k3 = s[(si3.to_u64() + sj3.to_u64()) & 255u64]
 
-        idx += 4u64
+        i = (i + 1u64) & 255u64
+        let si4 = s[i]
+        j = (j + si4.to_u64()) & 255u64
+        let sj4 = s[j]
+        s[i] = sj4
+        s[j] = si4
+        let k4 = s[(si4.to_u64() + sj4.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si5 = s[i]
+        j = (j + si5.to_u64()) & 255u64
+        let sj5 = s[j]
+        s[i] = sj5
+        s[j] = si5
+        let k5 = s[(si5.to_u64() + sj5.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si6 = s[i]
+        j = (j + si6.to_u64()) & 255u64
+        let sj6 = s[j]
+        s[i] = sj6
+        s[j] = si6
+        let k6 = s[(si6.to_u64() + sj6.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si7 = s[i]
+        j = (j + si7.to_u64()) & 255u64
+        let sj7 = s[j]
+        s[i] = sj7
+        s[j] = si7
+        let k7 = s[(si7.to_u64() + sj7.to_u64()) & 255u64]
+
+        data[idx] = data[idx] ^ k0
+        data[idx + 1u64] = data[idx + 1u64] ^ k1
+        data[idx + 2u64] = data[idx + 2u64] ^ k2
+        data[idx + 3u64] = data[idx + 3u64] ^ k3
+        data[idx + 4u64] = data[idx + 4u64] ^ k4
+        data[idx + 5u64] = data[idx + 5u64] ^ k5
+        data[idx + 6u64] = data[idx + 6u64] ^ k6
+        data[idx + 7u64] = data[idx + 7u64] ^ k7
+
+        idx += 8u64
     }
     while idx < limit {
         i = (i + 1u64) & 255u64

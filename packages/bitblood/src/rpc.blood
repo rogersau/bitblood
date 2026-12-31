@@ -922,11 +922,81 @@ priv fn handle_transmission_rpc_checked(
     }
 
     let maybe_mut = !rpc_body_is_readonly_fast(body_str)
+
+    // O(1) raw-request-body cache fast path for repeated read-only `torrent-get` / `session-get`
+    // polls (skips `std.json.decode`, field-list allocation, and bitmask parsing completely!).
+    let eligible_raw_cache = !maybe_mut
+        && body_str.len() <= 2048
+        && !body_str.contains("\"free-space\"")
+        && !body_str.contains("\"free_space\"")
+        && !body_str.contains("\"session-stats\"")
+        && !body_str.contains("\"session_stats\"")
+    if eligible_raw_cache {
+        let hit_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+            if eng.rpc_raw_cache_ver != eng.state_version {
+                return .None
+            }
+            for ri in 0..eng.rpc_raw_cache_entries.len() {
+                if eng.rpc_raw_cache_entries[ri].0 == body_str {
+                    return .Some(eng.rpc_raw_cache_entries[ri].1.clone())
+                }
+            }
+            .None
+        }
+        if hit_opt is .Some(cached_json) {
+            let resp = http.Response.text(200u16, move cached_json)
+                .with_header("Content-Type", "application/json; charset=utf-8")
+                .with_header("X-Transmission-Session-Id", expected_sid)
+            return (resp, seq_before, false)
+        }
+    }
+
+    let ver_before_disp = if eligible_raw_cache {
+        std.sync.Shared.with_mutex(engine) { eng => eng.state_version }
+    } else {
+        0
+    }
     let resp_json = bitblood.jsonrpc2.dispatch_rpc_body(engine, body_str)
     if resp_json.is_empty() {
         let resp = http.Response.empty(204u16)
             .with_header("X-Transmission-Session-Id", expected_sid)
         return (resp, seq_before, maybe_mut)
+    }
+    if eligible_raw_cache && resp_json.len() > 0 {
+        std.sync.Shared.with_mutex(engine) { mut eng =>
+            if eng.state_version == ver_before_disp {
+                // Only cache raw request if no live peer sessions exist when `"peers"` is requested
+                // (or `session-get` / no `"peers"` field at all).
+                let has_live_peers = false
+                if body_str.contains("\"peers\"") || !body_str.contains("\"fields\"") {
+                    for ti in 0..eng.torrents.len() {
+                        if eng.torrents[ti].peer_sessions.len() > 0 {
+                            has_live_peers = true
+                            break
+                        }
+                    }
+                }
+                if !has_live_peers {
+                    if eng.rpc_raw_cache_ver != ver_before_disp {
+                        eng.rpc_raw_cache_entries.clear()
+                        eng.rpc_raw_cache_ver = ver_before_disp
+                    }
+                    let already = false
+                    for ri in 0..eng.rpc_raw_cache_entries.len() {
+                        if eng.rpc_raw_cache_entries[ri].0 == body_str {
+                            already = true
+                            break
+                        }
+                    }
+                    if !already {
+                        if eng.rpc_raw_cache_entries.len() >= 4 {
+                            let _ = try eng.rpc_raw_cache_entries.remove(0)
+                        }
+                        eng.rpc_raw_cache_entries.push((body_str.clone(), resp_json.clone()))
+                    }
+                }
+            }
+        }
     }
     let resp = http.Response.text(200u16, move resp_json)
         .with_header("Content-Type", "application/json; charset=utf-8")
@@ -1188,298 +1258,340 @@ pub fn content_type_for_path(path: str) -> str {
 }
 
 /// Render Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
+/// Uses O(1) `state_version`-keyed prefix caching so repeated scrapes skip the full torrent scan.
 pub fn render_prometheus_metrics(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
 ) -> str needs { std.sys.Clock } {
     let now = bitblood.engine.now_unix_secs()
-    let (
-        total,
-        c_stopped,
-        c_check_wait,
-        c_check,
-        c_dl_wait,
-        c_dl,
-        c_seed_wait,
-        c_seed,
-        dl_rate,
-        up_rate,
-        peers_conn,
-        cum_dl,
-        cum_ul,
-        alt_enabled,
-        uptime,
-    ) = std.sync.Shared.with_mutex(engine) { eng =>
-        let st_stopped: u64 = 0
-        let st_check_wait: u64 = 0
-        let st_check: u64 = 0
-        let st_dl_wait: u64 = 0
-        let st_dl: u64 = 0
-        let st_seed_wait: u64 = 0
-        let st_seed: u64 = 0
-        let dlr: u64 = 0
-        let upr: u64 = 0
-        let peers: u64 = 0
-        for i in 0..eng.torrents.len() {
-            let t = eng.torrents[i]
-            if t.status == bitblood.engine.STATUS_STOPPED {
-                st_stopped += 1
-            } else if t.status == bitblood.engine.STATUS_CHECK_WAIT {
-                st_check_wait += 1
-            } else if t.status == bitblood.engine.STATUS_CHECK {
-                st_check += 1
-            } else if t.status == bitblood.engine.STATUS_DOWNLOAD_WAIT {
-                st_dl_wait += 1
-            } else if t.status == bitblood.engine.STATUS_DOWNLOAD {
-                st_dl += 1
-            } else if t.status == bitblood.engine.STATUS_SEED_WAIT {
-                st_seed_wait += 1
-            } else if t.status == bitblood.engine.STATUS_SEED {
-                st_seed += 1
-            }
-            dlr += t.rate_download
-            upr += t.rate_upload
-            peers += t.connected_peers.len()
-        }
-        let (_, cum) = eng.current_and_cumulative_stats(now)
-        let alt_v: u64 = if eng.alt_speed_active { 1 } else { 0 }
+    std.sync.Shared.with_mutex(engine) { mut eng =>
         let up_s: u64 = if now >= eng.started_at { (now - eng.started_at).to_u64() } else { 0 }
-        (
-            eng.torrents.len(),
-            st_stopped,
-            st_check_wait,
-            st_check,
-            st_dl_wait,
-            st_dl,
-            st_seed_wait,
-            st_seed,
-            dlr,
-            upr,
-            peers,
-            cum.downloaded_bytes,
-            cum.uploaded_bytes,
-            alt_v,
-            up_s,
-        )
+        if eng.metrics_cache_ver != eng.state_version || eng.metrics_cache_prefix.is_empty() {
+            let st_stopped: u64 = 0
+            let st_check_wait: u64 = 0
+            let st_check: u64 = 0
+            let st_dl_wait: u64 = 0
+            let st_dl: u64 = 0
+            let st_seed_wait: u64 = 0
+            let st_seed: u64 = 0
+            let dlr: u64 = 0
+            let upr: u64 = 0
+            let peers: u64 = 0
+            for i in 0..eng.torrents.len() {
+                let t = eng.torrents[i]
+                if t.status == bitblood.engine.STATUS_STOPPED {
+                    st_stopped += 1
+                } else if t.status == bitblood.engine.STATUS_CHECK_WAIT {
+                    st_check_wait += 1
+                } else if t.status == bitblood.engine.STATUS_CHECK {
+                    st_check += 1
+                } else if t.status == bitblood.engine.STATUS_DOWNLOAD_WAIT {
+                    st_dl_wait += 1
+                } else if t.status == bitblood.engine.STATUS_DOWNLOAD {
+                    st_dl += 1
+                } else if t.status == bitblood.engine.STATUS_SEED_WAIT {
+                    st_seed_wait += 1
+                } else if t.status == bitblood.engine.STATUS_SEED {
+                    st_seed += 1
+                }
+                dlr += t.rate_download
+                upr += t.rate_upload
+                peers += t.connected_peers.len()
+            }
+            let (_, cum) = eng.current_and_cumulative_stats(now)
+            let alt_v: u64 = if eng.alt_speed_active { 1 } else { 0 }
+            let pfx = std.bytes.Bytes.with_capacity(1400)
+            pfx.push_str("# HELP bitblood_torrents_total Total number of torrents managed by BitBlood.\n# TYPE bitblood_torrents_total gauge\nbitblood_torrents_total ")
+            pfx.push_u64(eng.torrents.len())
+            pfx.push_str("\n# HELP bitblood_torrents_by_status Number of torrents by Transmission status.\n# TYPE bitblood_torrents_by_status gauge\nbitblood_torrents_by_status{status=\"stopped\"} ")
+            pfx.push_u64(st_stopped)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"check_wait\"} ")
+            pfx.push_u64(st_check_wait)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"check\"} ")
+            pfx.push_u64(st_check)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"download_wait\"} ")
+            pfx.push_u64(st_dl_wait)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"download\"} ")
+            pfx.push_u64(st_dl)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"seed_wait\"} ")
+            pfx.push_u64(st_seed_wait)
+            pfx.push_str("\nbitblood_torrents_by_status{status=\"seed\"} ")
+            pfx.push_u64(st_seed)
+            pfx.push_str("\n# HELP bitblood_download_rate_bytes_per_sec Current aggregate download rate in bytes per second.\n# TYPE bitblood_download_rate_bytes_per_sec gauge\nbitblood_download_rate_bytes_per_sec ")
+            pfx.push_u64(dlr)
+            pfx.push_str("\n# HELP bitblood_upload_rate_bytes_per_sec Current aggregate upload rate in bytes per second.\n# TYPE bitblood_upload_rate_bytes_per_sec gauge\nbitblood_upload_rate_bytes_per_sec ")
+            pfx.push_u64(upr)
+            pfx.push_str("\n# HELP bitblood_downloaded_bytes_total Cumulative downloaded bytes across sessions.\n# TYPE bitblood_downloaded_bytes_total counter\nbitblood_downloaded_bytes_total ")
+            pfx.push_u64(cum.downloaded_bytes)
+            pfx.push_str("\n# HELP bitblood_uploaded_bytes_total Cumulative uploaded bytes across sessions.\n# TYPE bitblood_uploaded_bytes_total counter\nbitblood_uploaded_bytes_total ")
+            pfx.push_u64(cum.uploaded_bytes)
+            pfx.push_str("\n# HELP bitblood_peers_connected Current number of connected BitTorrent peers.\n# TYPE bitblood_peers_connected gauge\nbitblood_peers_connected ")
+            pfx.push_u64(peers)
+            pfx.push_str("\n# HELP bitblood_alt_speed_enabled Whether alternative (turtle) speed limits are active (1 or 0).\n# TYPE bitblood_alt_speed_enabled gauge\nbitblood_alt_speed_enabled ")
+            pfx.push_u64(alt_v)
+            pfx.push_str("\n# HELP bitblood_uptime_seconds Seconds elapsed since BitBlood daemon startup.\n# TYPE bitblood_uptime_seconds gauge\nbitblood_uptime_seconds ")
+            eng.metrics_cache_prefix = pfx.into_str() ?? ""
+            eng.metrics_cache_ver = eng.state_version
+        }
+        let out = std.bytes.Bytes.with_capacity(eng.metrics_cache_prefix.len() + 24)
+        out.push_str(eng.metrics_cache_prefix)
+        out.push_u64(up_s)
+        out.push_byte('\n')
+        out.into_str() ?? ""
     }
+}
 
-    let out = std.bytes.Bytes.with_capacity(1400)
-    out.push_str("# HELP bitblood_torrents_total Total number of torrents managed by BitBlood.\n# TYPE bitblood_torrents_total gauge\nbitblood_torrents_total ")
-    out.push_u64(total)
-    out.push_str("\n# HELP bitblood_torrents_by_status Number of torrents by Transmission status.\n# TYPE bitblood_torrents_by_status gauge\nbitblood_torrents_by_status{status=\"stopped\"} ")
-    out.push_u64(c_stopped)
-    out.push_str("\nbitblood_torrents_by_status{status=\"check_wait\"} ")
-    out.push_u64(c_check_wait)
-    out.push_str("\nbitblood_torrents_by_status{status=\"check\"} ")
-    out.push_u64(c_check)
-    out.push_str("\nbitblood_torrents_by_status{status=\"download_wait\"} ")
-    out.push_u64(c_dl_wait)
-    out.push_str("\nbitblood_torrents_by_status{status=\"download\"} ")
-    out.push_u64(c_dl)
-    out.push_str("\nbitblood_torrents_by_status{status=\"seed_wait\"} ")
-    out.push_u64(c_seed_wait)
-    out.push_str("\nbitblood_torrents_by_status{status=\"seed\"} ")
-    out.push_u64(c_seed)
-    out.push_str("\n# HELP bitblood_download_rate_bytes_per_sec Current aggregate download rate in bytes per second.\n# TYPE bitblood_download_rate_bytes_per_sec gauge\nbitblood_download_rate_bytes_per_sec ")
-    out.push_u64(dl_rate)
-    out.push_str("\n# HELP bitblood_upload_rate_bytes_per_sec Current aggregate upload rate in bytes per second.\n# TYPE bitblood_upload_rate_bytes_per_sec gauge\nbitblood_upload_rate_bytes_per_sec ")
-    out.push_u64(up_rate)
-    out.push_str("\n# HELP bitblood_downloaded_bytes_total Cumulative downloaded bytes across sessions.\n# TYPE bitblood_downloaded_bytes_total counter\nbitblood_downloaded_bytes_total ")
-    out.push_u64(cum_dl)
-    out.push_str("\n# HELP bitblood_uploaded_bytes_total Cumulative uploaded bytes across sessions.\n# TYPE bitblood_uploaded_bytes_total counter\nbitblood_uploaded_bytes_total ")
-    out.push_u64(cum_ul)
-    out.push_str("\n# HELP bitblood_peers_connected Current number of connected BitTorrent peers.\n# TYPE bitblood_peers_connected gauge\nbitblood_peers_connected ")
-    out.push_u64(peers_conn)
-    out.push_str("\n# HELP bitblood_alt_speed_enabled Whether alternative (turtle) speed limits are active (1 or 0).\n# TYPE bitblood_alt_speed_enabled gauge\nbitblood_alt_speed_enabled ")
-    out.push_u64(alt_enabled)
-    out.push_str("\n# HELP bitblood_uptime_seconds Seconds elapsed since BitBlood daemon startup.\n# TYPE bitblood_uptime_seconds gauge\nbitblood_uptime_seconds ")
-    out.push_u64(uptime)
-    out.push_byte('\n')
-    out.into_str() ?? ""
+priv fn encode_events_torrent_direct(
+    t: bitblood.engine.TorrentState,
+    mut out: std.bytes.Bytes,
+) {
+    let total_size: u64 = if t.meta is .Some(m) { m.total_length } else { 0 }
+    let (left, wanted_total): (u64, u64) = if t.picker is .Some(p) {
+        (p.wanted_bytes_remaining(), p.wanted_bytes_total())
+    } else {
+        (total_size, total_size)
+    }
+    let has_meta = t.meta.is_some()
+    let pct: f64 = if !has_meta {
+        0.0
+    } else if wanted_total == 0 {
+        if total_size == 0 { 1.0 } else { 0.0 }
+    } else if left == 0 {
+        1.0
+    } else {
+        (wanted_total - left).to_f64() / wanted_total.to_f64()
+    }
+    let ratio: f64 = if t.downloaded > 0 {
+        t.uploaded.to_f64() / t.downloaded.to_f64()
+    } else if total_size > 0 && t.uploaded > 0 {
+        t.uploaded.to_f64() / total_size.to_f64()
+    } else {
+        0.0
+    }
+    let err_code: i64 = if t.error_string.is_empty() { 0 } else { 3 }
+    let is_fin = t.finalized && left == 0 && has_meta
+    out.push_str("{\"id\":")
+    out.push_i64(t.id)
+    out.push_str(",\"hashString\":")
+    push_json_escaped(mut out, t.info_hash_hex)
+    out.push_str(",\"name\":")
+    push_json_escaped(mut out, t.name)
+    out.push_str(",\"status\":")
+    out.push_i64(t.status)
+    out.push_str(",\"downloadDir\":")
+    push_json_escaped(mut out, t.download_dir)
+    out.push_str(",\"totalSize\":")
+    out.push_u64(total_size)
+    out.push_str(",\"leftUntilDone\":")
+    out.push_u64(left)
+    out.push_str(",\"percentDone\":")
+    push_fast_f64(mut out, pct)
+    out.push_str(",\"metadataPercentComplete\":")
+    out.push_byte(if has_meta { '1' } else { '0' })
+    out.push_str(",\"rateDownload\":")
+    out.push_u64(t.rate_download)
+    out.push_str(",\"rateUpload\":")
+    out.push_u64(t.rate_upload)
+    out.push_str(",\"eta\":")
+    out.push_i64(t.compute_eta())
+    out.push_str(",\"uploadedEver\":")
+    out.push_u64(t.uploaded)
+    out.push_str(",\"downloadedEver\":")
+    out.push_u64(t.downloaded)
+    out.push_str(",\"uploadRatio\":")
+    push_fast_f64(mut out, ratio)
+    out.push_str(",\"addedDate\":")
+    out.push_i64(t.added_at)
+    out.push_str(",\"doneDate\":")
+    out.push_i64(t.done_at)
+    out.push_str(",\"peersConnected\":")
+    out.push_u64(t.connected_peers.len())
+    out.push_str(",\"peersSendingToUs\":")
+    out.push_u64(t.peers_sending_to_us)
+    out.push_str(",\"peersGettingFromUs\":")
+    out.push_u64(t.peers_getting_from_us)
+    out.push_str(",\"queuePosition\":")
+    out.push_i64(t.queue_position)
+    out.push_str(",\"labels\":")
+    push_json_str_array(mut out, t.labels)
+    out.push_str(",\"error\":")
+    out.push_i64(err_code)
+    out.push_str(",\"errorString\":")
+    push_json_escaped(mut out, t.error_string)
+    out.push_str(",\"isFinished\":")
+    out.push_str(json_bool_str(is_fin))
+    out.push_str(",\"isPrivate\":")
+    out.push_str(json_bool_str(t.is_private))
+    out.push_str(",\"sequentialDownload\":")
+    out.push_str(json_bool_str(t.sequential_download))
+    out.push_byte('}')
+}
+
+priv fn build_events_snapshot_locked(mut eng: bitblood.engine.EngineState, now: i64) -> str {
+    let n = eng.torrents.len()
+    let act: u64 = 0
+    let pau: u64 = 0
+    let dls: u64 = 0
+    let ups: u64 = 0
+    for i in 0..n {
+        if eng.torrents[i].status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
+        dls += eng.torrents[i].rate_download
+        ups += eng.torrents[i].rate_upload
+    }
+    let (_, cum) = eng.current_and_cumulative_stats(now)
+    let out = std.bytes.Bytes.with_capacity(n * 448 + 384)
+    out.push_str("{\"stats\":{\"activeTorrentCount\":")
+    out.push_u64(act)
+    out.push_str(",\"pausedTorrentCount\":")
+    out.push_u64(pau)
+    out.push_str(",\"torrentCount\":")
+    out.push_u64(n)
+    out.push_str(",\"downloadSpeed\":")
+    out.push_u64(dls)
+    out.push_str(",\"uploadSpeed\":")
+    out.push_u64(ups)
+    out.push_str(",\"downloadedBytes\":")
+    out.push_u64(cum.downloaded_bytes)
+    out.push_str(",\"uploadedBytes\":")
+    out.push_u64(cum.uploaded_bytes)
+    out.push_str("},\"session\":{\"alt-speed-enabled\":")
+    out.push_str(json_bool_str(eng.alt_speed_active))
+    out.push_str(",\"alt-speed-down\":")
+    out.push_u64(eng.config.alt_speed_down)
+    out.push_str(",\"alt-speed-up\":")
+    out.push_u64(eng.config.alt_speed_up)
+    out.push_str(",\"speed-limit-down\":")
+    out.push_u64(eng.config.speed_limit_down_kbps)
+    out.push_str(",\"speed-limit-down-enabled\":")
+    out.push_str(json_bool_str(eng.config.speed_limit_down_enabled))
+    out.push_str(",\"speed-limit-up\":")
+    out.push_u64(eng.config.speed_limit_up_kbps)
+    out.push_str(",\"speed-limit-up-enabled\":")
+    out.push_str(json_bool_str(eng.config.speed_limit_up_enabled))
+    out.push_str(",\"download-dir\":")
+    push_json_escaped(mut out, eng.config.download_dir)
+    out.push_str("},\"torrents\":[")
+    let frag = std.bytes.Bytes.with_capacity(512)
+    for i in 0..n {
+        if i > 0 { out.push_byte(',') }
+        let rev = eng.torrents[i].updated_rev
+        if eng.torrents[i].cache_events_rev == rev && !eng.torrents[i].cache_events_json.is_empty() {
+            out.push_str(eng.torrents[i].cache_events_json)
+        } else {
+            frag.clear()
+            encode_events_torrent_direct(eng.torrents[i], mut frag)
+            let s = frag.to_str() ?? "{}"
+            out.push_str(s)
+            eng.torrents[i].cache_events_json = s
+            eng.torrents[i].cache_events_rev = rev
+        }
+    }
+    out.push_str("]}")
+    out.into_str() ?? "{\"stats\":{},\"session\":{},\"torrents\":[]}"
 }
 
 /// Build the deterministic live JSON snapshot emitted on `GET <base>events`.
-/// Serializes directly from `EngineState` into `Bytes` with zero `TorrentSnapshot` cloning.
+/// Reuses per-torrent versioned JSON fragments so single-torrent updates only re-encode dirty entries.
 pub fn build_events_snapshot_json(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
 ) -> str needs { std.sys.Clock } {
     let now = bitblood.engine.now_unix_secs()
-    std.sync.Shared.with_mutex(engine) { eng =>
-        let n = eng.torrents.len()
-        let act: u64 = 0
-        let pau: u64 = 0
-        let dls: u64 = 0
-        let ups: u64 = 0
-        for i in 0..n {
-            if eng.torrents[i].status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
-            dls += eng.torrents[i].rate_download
-            ups += eng.torrents[i].rate_upload
-        }
-        let (_, cum) = eng.current_and_cumulative_stats(now)
-        let out = std.bytes.Bytes.with_capacity(n * 448 + 384)
-        out.push_str("{\"stats\":{\"activeTorrentCount\":")
-        out.push_u64(act)
-        out.push_str(",\"pausedTorrentCount\":")
-        out.push_u64(pau)
-        out.push_str(",\"torrentCount\":")
-        out.push_u64(n)
-        out.push_str(",\"downloadSpeed\":")
-        out.push_u64(dls)
-        out.push_str(",\"uploadSpeed\":")
-        out.push_u64(ups)
-        out.push_str(",\"downloadedBytes\":")
-        out.push_u64(cum.downloaded_bytes)
-        out.push_str(",\"uploadedBytes\":")
-        out.push_u64(cum.uploaded_bytes)
-        out.push_str("},\"session\":{\"alt-speed-enabled\":")
-        out.push_str(json_bool_str(eng.alt_speed_active))
-        out.push_str(",\"alt-speed-down\":")
-        out.push_u64(eng.config.alt_speed_down)
-        out.push_str(",\"alt-speed-up\":")
-        out.push_u64(eng.config.alt_speed_up)
-        out.push_str(",\"speed-limit-down\":")
-        out.push_u64(eng.config.speed_limit_down_kbps)
-        out.push_str(",\"speed-limit-down-enabled\":")
-        out.push_str(json_bool_str(eng.config.speed_limit_down_enabled))
-        out.push_str(",\"speed-limit-up\":")
-        out.push_u64(eng.config.speed_limit_up_kbps)
-        out.push_str(",\"speed-limit-up-enabled\":")
-        out.push_str(json_bool_str(eng.config.speed_limit_up_enabled))
-        out.push_str(",\"download-dir\":")
-        push_json_escaped(mut out, eng.config.download_dir)
-        out.push_str("},\"torrents\":[")
-        for i in 0..n {
-            if i > 0 { out.push_byte(',') }
-            let t = eng.torrents[i]
-            let total_size: u64 = if t.meta is .Some(m) { m.total_length } else { 0 }
-            let (left, wanted_total): (u64, u64) = if t.picker is .Some(p) {
-                (p.wanted_bytes_remaining(), p.wanted_bytes_total())
-            } else {
-                (total_size, total_size)
-            }
-            let has_meta = t.meta.is_some()
-            let pct: f64 = if !has_meta {
-                0.0
-            } else if wanted_total == 0 {
-                if total_size == 0 { 1.0 } else { 0.0 }
-            } else if left == 0 {
-                1.0
-            } else {
-                (wanted_total - left).to_f64() / wanted_total.to_f64()
-            }
-            let ratio: f64 = if t.downloaded > 0 {
-                t.uploaded.to_f64() / t.downloaded.to_f64()
-            } else if total_size > 0 && t.uploaded > 0 {
-                t.uploaded.to_f64() / total_size.to_f64()
-            } else {
-                0.0
-            }
-            let err_code: i64 = if t.error_string.is_empty() { 0 } else { 3 }
-            let is_fin = t.finalized && left == 0 && has_meta
-            out.push_str("{\"id\":")
-            out.push_i64(t.id)
-            out.push_str(",\"hashString\":")
-            push_json_escaped(mut out, t.info_hash_hex)
-            out.push_str(",\"name\":")
-            push_json_escaped(mut out, t.name)
-            out.push_str(",\"status\":")
-            out.push_i64(t.status)
-            out.push_str(",\"downloadDir\":")
-            push_json_escaped(mut out, t.download_dir)
-            out.push_str(",\"totalSize\":")
-            out.push_u64(total_size)
-            out.push_str(",\"leftUntilDone\":")
-            out.push_u64(left)
-            out.push_str(",\"percentDone\":")
-            push_fast_f64(mut out, pct)
-            out.push_str(",\"metadataPercentComplete\":")
-            out.push_byte(if has_meta { '1' } else { '0' })
-            out.push_str(",\"rateDownload\":")
-            out.push_u64(t.rate_download)
-            out.push_str(",\"rateUpload\":")
-            out.push_u64(t.rate_upload)
-            out.push_str(",\"eta\":")
-            out.push_i64(t.compute_eta())
-            out.push_str(",\"uploadedEver\":")
-            out.push_u64(t.uploaded)
-            out.push_str(",\"downloadedEver\":")
-            out.push_u64(t.downloaded)
-            out.push_str(",\"uploadRatio\":")
-            push_fast_f64(mut out, ratio)
-            out.push_str(",\"addedDate\":")
-            out.push_i64(t.added_at)
-            out.push_str(",\"doneDate\":")
-            out.push_i64(t.done_at)
-            out.push_str(",\"peersConnected\":")
-            out.push_u64(t.connected_peers.len())
-            out.push_str(",\"peersSendingToUs\":")
-            out.push_u64(t.peers_sending_to_us)
-            out.push_str(",\"peersGettingFromUs\":")
-            out.push_u64(t.peers_getting_from_us)
-            out.push_str(",\"queuePosition\":")
-            out.push_i64(t.queue_position)
-            out.push_str(",\"labels\":")
-            push_json_str_array(mut out, t.labels)
-            out.push_str(",\"error\":")
-            out.push_i64(err_code)
-            out.push_str(",\"errorString\":")
-            push_json_escaped(mut out, t.error_string)
-            out.push_str(",\"isFinished\":")
-            out.push_str(json_bool_str(is_fin))
-            out.push_str(",\"isPrivate\":")
-            out.push_str(json_bool_str(t.is_private))
-            out.push_str(",\"sequentialDownload\":")
-            out.push_str(json_bool_str(t.sequential_download))
-            out.push_byte('}')
-        }
-        out.push_str("]}")
-        out.into_str() ?? "{\"stats\":{},\"session\":{},\"torrents\":[]}"
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        build_events_snapshot_locked(mut eng, now)
     }
 }
 
 /// Serve `GET <base>events`: single-shot SSE snapshot with O(1) `state_version` `ETag` /
-/// `If-None-Match` (`304 Not Modified`) checked BEFORE serializing any torrent JSON.
+/// `If-None-Match` (`304 Not Modified`) and O(1) full-SSE byte cache on `200 OK`.
 pub fn handle_events(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let (fast_open, state_ver, cfg_opt): (bool, u64, Option<bitblood.config.DaemonConfig>) =
-        std.sync.Shared.with_mutex(engine) { eng =>
-            let open = !eng.config.rpc_host_whitelist_enabled
-                && !eng.config.rpc_whitelist_enabled
-                && !eng.config.multi_user_enabled
-                && !eng.config.rpc_authentication_required
-            if open {
-                (true, eng.state_version, .None)
-            } else {
-                (false, eng.state_version, .Some(eng.config.clone()))
-            }
+    let inm = req.header("if-none-match") ?? (req.header("If-None-Match") ?? "")
+    let now = bitblood.engine.now_unix_secs()
+    let (fast_open, state_ver, hit_304, sse_body, cfg_opt): (
+        bool,
+        u64,
+        bool,
+        str,
+        Option<bitblood.config.DaemonConfig>,
+    ) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let open = !eng.config.rpc_host_whitelist_enabled
+            && !eng.config.rpc_whitelist_enabled
+            && !eng.config.multi_user_enabled
+            && !eng.config.rpc_authentication_required
+        if !open {
+            return (false, eng.state_version, false, "", .Some(eng.config.clone()))
         }
+        let ver = eng.state_version
+        let etag = "\"v${ver}\""
+        if !inm.is_empty() && etag_matches(inm, etag) {
+            return (true, ver, true, "", .None)
+        }
+        if eng.events_cache_ver == ver && !eng.events_cache_sse.is_empty() {
+            return (true, ver, false, eng.events_cache_sse.clone(), .None)
+        }
+        let snap = build_events_snapshot_locked(mut eng, now)
+        let sse_out = std.bytes.Bytes.with_capacity(snap.len() + 64)
+        sse_out.push_str("retry: 2000\nid: v")
+        sse_out.push_u64(ver)
+        sse_out.push_str("\nevent: snapshot\ndata: ")
+        sse_out.push_str(snap)
+        sse_out.push_str("\n\n")
+        let full_sse = sse_out.into_str() ?? ""
+        eng.events_cache_ver = ver
+        eng.events_cache_sse = full_sse.clone()
+        (true, ver, false, move full_sse, .None)
+    }
+
     if !fast_open {
         if cfg_opt is .Some(cfg) {
             if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
                 return err_resp
             }
         }
+        let (ver, is_304, body) = std.sync.Shared.with_mutex(engine) { mut eng =>
+            let v = eng.state_version
+            let etag = "\"v${v}\""
+            if !inm.is_empty() && etag_matches(inm, etag) {
+                return (v, true, "")
+            }
+            if eng.events_cache_ver == v && !eng.events_cache_sse.is_empty() {
+                return (v, false, eng.events_cache_sse.clone())
+            }
+            let snap = build_events_snapshot_locked(mut eng, now)
+            let sse_out = std.bytes.Bytes.with_capacity(snap.len() + 64)
+            sse_out.push_str("retry: 2000\nid: v")
+            sse_out.push_u64(v)
+            sse_out.push_str("\nevent: snapshot\ndata: ")
+            sse_out.push_str(snap)
+            sse_out.push_str("\n\n")
+            let full_sse = sse_out.into_str() ?? ""
+            eng.events_cache_ver = v
+            eng.events_cache_sse = full_sse.clone()
+            (v, false, move full_sse)
+        }
+        let etag_s = "\"v${ver}\""
+        if is_304 {
+            return http.Response.empty(304u16)
+                .with_header("ETag", etag_s)
+                .with_header("Cache-Control", "no-cache")
+        }
+        return http.Response.text(200u16, move body)
+            .with_header("Content-Type", "text/event-stream; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+            .with_header("ETag", etag_s)
     }
-    let tag_id = "v${state_ver}"
-    let etag = "\"${tag_id}\""
-    let inm = req.header("if-none-match") ?? (req.header("If-None-Match") ?? "")
-    if !inm.is_empty() && etag_matches(inm, etag) {
+
+    let etag_fast = "\"v${state_ver}\""
+    if hit_304 {
         return http.Response.empty(304u16)
-            .with_header("ETag", etag)
+            .with_header("ETag", etag_fast)
             .with_header("Cache-Control", "no-cache")
     }
-    let snapshot_json = build_events_snapshot_json(engine)
-    let sse_out = std.bytes.Bytes.with_capacity(snapshot_json.len() + 64)
-    sse_out.push_str("retry: 2000\nid: ")
-    sse_out.push_str(tag_id)
-    sse_out.push_str("\nevent: snapshot\ndata: ")
-    sse_out.push_str(snapshot_json)
-    sse_out.push_str("\n\n")
-    http.Response.text(200u16, sse_out.into_str() ?? "")
+    http.Response.text(200u16, move sse_body)
         .with_header("Content-Type", "text/event-stream; charset=utf-8")
         .with_header("Cache-Control", "no-cache")
-        .with_header("ETag", etag)
+        .with_header("ETag", etag_fast)
 }
 
 priv fn handle_session_get(
@@ -1950,6 +2062,12 @@ priv fn handle_torrent_get(
                         eng.torrent_prefs_cache.insert(loaded_list[li].0.clone(), duplicate_torrent_prefs(loaded_list[li].1))
                     }
                     eng.torrent_prefs_loaded = true
+                    if loaded_list.len() > 0 {
+                        let rev = eng.bump_state_version()
+                        for ti in 0..eng.torrents.len() {
+                            eng.torrents[ti].updated_rev = rev
+                        }
+                    }
                 }
             }
         }
@@ -1957,12 +2075,42 @@ priv fn handle_torrent_get(
 
     let now_s = bitblood.engine.now_unix_secs()
     let has_heavy = (mask & (TG_FILES | TG_FILE_STATS | TG_TRACKERS | TG_TRACKER_STATS | TG_MAGNET)) != 0
-    std.sync.Shared.with_mutex(engine) { eng =>
+    let wants_peers = (mask & TG_PEERS) != 0
+    std.sync.Shared.with_mutex(engine) { mut eng =>
+        // 1. O(1) full-response byte cache hit for unfiltered `torrent-get` when `state_version` is unchanged!
+        if ids.is_none() && eng.rpc_get_cache_ver == eng.state_version {
+            for ci in 0..eng.rpc_get_cache_entries.len() {
+                if eng.rpc_get_cache_entries[ci].0 == mask {
+                    let cached = eng.rpc_get_cache_entries[ci].1
+                    if tag_opt is .Some(tag) {
+                        let tagged = std.bytes.Bytes.with_capacity(cached.len() + 32)
+                        let cbs: [u8] = cached
+                        if cbs.len() > 0 {
+                            tagged.push_bytes(cbs[0..(cbs.len() - 1)])
+                            tagged.push_str(",\"tag\":")
+                            tagged.push_i64(tag)
+                            tagged.push_byte('}')
+                            return tagged.into_str() ?? cached.clone()
+                        }
+                    }
+                    return cached.clone()
+                }
+            }
+        }
+
+        // Invalidate full-response cache entries on state_version bump.
+        if eng.rpc_get_cache_ver != eng.state_version {
+            eng.rpc_get_cache_entries.clear()
+            eng.rpc_get_cache_ver = eng.state_version
+        }
+
         let per_t: u64 = if has_heavy { 2400 } else { 512 }
         let est_n = if ids is .Some(l) { l.len() } else { eng.torrents.len() }
         let out = std.bytes.Bytes.with_capacity(est_n * per_t + 64)
         out.push_str("{\"arguments\":{\"torrents\":[")
         let emitted: u64 = 0
+        let any_live_peers_with_field = false
+        let frag = std.bytes.Bytes.with_capacity(per_t)
         for i in 0..eng.torrents.len() {
             let tid = eng.torrents[i].id
             let matched = if ids is .Some(list) { list.contains(tid) } else { true }
@@ -1971,25 +2119,94 @@ priv fn handle_torrent_get(
             }
             if emitted > 0 { out.push_byte(',') }
             emitted += 1
-            let t = eng.torrents[i]
-            let prefs = if need_prefs {
-                if eng.torrent_prefs_cache.get_view(t.info_hash_hex) is .Some(cached_p) {
-                    duplicate_torrent_prefs(cached_p)
+            let has_live_peers = eng.torrents[i].peer_sessions.len() > 0
+            if wants_peers && has_live_peers {
+                any_live_peers_with_field = true
+            }
+            let can_frag = !wants_peers || !has_live_peers
+            let rev = eng.torrents[i].updated_rev
+
+            // 2. Per-torrent versioned JSON fragment cache: unchanged torrents are pure memcpy!
+            if can_frag && mask == TG_ALL_MASK {
+                if eng.torrents[i].cache_rpc_all_rev == rev && !eng.torrents[i].cache_rpc_all_json.is_empty() {
+                    out.push_str(eng.torrents[i].cache_rpc_all_json)
+                    continue
+                }
+                let prefs = if need_prefs {
+                    if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
+                        duplicate_torrent_prefs(cached_p)
+                    } else {
+                        TorrentRpcPrefs {}
+                    }
                 } else {
                     TorrentRpcPrefs {}
                 }
+                frag.clear()
+                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut frag)
+                let s = frag.to_str() ?? "{}"
+                out.push_str(s)
+                eng.torrents[i].cache_rpc_all_json = s
+                eng.torrents[i].cache_rpc_all_rev = rev
+            } else if can_frag {
+                if eng.torrents[i].cache_rpc_mask == mask
+                    && eng.torrents[i].cache_rpc_mask_rev == rev
+                    && !eng.torrents[i].cache_rpc_mask_json.is_empty()
+                {
+                    out.push_str(eng.torrents[i].cache_rpc_mask_json)
+                    continue
+                }
+                let prefs = if need_prefs {
+                    if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
+                        duplicate_torrent_prefs(cached_p)
+                    } else {
+                        TorrentRpcPrefs {}
+                    }
+                } else {
+                    TorrentRpcPrefs {}
+                }
+                frag.clear()
+                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut frag)
+                let s = frag.to_str() ?? "{}"
+                out.push_str(s)
+                eng.torrents[i].cache_rpc_mask = mask
+                eng.torrents[i].cache_rpc_mask_rev = rev
+                eng.torrents[i].cache_rpc_mask_json = s
             } else {
-                TorrentRpcPrefs {}
+                let prefs = if need_prefs {
+                    if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
+                        duplicate_torrent_prefs(cached_p)
+                    } else {
+                        TorrentRpcPrefs {}
+                    }
+                } else {
+                    TorrentRpcPrefs {}
+                }
+                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut out)
             }
-            encode_torrent_direct(t, prefs, mask, now_s, mut out)
         }
-        out.push_str("]},\"result\":\"success\"")
+        out.push_str("]},\"result\":\"success\"}")
+        let untagged = out.into_str() ?? "{\"arguments\":{\"torrents\":[]},\"result\":\"success\"}"
+
+        // 3. Populate bounded full-response cache (max 4 distinct masks) when response is time-invariant.
+        if ids.is_none() && !any_live_peers_with_field {
+            if eng.rpc_get_cache_entries.len() >= 4 {
+                let _ = try eng.rpc_get_cache_entries.remove(0)
+            }
+            eng.rpc_get_cache_entries.push((mask, untagged.clone()))
+        }
+
         if tag_opt is .Some(tag) {
-            out.push_str(",\"tag\":")
-            out.push_i64(tag)
+            let tagged = std.bytes.Bytes.with_capacity(untagged.len() + 32)
+            let ubs: [u8] = untagged
+            if ubs.len() > 0 {
+                tagged.push_bytes(ubs[0..(ubs.len() - 1)])
+                tagged.push_str(",\"tag\":")
+                tagged.push_i64(tag)
+                tagged.push_byte('}')
+                return tagged.into_str() ?? untagged
+            }
         }
-        out.push_byte('}')
-        out.into_str() ?? "{\"arguments\":{\"torrents\":[]},\"result\":\"success\"}"
+        untagged
     }
 }
 

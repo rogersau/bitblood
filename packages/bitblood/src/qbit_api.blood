@@ -61,6 +61,16 @@ pub struct QbitSessionStore {
     pub cached_free_space_at_s: i64 = 0,
     pub qbit_meta_rev: u64 = 1,
     pub sync_checkpoints: Vec<SyncCheckpoint> = [],
+    // Bounded full-response caches invalidated strictly on (engine_rev, qbit_meta_rev, now_s[, free_bytes]).
+    pub info_cache_eng_rev: u64 = 0,
+    pub info_cache_qrev: u64 = 0,
+    pub info_cache_now_s: i64 = 0,
+    pub info_cache_body: str = "",
+    pub maindata_full_eng_rev: u64 = 0,
+    pub maindata_full_qrev: u64 = 0,
+    pub maindata_full_free: u64 = 0,
+    pub maindata_full_now_s: i64 = 0,
+    pub maindata_full_suffix: str = "",
 }
 
 pub fn QbitSessionStore.new() -> QbitSessionStore {
@@ -76,6 +86,15 @@ pub fn QbitSessionStore.new() -> QbitSessionStore {
         cached_free_space_at_s: 0,
         qbit_meta_rev: 1,
         sync_checkpoints: [],
+        info_cache_eng_rev: 0,
+        info_cache_qrev: 0,
+        info_cache_now_s: 0,
+        info_cache_body: "",
+        maindata_full_eng_rev: 0,
+        maindata_full_qrev: 0,
+        maindata_full_free: 0,
+        maindata_full_now_s: 0,
+        maindata_full_suffix: "",
     }
 }
 
@@ -1008,14 +1027,34 @@ priv fn handle_sync_maindata(
         fresh
     }
 
-    let body = std.sync.Shared.with_mutex(engine) { eng =>
+    // Fast O(1) full-update cache hit (`rid=0` or forced full update when state & clock unchanged!).
+    if is_full {
+        let cached_suffix_opt: Option<str> = std.sync.Shared.with_mutex(sessions) { st =>
+            if st.maindata_full_eng_rev == cur_eng_rev
+                && st.maindata_full_qrev == cur_qbit_rev
+                && st.maindata_full_free == free_bytes
+                && st.maindata_full_now_s == now_s
+                && !st.maindata_full_suffix.is_empty()
+            {
+                .Some(st.maindata_full_suffix.clone())
+            } else {
+                .None
+            }
+        }
+        if cached_suffix_opt is .Some(suffix) {
+            let out = std.bytes.Bytes.with_capacity(suffix.len() + 48)
+            out.push_str("{\"rid\":")
+            out.push_i64(next_rid)
+            out.push_str(",\"full_update\":true")
+            out.push_str(suffix)
+            return json_ok(out.into_str() ?? "{}")
+        }
+    }
+
+    let (body, full_suffix_opt): (str, Option<str>) = std.sync.Shared.with_mutex(engine) { mut eng =>
         let n = eng.torrents.len()
         let cap: u64 = if is_full { n * 960 + 640 } else { 2048 }
-        let out = std.bytes.Bytes.with_capacity(cap)
-        out.push_str("{\"rid\":")
-        out.push_i64(next_rid)
-        out.push_str(",\"full_update\":")
-        out.push_str(json_bool(is_full))
+        let suffix_buf = std.bytes.Bytes.with_capacity(cap)
 
         if include_server_state {
             let dls: u64 = 0
@@ -1030,9 +1069,9 @@ priv fn handle_sync_maindata(
             let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
             let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
             let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
-            out.push_str(",\"server_state\":")
+            suffix_buf.push_str(",\"server_state\":")
             push_qbit_server_state(
-                mut out,
+                mut suffix_buf,
                 cum.downloaded_bytes,
                 cum.uploaded_bytes,
                 cur.downloaded_bytes,
@@ -1048,41 +1087,62 @@ priv fn handle_sync_maindata(
             )
         }
 
-        // Emit either ALL torrents (full_update) or ONLY changed torrents (delta).
+        // Emit either ALL torrents (full_update) or ONLY changed torrents (delta), reusing
+        // per-torrent versioned JSON prefix caches (`cache_qbit_prefix`) for unchanged torrents!
         let emitted_t: u64 = 0
+        let frag = std.bytes.Bytes.with_capacity(1024)
         for i in 0..n {
-            let t = eng.torrents[i]
-            let changed = is_full || t.updated_rev > prev_eng_rev || cur_qbit_rev > prev_qbit_rev
+            let rev = eng.torrents[i].updated_rev
+            let changed = is_full || rev > prev_eng_rev || cur_qbit_rev > prev_qbit_rev
             if !changed {
                 continue
             }
             if emitted_t == 0 {
-                out.push_str(",\"torrents\":{")
+                suffix_buf.push_str(",\"torrents\":{")
             } else {
-                out.push_byte(',')
+                suffix_buf.push_byte(',')
             }
             emitted_t += 1
-            let cat = if has_cats {
-                let h_low = fast_ascii_lower(t.info_hash_hex)
-                if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+            let h_hex = eng.torrents[i].info_hash_hex
+            if is_already_ascii_lower(h_hex) {
+                push_qbit_json_str(mut suffix_buf, h_hex)
             } else {
-                ""
+                let h_lower = std.text.ascii_lower_str(h_hex)
+                push_qbit_json_str(mut suffix_buf, h_lower)
             }
-            if is_already_ascii_lower(t.info_hash_hex) {
-                push_qbit_json_str(mut out, t.info_hash_hex)
-                out.push_byte(':')
-                encode_qbit_torrent_direct(t, t.info_hash_hex, cat, now_s, mut out)
+            suffix_buf.push_byte(':')
+            if eng.torrents[i].cache_qbit_rev == rev
+                && eng.torrents[i].cache_qbit_qrev == cur_qbit_rev
+                && !eng.torrents[i].cache_qbit_prefix.is_empty()
+            {
+                suffix_buf.push_str(eng.torrents[i].cache_qbit_prefix)
+                append_qbit_torrent_time_tail(mut suffix_buf, eng.torrents[i].added_at, eng.torrents[i].done_at, now_s)
             } else {
-                let h_lower = std.text.ascii_lower_str(t.info_hash_hex)
-                push_qbit_json_str(mut out, h_lower)
-                out.push_byte(':')
-                encode_qbit_torrent_direct(t, h_lower, cat, now_s, mut out)
+                let cat = if has_cats {
+                    let h_low = fast_ascii_lower(eng.torrents[i].info_hash_hex)
+                    if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                } else {
+                    ""
+                }
+                frag.clear()
+                if is_already_ascii_lower(eng.torrents[i].info_hash_hex) {
+                    encode_qbit_torrent_prefix(eng.torrents[i], eng.torrents[i].info_hash_hex, cat, mut frag)
+                } else {
+                    let h_lower = std.text.ascii_lower_str(eng.torrents[i].info_hash_hex)
+                    encode_qbit_torrent_prefix(eng.torrents[i], h_lower, cat, mut frag)
+                }
+                let pfx = frag.to_str() ?? "{"
+                suffix_buf.push_str(pfx)
+                append_qbit_torrent_time_tail(mut suffix_buf, eng.torrents[i].added_at, eng.torrents[i].done_at, now_s)
+                eng.torrents[i].cache_qbit_prefix = pfx
+                eng.torrents[i].cache_qbit_rev = rev
+                eng.torrents[i].cache_qbit_qrev = cur_qbit_rev
             }
         }
         if emitted_t > 0 {
-            out.push_byte('}')
+            suffix_buf.push_byte('}')
         } else if is_full {
-            out.push_str(",\"torrents\":{}")
+            suffix_buf.push_str(",\"torrents\":{}")
         }
 
         // Emit `torrents_removed` in delta responses when torrents were deleted since prev_eng_rev.
@@ -1092,16 +1152,16 @@ priv fn handle_sync_maindata(
                 let (rm_rev, rm_hash) = eng.removed_torrents_log[ri]
                 if rm_rev > prev_eng_rev {
                     if emitted_rm == 0 {
-                        out.push_str(",\"torrents_removed\":[")
+                        suffix_buf.push_str(",\"torrents_removed\":[")
                     } else {
-                        out.push_byte(',')
+                        suffix_buf.push_byte(',')
                     }
                     emitted_rm += 1
-                    push_qbit_json_str(mut out, rm_hash)
+                    push_qbit_json_str(mut suffix_buf, rm_hash)
                 }
             }
             if emitted_rm > 0 {
-                out.push_byte(']')
+                suffix_buf.push_byte(']')
             }
         }
 
@@ -1116,18 +1176,43 @@ priv fn handle_sync_maindata(
                 }
             }
             sort_strings(mut tags)
-            out.push_str(",\"categories\":")
-            encode_categories_json(cats, mut out)
-            out.push_str(",\"tags\":[")
+            suffix_buf.push_str(",\"categories\":")
+            encode_categories_json(cats, mut suffix_buf)
+            suffix_buf.push_str(",\"tags\":[")
             for ti in 0..tags.len() {
-                if ti > 0 { out.push_byte(',') }
-                push_qbit_json_str(mut out, tags[ti])
+                if ti > 0 { suffix_buf.push_byte(',') }
+                push_qbit_json_str(mut suffix_buf, tags[ti])
             }
-            out.push_byte(']')
+            suffix_buf.push_byte(']')
         }
 
-        out.push_byte('}')
-        out.into_str() ?? "{}"
+        suffix_buf.push_byte('}')
+        let suffix_str = suffix_buf.into_str() ?? "}"
+        let out = std.bytes.Bytes.with_capacity(suffix_str.len() + 48)
+        out.push_str("{\"rid\":")
+        out.push_i64(next_rid)
+        out.push_str(",\"full_update\":")
+        out.push_str(json_bool(is_full))
+        out.push_str(suffix_str)
+        let full_body = out.into_str() ?? "{}"
+        let cache_opt: Option<str> = if is_full && eng.state_version == cur_eng_rev {
+            .Some(move suffix_str)
+        } else {
+            .None
+        }
+        (move full_body, move cache_opt)
+    }
+
+    if full_suffix_opt is .Some(sfx) {
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            if st.qbit_meta_rev == cur_qbit_rev {
+                st.maindata_full_eng_rev = cur_eng_rev
+                st.maindata_full_qrev = cur_qbit_rev
+                st.maindata_full_free = free_bytes
+                st.maindata_full_now_s = now_s
+                st.maindata_full_suffix = move sfx
+            }
+        }
     }
 
     json_ok(move body)
@@ -1142,40 +1227,77 @@ priv fn handle_torrents_info(
     req: http.Request,
 ) -> http.Response needs { std.sys.Clock } {
     let now_s = bitblood.engine.now_unix_secs()
-    // Fast zero-clone path for unfiltered `GET /api/v2/torrents/info` poll:
-    // serializes directly from `eng.torrents` into `Bytes` with zero `TorrentSnapshot` cloning!
+    // Fast path for unfiltered `GET /api/v2/torrents/info` poll:
+    // 1) O(1) full-response byte cache hit when `(engine_rev, qbit_meta_rev, now_s)` unchanged
+    // 2) Incremental per-torrent cached prefix assembly on 1-torrent mutation or 1s clock tick!
     if query.is_empty() && req.body_bytes().len() == 0 {
-        let (has_cats, cat_map): (bool, Map<str, str>) = std.sync.Shared.with_mutex(sessions) { st =>
-            if st.torrent_categories.len() == 0 {
-                (false, Map.new())
-            } else {
-                let m: Map<str, str> = Map.new()
-                st.torrent_categories.for_each { k, v => m.insert(k.clone(), v.clone()) }
-                (true, move m)
+        let cur_eng_rev = std.sync.Shared.with_mutex(engine) { eng => eng.state_version }
+        let (cached_hit, cur_qrev, has_cats, cat_map): (Option<str>, u64, bool, Map<str, str>) =
+            std.sync.Shared.with_mutex(sessions) { st =>
+                if st.info_cache_eng_rev == cur_eng_rev
+                    && st.info_cache_qrev == st.qbit_meta_rev
+                    && st.info_cache_now_s == now_s
+                    && !st.info_cache_body.is_empty()
+                {
+                    return (.Some(st.info_cache_body.clone()), st.qbit_meta_rev, false, Map.new())
+                }
+                if st.torrent_categories.len() == 0 {
+                    (.None, st.qbit_meta_rev, false, Map.new())
+                } else {
+                    let m: Map<str, str> = Map.new()
+                    st.torrent_categories.for_each { k, v => m.insert(k.clone(), v.clone()) }
+                    (.None, st.qbit_meta_rev, true, move m)
+                }
             }
+        if cached_hit is .Some(hit_body) {
+            return json_ok(move hit_body)
         }
-        let body = std.sync.Shared.with_mutex(engine) { eng =>
+        let (body, built_rev): (str, u64) = std.sync.Shared.with_mutex(engine) { mut eng =>
             let n = eng.torrents.len()
             let out = std.bytes.Bytes.with_capacity(n * 960 + 16)
             out.push_byte('[')
+            let frag = std.bytes.Bytes.with_capacity(1024)
             for i in 0..n {
                 if i > 0 { out.push_byte(',') }
-                let t = eng.torrents[i]
-                let cat = if has_cats {
-                    let h_low = fast_ascii_lower(t.info_hash_hex)
-                    if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                let rev = eng.torrents[i].updated_rev
+                if eng.torrents[i].cache_qbit_rev == rev
+                    && eng.torrents[i].cache_qbit_qrev == cur_qrev
+                    && !eng.torrents[i].cache_qbit_prefix.is_empty()
+                {
+                    out.push_str(eng.torrents[i].cache_qbit_prefix)
+                    append_qbit_torrent_time_tail(mut out, eng.torrents[i].added_at, eng.torrents[i].done_at, now_s)
                 } else {
-                    ""
-                }
-                if is_already_ascii_lower(t.info_hash_hex) {
-                    encode_qbit_torrent_direct(t, t.info_hash_hex, cat, now_s, mut out)
-                } else {
-                    let h_lower = std.text.ascii_lower_str(t.info_hash_hex)
-                    encode_qbit_torrent_direct(t, h_lower, cat, now_s, mut out)
+                    let cat = if has_cats {
+                        let h_low = fast_ascii_lower(eng.torrents[i].info_hash_hex)
+                        if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                    } else {
+                        ""
+                    }
+                    frag.clear()
+                    if is_already_ascii_lower(eng.torrents[i].info_hash_hex) {
+                        encode_qbit_torrent_prefix(eng.torrents[i], eng.torrents[i].info_hash_hex, cat, mut frag)
+                    } else {
+                        let h_lower = std.text.ascii_lower_str(eng.torrents[i].info_hash_hex)
+                        encode_qbit_torrent_prefix(eng.torrents[i], h_lower, cat, mut frag)
+                    }
+                    let pfx = frag.to_str() ?? "{"
+                    out.push_str(pfx)
+                    append_qbit_torrent_time_tail(mut out, eng.torrents[i].added_at, eng.torrents[i].done_at, now_s)
+                    eng.torrents[i].cache_qbit_prefix = pfx
+                    eng.torrents[i].cache_qbit_rev = rev
+                    eng.torrents[i].cache_qbit_qrev = cur_qrev
                 }
             }
             out.push_byte(']')
-            out.into_str() ?? "[]"
+            (out.into_str() ?? "[]", eng.state_version)
+        }
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            if st.qbit_meta_rev == cur_qrev {
+                st.info_cache_eng_rev = built_rev
+                st.info_cache_qrev = cur_qrev
+                st.info_cache_now_s = now_s
+                st.info_cache_body = body.clone()
+            }
         }
         return json_ok(move body)
     }
@@ -2739,11 +2861,10 @@ priv fn map_qbit_state_direct(
 }
 
 /// Zero-clone direct `Bytes` encoder for a `TorrentState` in `/api/v2/torrents/info` & `/api/v2/sync/maindata`.
-priv fn encode_qbit_torrent_direct(
+priv fn encode_qbit_torrent_prefix(
     t: bitblood.engine.TorrentState,
     h_lower: str,
     category: str,
-    now_s: i64,
     mut out: std.bytes.Bytes,
 ) {
     let has_meta = t.meta.is_some()
@@ -2809,8 +2930,6 @@ priv fn encode_qbit_torrent_direct(
     }
     let num_complete = if t_seeds > t.peers_sending_to_us { t_seeds } else { t.peers_sending_to_us }
     let num_incomplete = if t_leeches > t.peers_getting_from_us { t_leeches } else { t.peers_getting_from_us }
-    let time_active: i64 = if now_s > t.added_at { now_s - t.added_at } else { 0 }
-    let seeding_time: i64 = if t.done_at > 0 && now_s > t.done_at { now_s - t.done_at } else { 0 }
     let avail: f64 = if is_finished { 1.0 } else { pct }
 
     out.push_str("{\"hash\":")
@@ -2938,11 +3057,27 @@ priv fn encode_qbit_torrent_direct(
     }
     out.push_str(",\"seen_complete\":")
     out.push_i64(t.done_at)
+}
+
+priv fn append_qbit_torrent_time_tail(mut out: std.bytes.Bytes, added_at: i64, done_at: i64, now_s: i64) {
+    let time_active: i64 = if now_s > added_at { now_s - added_at } else { 0 }
+    let seeding_time: i64 = if done_at > 0 && now_s > done_at { now_s - done_at } else { 0 }
     out.push_str(",\"time_active\":")
     out.push_i64(time_active)
     out.push_str(",\"seeding_time\":")
     out.push_i64(seeding_time)
     out.push_byte('}')
+}
+
+priv fn encode_qbit_torrent_direct(
+    t: bitblood.engine.TorrentState,
+    h_lower: str,
+    category: str,
+    now_s: i64,
+    mut out: std.bytes.Bytes,
+) {
+    encode_qbit_torrent_prefix(t, h_lower, category, mut out)
+    append_qbit_torrent_time_tail(mut out, t.added_at, t.done_at, now_s)
 }
 
 priv fn encode_qbit_torrent(
@@ -3490,6 +3625,7 @@ priv fn ensure_meta_loaded(
                 _ => (),
             }
         }
+        st.qbit_meta_rev += 1
     }
 }
 

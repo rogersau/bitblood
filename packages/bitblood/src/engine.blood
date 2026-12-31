@@ -280,6 +280,74 @@ pub struct TorrentState {
     pub updated_rev: u64 = 1,
     pub piece_buffers: Map<u32, Vec<u8>> = Map.new(),
     pub piece_buf_bytes: u64 = 0,
+    // Lazy per-torrent versioned JSON fragment caches (0 bytes allocated until first API poll).
+    pub cache_rpc_all_rev: u64 = 0,
+    pub cache_rpc_all_json: str = "",
+    pub cache_rpc_mask: u64 = 0,
+    pub cache_rpc_mask_rev: u64 = 0,
+    pub cache_rpc_mask_json: str = "",
+    pub cache_events_rev: u64 = 0,
+    pub cache_events_json: str = "",
+    pub cache_qbit_rev: u64 = 0,
+    pub cache_qbit_qrev: u64 = 0,
+    pub cache_qbit_prefix: str = "",
+}
+
+/// Maximum number of reusable piece assembly buffers kept in `EngineState.piece_buf_pool`
+/// to eliminate per-piece `mmap`/`munmap` + kernel zero-fill page faults during active downloads.
+pub const MAX_PIECE_BUF_POOL: u64 = 12
+
+/// Copy a received block into the torrent's bounded in-RAM piece assembly buffer, reusing an
+/// already-page-faulted buffer from `pool` when available (zero mmap/munmap overhead!).
+pub fn TorrentState.put_piece_block_pooled(
+    mut t: TorrentState,
+    mut pool: Vec<Vec<u8>>,
+    piece: u32,
+    piece_len: u32,
+    offset: u32,
+    data: [u8],
+) -> bool {
+    let off_u64 = offset.to_u64()
+    let dlen = data.len()
+    let plen = piece_len.to_u64()
+    if plen == 0 || off_u64 + dlen > plen {
+        return false
+    }
+    if t.piece_buffers.remove(piece) is .Some(existing) {
+        let buf = move existing
+        if buf.len() >= off_u64 + dlen {
+            buf.copy_from_slice(off_u64, data, 0, dlen)
+            t.piece_buffers.insert(piece, move buf)
+            return true
+        }
+        if t.piece_buf_bytes >= buf.len() {
+            t.piece_buf_bytes -= buf.len()
+        } else {
+            t.piece_buf_bytes = 0
+        }
+        return false
+    }
+    if t.piece_buf_bytes + plen > MAX_PIECE_ASSEMBLY_BYTES {
+        return false
+    }
+    let reused: Option<Vec<u8>> = .None
+    let pi: u64 = 0
+    while pi < pool.len() {
+        if pool[pi].len() == plen {
+            reused = try { .Some(pool.swap_remove(pi)?) } catch { _ => .None }
+            break
+        }
+        pi += 1
+    }
+    let buf = if move reused is .Some(b) {
+        move b
+    } else {
+        Vec.filled(plen, 0u8)
+    }
+    buf.copy_from_slice(off_u64, data, 0, dlen)
+    t.piece_buf_bytes += plen
+    t.piece_buffers.insert(piece, move buf)
+    true
 }
 
 /// Copy a received block into the torrent's bounded in-RAM piece assembly buffer.
@@ -440,6 +508,50 @@ pub struct EngineState {
     pub queue_dirty: bool = true,
     pub torrent_prefs_cache: Map<str, bitblood.rpc.TorrentRpcPrefs> = Map.new(),
     pub torrent_prefs_loaded: bool = false,
+    // Lazy bounded full-response caches invalidated strictly on `state_version` change.
+    pub rpc_get_cache_ver: u64 = 0,
+    pub rpc_get_cache_entries: Vec<(u64, str)> = [],
+    pub rpc_raw_cache_ver: u64 = 0,
+    pub rpc_raw_cache_entries: Vec<(str, str)> = [],
+    pub events_cache_ver: u64 = 0,
+    pub events_cache_sse: str = "",
+    pub metrics_cache_ver: u64 = 0,
+    pub metrics_cache_prefix: str = "",
+    // Bounded reusable piece assembly buffer pool (cleared when idle/finalized).
+    pub piece_buf_pool: Vec<Vec<u8>> = [],
+}
+
+/// Return a verified piece buffer to the bounded slab pool if any active download remains;
+/// otherwise drop it immediately so idle/seeding RSS stays minimal.
+pub fn EngineState.recycle_piece_buffer(mut eng: EngineState, move buf: Vec<u8>) {
+    if eng.piece_buf_pool.len() >= MAX_PIECE_BUF_POOL || buf.len() == 0 || buf.len() > 4194304 {
+        return
+    }
+    let any_dl = false
+    for i in 0..eng.torrents.len() {
+        if eng.torrents[i].status == STATUS_DOWNLOAD && !eng.torrents[i].finalized {
+            any_dl = true
+            break
+        }
+    }
+    if any_dl {
+        eng.piece_buf_pool.push(move buf)
+    } else if eng.piece_buf_pool.len() > 0 {
+        eng.piece_buf_pool = []
+    }
+}
+
+/// Drop all pooled piece assembly buffers when no active downloads remain.
+pub fn EngineState.maybe_clear_piece_buf_pool(mut eng: EngineState) {
+    if eng.piece_buf_pool.len() == 0 {
+        return
+    }
+    for i in 0..eng.torrents.len() {
+        if eng.torrents[i].status == STATUS_DOWNLOAD && !eng.torrents[i].finalized {
+            return
+        }
+    }
+    eng.piece_buf_pool = []
 }
 
 /// Bump global monotonic `state_version` on any API-visible engine mutation.
@@ -869,7 +981,7 @@ pub fn TorrentState.refresh_activity(mut t: TorrentState, now_s: i64) -> bool {
 
 pub fn TorrentState.to_saved(t: TorrentState) -> bitblood.state.SavedTorrent {
     let raw_info: Vec<u8> = if t.meta is .Some(m) { m.raw_info.clone() } else { [] }
-    let bf: Vec<u8> = if t.picker is .Some(p) { p.have.bytes.clone() } else { [] }
+    let bf: Vec<u8> = if t.picker is .Some(p) { p.have.to_bytes() } else { [] }
     let total_size: i64 = if t.meta is .Some(m) { m.total_length.to_i64() } else { 0 }
     bitblood.state.SavedTorrent {
         id: t.id,
@@ -1237,6 +1349,164 @@ priv fn encode_meta_summary_json(m: bitblood_proto.metainfo.Metainfo) -> str {
     out.into_str() ?? ""
 }
 
+priv fn scan_u64_at(bs: [u8], mut pos: u64) -> Option<u64> {
+    let n = bs.len()
+    let start = pos
+    let acc: u64 = 0
+    while pos < n {
+        let b = bs[pos]
+        if b >= '0' && b <= '9' {
+            acc = acc * 10 + (b - '0').to_u64()
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start { .None } else { .Some(acc) }
+}
+
+priv fn scan_expect_lit(bs: [u8], mut pos: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    if pos + lbs.len() > bs.len() {
+        return false
+    }
+    for i in 0..lbs.len() {
+        if bs[pos + i] != lbs[i] {
+            return false
+        }
+    }
+    pos += lbs.len()
+    true
+}
+
+priv fn decode_meta_summary_fast(
+    raw_json: str,
+    info_hash: [u8; 20],
+    hash_hex: str,
+    name: str,
+) -> Option<bitblood_proto.metainfo.Metainfo> {
+    // Fast zero-DOM scanner for canonical `encode_meta_summary_json` output:
+    // {"pl":<u64>,"tl":<u64>,"np":<u64>,"rl":<u64>,"mf":<bool>,"p":<bool>,"f":[[len,off,pad,["seg",...]],...]}
+    let bs: [u8] = raw_json
+    let n = bs.len()
+    let pos: u64 = 0
+    if !scan_expect_lit(bs, mut pos, "{\"pl\":") { return .None }
+    let .Some(pl) = scan_u64_at(bs, mut pos) else { return .None }
+    if !scan_expect_lit(bs, mut pos, ",\"tl\":") { return .None }
+    let .Some(tl) = scan_u64_at(bs, mut pos) else { return .None }
+    if !scan_expect_lit(bs, mut pos, ",\"np\":") { return .None }
+    let .Some(np) = scan_u64_at(bs, mut pos) else { return .None }
+    if !scan_expect_lit(bs, mut pos, ",\"rl\":") { return .None }
+    let .Some(rl) = scan_u64_at(bs, mut pos) else { return .None }
+    if !scan_expect_lit(bs, mut pos, ",\"mf\":") { return .None }
+    let mf = if scan_expect_lit(bs, mut pos, "true") {
+        true
+    } else if scan_expect_lit(bs, mut pos, "false") {
+        false
+    } else {
+        return .None
+    }
+    if !scan_expect_lit(bs, mut pos, ",\"p\":") { return .None }
+    let priv_flag = if scan_expect_lit(bs, mut pos, "true") {
+        true
+    } else if scan_expect_lit(bs, mut pos, "false") {
+        false
+    } else {
+        return .None
+    }
+    if pl == 0 || np == 0 {
+        return .None
+    }
+    if !scan_expect_lit(bs, mut pos, ",\"f\":[") { return .None }
+    let files: Vec<bitblood_proto.metainfo.FileEntry> = []
+    while pos < n && bs[pos] != ']' {
+        if files.len() > 0 {
+            if bs[pos] != ',' { return .None }
+            pos += 1
+        }
+        if pos >= n || bs[pos] != '[' { return .None }
+        pos += 1
+        let .Some(flen) = scan_u64_at(bs, mut pos) else { return .None }
+        if pos >= n || bs[pos] != ',' { return .None }
+        pos += 1
+        let .Some(foff) = scan_u64_at(bs, mut pos) else { return .None }
+        if pos >= n || bs[pos] != ',' { return .None }
+        pos += 1
+        if pos >= n { return .None }
+        let fpad = if bs[pos] == '1' {
+            pos += 1
+            true
+        } else if bs[pos] == '0' {
+            pos += 1
+            false
+        } else {
+            return .None
+        }
+        if !scan_expect_lit(bs, mut pos, ",[") { return .None }
+        let fpath: Vec<str> = []
+        while pos < n && bs[pos] != ']' {
+            if fpath.len() > 0 {
+                if bs[pos] != ',' { return .None }
+                pos += 1
+            }
+            if pos >= n || bs[pos] != '"' { return .None }
+            pos += 1
+            let s_start = pos
+            while pos < n && bs[pos] != '"' {
+                if bs[pos] == '\\' {
+                    // Fallback to full JSON parser on escaped path segments.
+                    return .None
+                }
+                pos += 1
+            }
+            if pos >= n { return .None }
+            let seg_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(bs[s_start..pos])?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(seg) = seg_opt else { return .None }
+            fpath.push(seg)
+            pos += 1
+        }
+        if !scan_expect_lit(bs, mut pos, "]]") { return .None }
+        files.push(bitblood_proto.metainfo.FileEntry {
+            path: move fpath,
+            length: flen,
+            offset: foff,
+            is_padding: fpad,
+            pieces_root: .None,
+        })
+    }
+    if files.len() == 0 || !scan_expect_lit(bs, mut pos, "]}") {
+        return .None
+    }
+    .Some(bitblood_proto.metainfo.Metainfo {
+        info_hash: info_hash,
+        info_hash_hex: hash_hex.clone(),
+        raw_info: [],
+        raw_info_len: rl,
+        name: name.clone(),
+        piece_length: pl,
+        pieces: [],
+        num_pieces: np,
+        total_length: tl,
+        files: move files,
+        is_multi_file: mf,
+        announce: .None,
+        announce_list: [],
+        is_private: priv_flag,
+        comment: .None,
+        created_by: .None,
+        creation_date: .None,
+        format: bitblood_proto.metainfo.TorrentFormat.V1,
+        info_hash_v2: .None,
+        info_hash_v2_hex: "",
+        piece_layers: [],
+        url_list: [],
+    })
+}
+
 priv fn decode_meta_summary_json(
     raw_json: str,
     info_hash: [u8; 20],
@@ -1245,6 +1515,9 @@ priv fn decode_meta_summary_json(
 ) -> Option<bitblood_proto.metainfo.Metainfo> {
     if raw_json.is_empty() {
         return .None
+    }
+    if decode_meta_summary_fast(raw_json, info_hash, hash_hex, name) is .Some(fast_meta) {
+        return .Some(move fast_meta)
     }
     let root: std.json.Value = try {
         std.json.decode<std.json.Value>(raw_json)?
@@ -1407,7 +1680,7 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
         }
         let picker_opt: Option<bitblood_proto.picker.PiecePicker> = if meta_opt is .Some(m) {
             let bf = try {
-                bitblood_proto.bitfield.Bitfield.from_bytes(row.bitfield, m.piece_count())?
+                bitblood_proto.bitfield.Bitfield.from_bytes_compact(row.bitfield, m.piece_count())?
             } catch {
                 _ => bitblood_proto.bitfield.Bitfield.new(m.piece_count()),
             }
@@ -1475,8 +1748,8 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
             last_optimistic_s: 0,
             dirty_pieces: 0,
             last_persist_s: 0,
-            file_wanted: row.file_wanted.clone(),
-            file_priorities: row.file_priorities.clone(),
+            file_wanted: if finalized && all_files_default { [] } else { row.file_wanted.clone() },
+            file_priorities: if finalized && all_files_default { [] } else { row.file_priorities.clone() },
             sequential_download: row.sequential_download,
             first_last_priority: row.first_last_priority,
             last_activity_ms: row.last_activity_ms,
@@ -1486,7 +1759,9 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
             seed_idle_mode: row.seed_idle_mode,
             updated_rev: eng.state_version,
         }
-        ts.sync_picker_policy()
+        if !(finalized && all_files_default) {
+            ts.sync_picker_policy()
+        }
         ts.compact_if_seeding(true)
         eng.torrents.push(move ts)
     }
@@ -1505,6 +1780,7 @@ pub fn EngineState.load_from_db(mut eng: EngineState) needs { std.sys.Fs } {
     } catch {
         _ => bitblood.state.CumulativeStats.empty(),
     }
+    store.shrink_memory()
 }
 
 /// Record daemon startup in SQLite cumulative session statistics (idempotent per EngineState).
@@ -2264,7 +2540,12 @@ priv fn sorted_torrent_indices_by_queue(eng: EngineState) -> Vec<u64> {
 pub fn EngineState.normalize_queue_positions(mut eng: EngineState) {
     let order = sorted_torrent_indices_by_queue(eng)
     for pos in 0..order.len() {
-        eng.torrents[order[pos]].queue_position = pos.to_i64()
+        let idx = order[pos]
+        let next_pos = pos.to_i64()
+        if eng.torrents[idx].queue_position != next_pos {
+            eng.torrents[idx].queue_position = next_pos
+            eng.mark_torrent_changed(idx)
+        }
     }
 }
 
