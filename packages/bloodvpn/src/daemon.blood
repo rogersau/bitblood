@@ -307,7 +307,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
         let last_natpmp_s: i64 = 0
         let last_pia_bind_s: i64 = 0
         let active_fwd_port: u16 = 0u16
-        let static_synced = false
+        let synced_fwd_port: u16 = 0u16
         let pia_sig_opt: Option<bloodvpn_proto.pia_proto.PiaPortSignature> = .None
 
         while !stop_requested(stop) {
@@ -336,31 +336,16 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                 }
             }
 
-            // C. Port forwarding (Static or RFC 6886 NAT-PMP 45s lease renewal)
+            // C. Port forwarding (Static, RFC 6886 NAT-PMP, or native PIA)
             match cfg.port_forward_mode {
                 bloodvpn.config.PortForwardMode.Off => (),
                 bloodvpn.config.PortForwardMode.Static => {
-                    if !static_synced && cfg.vpn_input_ports.len() > 0 {
+                    if active_fwd_port == 0u16 && cfg.vpn_input_ports.len() > 0 {
                         let sp = cfg.vpn_input_ports[0]
                         active_fwd_port = sp
                         bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, sp)
-                        let sync_res = provide {
-                            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                        } {
-                            bloodvpn.portfwd.sync_port_to_torrent_client(cfg, sp)
-                        }
-                        let (sync_ok, sync_err) = match sync_res {
-                            .Ok(_) => (true, ""),
-                            .Err(e) => (false, e.clone()),
-                        }
                         std.sync.Shared.with_mutex(shared_state) { mut s =>
                             s.forwarded_port = sp
-                            s.last_port_sync_ok = sync_ok
-                            s.last_port_sync_err = sync_err.clone()
-                        }
-                        if sync_ok {
-                            static_synced = true
-                            std.sys.Stdio.eprintln("bloodvpn: static forwarded port ${sp} synced")
                         }
                     }
                 },
@@ -376,6 +361,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                             .Ok(new_port) => {
                                 if new_port != active_fwd_port {
                                     active_fwd_port = new_port
+                                    synced_fwd_port = 0u16
                                     bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, new_port)
                                     // Dynamically update nftables firewall to open the new forwarded port on wg0!
                                     if cfg.firewall_enabled {
@@ -396,19 +382,8 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                                             let _ = bloodvpn.firewall.apply_kill_switch(plan)
                                         }
                                     }
-                                    let sync_res = provide {
-                                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                                    } {
-                                        bloodvpn.portfwd.sync_port_to_torrent_client(cfg, new_port)
-                                    }
-                                    let (sync_ok, sync_err) = match sync_res {
-                                        .Ok(_) => (true, ""),
-                                        .Err(e) => (false, e.clone()),
-                                    }
                                     std.sync.Shared.with_mutex(shared_state) { mut s =>
                                         s.forwarded_port = new_port
-                                        s.last_port_sync_ok = sync_ok
-                                        s.last_port_sync_err = sync_err.clone()
                                     }
                                     std.sys.Stdio.eprintln("bloodvpn: NAT-PMP forwarded port updated -> ${new_port}")
                                 }
@@ -443,6 +418,8 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                                     .Ok(_) => {
                                         last_pia_bind_s = now
                                         let new_port = sig.port
+                                        // Force a periodic re-sync on every 15m renewal in case BitBlood restarted.
+                                        synced_fwd_port = 0u16
                                         if new_port != active_fwd_port {
                                             active_fwd_port = new_port
                                             bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, new_port)
@@ -464,19 +441,8 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                                                     let _ = bloodvpn.firewall.apply_kill_switch(plan)
                                                 }
                                             }
-                                            let sync_res = provide {
-                                                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                                            } {
-                                                bloodvpn.portfwd.sync_port_to_torrent_client(cfg, new_port)
-                                            }
-                                            let (sync_ok, sync_err) = match sync_res {
-                                                .Ok(_) => (true, ""),
-                                                .Err(e) => (false, e.clone()),
-                                            }
                                             std.sync.Shared.with_mutex(shared_state) { mut s =>
                                                 s.forwarded_port = new_port
-                                                s.last_port_sync_ok = sync_ok
-                                                s.last_port_sync_err = sync_err.clone()
                                                 s.last_error = ""
                                             }
                                             std.sys.Stdio.eprintln("bloodvpn: PIA forwarded port bound -> ${new_port} (expires ${sig.expires_at})")
@@ -498,6 +464,30 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                         }
                     }
                 },
+            }
+
+            // D. Push/retry active forwarded port to torrent daemon until acknowledged (handles sidecar startup order).
+            if active_fwd_port > 0u16 && synced_fwd_port != active_fwd_port {
+                let sync_res = provide {
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                } {
+                    bloodvpn.portfwd.sync_port_to_torrent_client(cfg, active_fwd_port)
+                }
+                let (sync_ok, sync_err) = match sync_res {
+                    .Ok(_) => (true, ""),
+                    .Err(e) => (false, e.clone()),
+                }
+                std.sync.Shared.with_mutex(shared_state) { mut s =>
+                    s.forwarded_port = active_fwd_port
+                    s.last_port_sync_ok = sync_ok
+                    s.last_port_sync_err = sync_err.clone()
+                }
+                if sync_ok {
+                    synced_fwd_port = active_fwd_port
+                    if !cfg.torrent_sync_url.is_empty() {
+                        std.sys.Stdio.eprintln("bloodvpn: synced forwarded port ${active_fwd_port} to torrent client")
+                    }
+                }
             }
 
             // Sleep 5s with instant <0.1ms wakeup on SIGINT/SIGTERM (0.00% idle CPU).

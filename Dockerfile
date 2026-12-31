@@ -82,19 +82,21 @@ RUN set -eu; \
              /rootfs/config /rootfs/tmp/bloodvpn; \
     cp /out/bloodvpn /rootfs/usr/local/bin/bloodvpn; \
     chmod 0755 /rootfs/usr/local/bin/bloodvpn; \
-    for tool in /usr/bin/wg /usr/sbin/ip /usr/sbin/nft; do \
+    for tool in /usr/bin/wg /usr/bin/curl /usr/sbin/ip /usr/sbin/nft; do \
         cp -L "$tool" "/rootfs/usr/sbin/$(basename "$tool")"; \
         chmod 0755 "/rootfs/usr/sbin/$(basename "$tool")"; \
     done; \
     { \
         ldd /out/bloodvpn; \
         ldd /usr/bin/wg; \
+        ldd /usr/bin/curl; \
         ldd /usr/sbin/ip; \
         ldd /usr/sbin/nft; \
     } | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
         mkdir -p "/rootfs$(dirname "$lib")"; \
         cp -L "$lib" "/rootfs$lib"; \
     done; \
+    cp /tmp/pia-ca.crt /rootfs/etc/ssl/certs/pia-ca.crt; \
     cat /etc/ssl/certs/ca-certificates.crt /tmp/pia-ca.crt > /rootfs/etc/ssl/certs/ca-certificates.crt; \
     printf 'root:x:0:0:root:/root:/bin/sh\n' > /rootfs/etc/passwd; \
     printf 'root:x:0:\n' > /rootfs/etc/group; \
@@ -120,7 +122,7 @@ RUN set -eu; \
     cp /out/bitblood /rootfs/usr/local/bin/bitblood; \
     cp /out/bloodvpn /rootfs/usr/local/bin/bloodvpn; \
     chmod 0755 /rootfs/usr/local/bin/bitblood /rootfs/usr/local/bin/bloodvpn; \
-    for tool in /usr/bin/wg /usr/sbin/ip /usr/sbin/nft; do \
+    for tool in /usr/bin/wg /usr/bin/curl /usr/sbin/ip /usr/sbin/nft; do \
         cp -L "$tool" "/rootfs/usr/sbin/$(basename "$tool")"; \
         chmod 0755 "/rootfs/usr/sbin/$(basename "$tool")"; \
     done; \
@@ -128,12 +130,14 @@ RUN set -eu; \
         ldd /out/bitblood; \
         ldd /out/bloodvpn; \
         ldd /usr/bin/wg; \
+        ldd /usr/bin/curl; \
         ldd /usr/sbin/ip; \
         ldd /usr/sbin/nft; \
     } | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
         mkdir -p "/rootfs$(dirname "$lib")"; \
         cp -L "$lib" "/rootfs$lib"; \
     done; \
+    cp /tmp/pia-ca.crt /rootfs/etc/ssl/certs/pia-ca.crt; \
     cat /etc/ssl/certs/ca-certificates.crt /tmp/pia-ca.crt > /rootfs/etc/ssl/certs/ca-certificates.crt; \
     printf 'root:x:0:0:root:/root:/bin/sh\nbitblood:x:1000:1000:bitblood:/home/bitblood:/bin/sh\n' > /rootfs/etc/passwd; \
     printf 'root:x:0:\nbitblood:x:1000:\n' > /rootfs/etc/group; \

@@ -138,14 +138,26 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
         }
     }
 
-    // 7. Write VPN DNS servers to `/etc/resolv.conf` to prevent DNS leaks.
-    if cfg.dns.len() > 0 {
-        let resolv = "# Managed by BloodVPN\n"
-        for i in 0..cfg.dns.len() {
-            resolv.push("nameserver ${cfg.dns[i]}\n")
-        }
-        let rbytes = std.bytes.of_str(resolv)
-        let _ = try std.sys.Fs.write("/etc/resolv.conf", rbytes)
+    // 7. Write VPN DNS servers to `/etc/resolv.conf` in-place (truncating the bind-mounted file
+    //    rather than atomic temp+rename, which fails with EBUSY on Docker `/etc/resolv.conf`),
+    //    eliminating Docker's host-leaking `127.0.0.11` resolver for both BloodVPN and sidecars.
+    let dns_list = cfg.dns.clone()
+    if dns_list.len() == 0 {
+        dns_list.push("1.1.1.1")
+    }
+    let resolv = "# Managed by BloodVPN\n"
+    for i in 0..dns_list.len() {
+        resolv.push("nameserver ${dns_list[i]}\n")
+    }
+    let rbytes = std.bytes.of_str(resolv)
+    match try std.sys.Fs.open("/etc/resolv.conf", std.sys.OpenHow.ReadWriteCreateTrunc) {
+        .Ok(rfd) => {
+            defer std.sys.Fs.close_quiet(move rfd)
+            let _ = try std.sys.Fs.write_all(rfd, rbytes)
+        },
+        .Err(_) => {
+            let _ = try std.sys.Fs.write("/etc/resolv.conf", rbytes)
+        },
     }
 
     .Ok(())
