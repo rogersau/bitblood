@@ -450,3 +450,46 @@ test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
         }
     }
 }
+
+test "E2E: supervisor scrubs VPN secrets, injects BITBLOOD_BIND_INTERFACE, and forwards SIGTERM" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Verify env scrubbing & BitBlood VPN-binding injection
+        let env_list = bloodvpn.supervisor.build_child_env("wg0", false)
+        let saw_bind = false
+        let saw_pf_off = false
+        let saw_secret = false
+        for i in 0..env_list.len() {
+            let entry = env_list[i]
+            if entry == "BITBLOOD_BIND_INTERFACE=wg0" { saw_bind = true }
+            if entry == "BITBLOOD_PORT_FORWARDING_ENABLED=false" { saw_pf_off = true }
+            if entry.starts_with("PIA_PASS=") || entry.starts_with("WIREGUARD_PRIVATE_KEY=") {
+                saw_secret = true
+            }
+        }
+        assert saw_bind && saw_pf_off && !saw_secret
+
+        // Spawn a short-lived child (`sleep 30`), signal stop after 50ms -> must receive SIGTERM & exit fast!
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let wake_ch: std.sync.Channel<()> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move wake_ch)
+
+        let child_env = bloodvpn.supervisor.build_child_env("wg0", true)
+        let t0 = std.sys.Clock.now()
+        scope {
+            let sup = fork {
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let ws = wake_ch.sink()
+                defer std.sync.Sink.release(move ws)
+                bloodvpn.supervisor.run_supervised_child("/bin/sleep", ["30"], child_env.clone(), st, ws)
+            }
+            defer { let _ = std.tasks.Task.join(move sup) }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+        assert elapsed_ms < 3000
+    }
+}

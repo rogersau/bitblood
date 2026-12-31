@@ -291,13 +291,7 @@ pub fn main() -> u8 {
     //     sandbox rejects `tls_shim.c` including bundled LLVM-18 headers outside the package root.
     // Graceful SIGINT/SIGTERM shutdown flushing is handled inside `bitblood.daemon.run_daemon` via
     // `std.sys.Signals` (provided by `std.sys.Host`).
-    provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        http.DnsLookup,
-        tls.Unaudited,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
-    } {
+    provide { std.sys.Host } {
         let args = std.os.args()
         let cmd = match try parse_cli_args(args.view_of()) {
             .Ok(c) => c,
@@ -316,16 +310,32 @@ pub fn main() -> u8 {
                 0u8
             }
             CliCommand.Daemon { args: dargs } => {
+                // Open SignalWatcher BEFORE PoolTasks spawns worker threads so all threads inherit
+                // blocked SIGINT/SIGTERM and docker stop / supervisor SIGTERM flushes cleanly.
+                let sig_watcher: Option<std.sys.SignalWatcher> = try {
+                    .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+                } catch {
+                    _ => .None,
+                }
                 let config_dir = match dargs.config_dir {
                     .Some(dir) => dir.clone(),
                     .None => std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config",
                 }
                 let cfg = bitblood.config.load_settings_json(config_dir)
                 apply_daemon_cli_overrides(mut cfg, dargs)
-                bitblood.daemon.run_daemon(cfg)
+                provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    tls.Unaudited,
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+                } {
+                    bitblood.daemon.run_daemon(cfg, move sig_watcher)
+                }
             }
             CliCommand.Create { args: cargs } => {
-                run_create_command(cargs)
+                provide { std.tasks.PoolTasks } {
+                    run_create_command(cargs)
+                }
             }
         }
     }

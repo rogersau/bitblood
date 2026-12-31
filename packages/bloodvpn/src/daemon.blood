@@ -12,8 +12,22 @@ priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
 }
 
-pub fn run_daemon(cfg: bloodvpn.config.VpnConfig) -> u8
+pub fn run_daemon(
+    mut cfg: bloodvpn.config.VpnConfig,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+) -> u8
 needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    let sig_ch: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move sig_ch) { move w =>
+        try { std.sys.Signals.close(move w)? } catch { _ => () }
+    }
+    if move sig_watcher is .Some(w) {
+        match sig_ch.try_send(move w) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Full { item }) => { try { std.sys.Signals.close(move item)? } catch { _ => () } },
+            .Err(std.sync.SendError.Closed { item }) => { try { std.sys.Signals.close(move item)? } catch { _ => () } },
+        }
+    }
     let now0 = bloodvpn.config.now_unix_secs()
     let init_state = bloodvpn.config.VpnRuntimeState {
         proxy_only: cfg.proxy_only,
@@ -33,6 +47,20 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     if cfg.socks5_enabled { local_svc_ports.push(cfg.socks5_port) }
     if cfg.http_proxy_enabled { local_svc_ports.push(cfg.http_proxy_port) }
     if cfg.control_enabled { local_svc_ports.push(cfg.control_port) }
+    for ei in 0..cfg.extra_local_ports.len() {
+        let p = cfg.extra_local_ports[ei]
+        if !local_svc_ports.contains(p) { local_svc_ports.push(p) }
+    }
+    // In all-in-one mode supervising BitBlood, auto-allow :9091 on LAN and wire RPC port sync.
+    if !cfg.exec_cmd.is_empty() && cfg.exec_cmd.contains("bitblood") {
+        if !local_svc_ports.contains(9091u16) {
+            local_svc_ports.push(9091u16)
+        }
+        if cfg.torrent_sync_url.is_empty() {
+            cfg.torrent_sync_url = "http://127.0.0.1:9091/transmission/rpc"
+            cfg.torrent_sync_kind = bloodvpn.config.TorrentSyncKind.Transmission
+        }
+    }
 
     if !cfg.proxy_only {
         // 1. Obtain WireGuard config (native PIA API or custom WireGuard .conf / env vars)
@@ -127,6 +155,12 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     let stop_wake_ch: std.sync.Channel<()> = std.sync.Channel.new(8)
     defer std.sync.Channel.release(move stop_wake_ch)
 
+    let child_env: Vec<str> = if !cfg.exec_cmd.is_empty() {
+        bloodvpn.supervisor.build_child_env(cfg.wg_iface, cfg.proxy_only)
+    } else {
+        []
+    }
+
     scope {
         // Task 0: Signal watcher (SIGINT/SIGTERM) -> wakes main loop in < 0.1 ms
         let sig_task = fork {
@@ -134,10 +168,13 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
             defer std.sync.Shared.release_atomic(move st)
             let w_sink = stop_wake_ch.sink()
             defer std.sync.Sink.release(move w_sink)
-            let w_opt: Option<std.sys.SignalWatcher> = try {
-                .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-            } catch {
-                _ => .None,
+            let w_opt: Option<std.sys.SignalWatcher> = match sig_ch.try_recv() {
+                .Ok(w) => .Some(move w),
+                .Err(_) => try {
+                    .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+                } catch {
+                    _ => .None,
+                },
             }
             if move w_opt is .Some(w) {
                 defer { try { std.sys.Signals.close(move w)? } catch { _ => () } }
@@ -246,6 +283,24 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
             }
         }
         defer { let _ = std.tasks.Task.join(move ctrl_task) }
+
+        // Task 4: Optional supervised child process (all-in-one mode, started strictly AFTER kill-switch & wg0!)
+        let child_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let cw_sink = stop_wake_ch.sink()
+            defer std.sync.Sink.release(move cw_sink)
+            if !cfg.exec_cmd.is_empty() {
+                bloodvpn.supervisor.run_supervised_child(
+                    cfg.exec_cmd.clone(),
+                    cfg.exec_args.clone(),
+                    child_env.clone(),
+                    st,
+                    cw_sink,
+                )
+            }
+        }
+        defer { let _ = std.tasks.Task.join(move child_task) }
 
         // Main loop: WireGuard stats monitor, public IP check, static / NAT-PMP / PIA port forwarding & RPC sync.
         let last_ip_check_s: i64 = 0

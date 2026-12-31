@@ -1,0 +1,143 @@
+namespace bloodvpn.supervisor
+
+// Pure-Blood child process supervisor for BloodVPN all-in-one mode (`bloodvpn --exec /usr/local/bin/bitblood -- ...`).
+// - Launches child ONLY AFTER nftables kill-switch + WireGuard tunnel are verified UP (fail-closed)
+// - Scrubs VPN secrets (PIA_PASS, WIREGUARD_PRIVATE_KEY, PROXY_PASSWORD) from child environment
+// - Injects BITBLOOD_BIND_INTERFACE=<wg_iface> and BITBLOOD_PORT_FORWARDING_ENABLED=false
+// - Forwards SIGTERM cleanly to child on shutdown (waiting up to 8s for SQLite & Stopped announce flush)
+
+pub const SIGTERM: i32 = 15
+
+/// Build a sanitized environment vector for the supervised child process:
+/// inherits non-secret host env vars, scrubs VPN credentials, and applies BloodVPN overrides.
+pub fn build_child_env(
+    wg_iface: str,
+    proxy_only: bool,
+) -> Vec<str> needs { std.sys.Env } {
+    let cur = std.sys.Env.vars()
+    let out: Vec<str> = []
+    let has_bind = false
+    let has_pf = false
+    for i in 0..cur.len() {
+        let (k, v) = cur[i]
+        // Scrub VPN & proxy secrets so the child process never sees them in /proc/<pid>/environ.
+        if k == "PIA_USER"
+            || k == "PIA_PASS"
+            || k == "PIA_PASSWORD"
+            || k == "OPENVPN_USER"
+            || k == "OPENVPN_PASSWORD"
+            || k == "WIREGUARD_PRIVATE_KEY"
+            || k == "WIREGUARD_PRESHARED_KEY"
+            || k == "PROXY_PASSWORD"
+            || k == "HTTPPROXY_PASSWORD"
+        {
+            continue
+        }
+        if k == "BITBLOOD_BIND_INTERFACE" {
+            has_bind = true
+            if !proxy_only && !wg_iface.is_empty() {
+                out.push("BITBLOOD_BIND_INTERFACE=${wg_iface}")
+                continue
+            }
+        }
+        if k == "BITBLOOD_PORT_FORWARDING_ENABLED" {
+            has_pf = true
+            if !proxy_only {
+                out.push("BITBLOOD_PORT_FORWARDING_ENABLED=false")
+                continue
+            }
+        }
+        out.push("${k}=${v}")
+    }
+    if !proxy_only {
+        if !has_bind && !wg_iface.is_empty() {
+            out.push("BITBLOOD_BIND_INTERFACE=${wg_iface}")
+        }
+        if !has_pf {
+            out.push("BITBLOOD_PORT_FORWARDING_ENABLED=false")
+        }
+    }
+    out
+}
+
+/// Spawn and supervise the child command until either the child exits or `stop` becomes true.
+/// When `stop` becomes true, sends SIGTERM to the child and waits up to 8s before aborting.
+/// If the child exits on its own, signals `stop` + `wake_sink` so BloodVPN tears down cleanly.
+pub fn run_supervised_child(
+    program: str,
+    args: Vec<str>,
+    child_env: Vec<str>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_sink: std.sync.Sink<()>,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(child_env.clone())
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodvpn: failed to spawn child '${program}': ${err}")
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = wake_sink.try_send(())
+            return
+        },
+    }
+
+    let pid = child.pid()
+    std.sys.Stdio.eprintln("bloodvpn: supervised child '${program}' started (pid=${pid})")
+
+    let exited = false
+    while !(std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }) {
+        match try child.wait_within(500000000) {
+            .Ok(.Some(exit_st)) => {
+                exited = true
+                match exit_st {
+                    std.sys.Exit.Code { code } => {
+                        std.sys.Stdio.eprintln("bloodvpn: child '${program}' exited with code ${code}; initiating shutdown")
+                    },
+                    std.sys.Exit.Signal { number } => {
+                        std.sys.Stdio.eprintln("bloodvpn: child '${program}' killed by signal ${number}; initiating shutdown")
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("bloodvpn: child '${program}' exited; initiating shutdown")
+                    },
+                }
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = wake_sink.try_send(())
+                break
+            },
+            .Ok(.None) => (),
+            .Err(_) => break,
+        }
+    }
+
+    if !exited {
+        std.sys.Stdio.eprintln("bloodvpn: forwarding SIGTERM to child pid=${pid}...")
+        let _ = try std.sys.Process.kill(pid.to_u64(), SIGTERM)
+        let clean = match try child.wait_within(8000000000) {
+            .Ok(.Some(_)) => true,
+            _ => false,
+        }
+        if clean {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            std.sys.Stdio.eprintln("bloodvpn: child pid=${pid} exited cleanly")
+        } else {
+            std.sys.Stdio.eprintln("bloodvpn: child pid=${pid} did not exit in 8s, sending SIGKILL")
+            std.sys.IoChild.abort(move child)
+        }
+    } else {
+        let _ = try std.sys.IoChild.close_exit(move child)
+    }
+}

@@ -1,7 +1,9 @@
-# Ready-to-run BitBlood + BloodVPN stack (WireGuard + nftables kill-switch + SOCKS5/HTTP proxies).
+# Sidecar BitBlood + BloodVPN stack (2 separate containers: BloodVPN sidecar + non-root BitBlood).
+# Want everything in a single ~20 MB container instead? Use `docker-compose.all.yml` (`target: all`).
 #
 # Usage:
-#   1. Drop your provider WireGuard profile at ./vpn/wg0.conf (AirVPN, Proton VPN, etc.)
+#   1. For PIA: set PIA_USER / PIA_PASS in .env (zero .conf file needed!)
+#      Or for AirVPN / Proton / custom: drop wg0.conf at ./vpn/wg0.conf and set VPN_PROVIDER=custom
 #   2. Set FIREWALL_OUTBOUND_SUBNETS to your LAN CIDR (e.g. 192.168.88.0/24)
 #   3. Run: docker compose -f docker-compose.vpn.yml up -d --build
 #
@@ -15,7 +17,8 @@ services:
   bloodvpn:
     build:
       context: .
-      dockerfile: Dockerfile.bloodvpn
+      dockerfile: Dockerfile
+      target: bloodvpn
     container_name: bloodvpn
     cap_add:
       - NET_ADMIN
@@ -53,6 +56,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: bitblood
     container_name: bitblood
     network_mode: "service:bloodvpn"
     depends_on:

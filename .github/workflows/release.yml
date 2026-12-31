@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push_docker:
+        description: "Push Docker images to GHCR (true/false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  binaries:
+    name: Native Linux x86_64 binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld ca-certificates curl
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check & test workspace
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Build & package native binaries
+        run: |
+          mkdir -p dist stage-bt stage-vpn stage-all
+          blood build --frozen --release -o dist/bitblood-linux-x86_64 bitblood.main
+          blood build --frozen --release --opt s -o dist/bloodvpn-linux-x86_64 bloodvpn.main
+          chmod 0755 dist/bitblood-linux-x86_64 dist/bloodvpn-linux-x86_64
+
+          curl -fsSL https://raw.githubusercontent.com/pia-foss/manual-connections/master/ca.rsa.4096.crt \
+            -o stage-vpn/pia-ca.crt
+
+          cp dist/bitblood-linux-x86_64 stage-bt/bitblood
+          cp LICENSE README.md stage-bt/
+          tar -czf dist/bitblood-linux-x86_64.tar.gz -C stage-bt .
+
+          cp dist/bloodvpn-linux-x86_64 stage-vpn/bloodvpn
+          cp LICENSE stage-vpn/
+          tar -czf dist/bloodvpn-linux-x86_64.tar.gz -C stage-vpn .
+
+          cp dist/bitblood-linux-x86_64 stage-all/bitblood
+          cp dist/bloodvpn-linux-x86_64 stage-all/bloodvpn
+          cp stage-vpn/pia-ca.crt LICENSE README.md stage-all/
+          tar -czf dist/bitblood-all-linux-x86_64.tar.gz -C stage-all .
+
+          (cd dist && sha256sum bitblood-linux-x86_64 bloodvpn-linux-x86_64 *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitblood-linux-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bitblood-linux-x86_64
+            dist/bloodvpn-linux-x86_64
+            dist/bitblood-linux-x86_64.tar.gz
+            dist/bloodvpn-linux-x86_64.tar.gz
+            dist/bitblood-all-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+
+  docker:
+    name: GHCR Docker (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    needs: [binaries]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.push_docker == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: bitblood
+            latest_tag: latest
+            version_suffix: ""
+          - variant: bloodvpn
+            latest_tag: vpn
+            version_suffix: "-vpn"
+          - variant: all
+            latest_tag: all
+            version_suffix: "-all"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}"
+          TAGS="${IMAGE}:${{ matrix.latest_tag }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+            TAGS="${TAGS},${IMAGE}:${VER}${{ matrix.version_suffix }}"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Publishing tags: ${TAGS}"
+
+      - name: Build & push ${{ matrix.variant }} target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.variant }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}

@@ -38,6 +38,10 @@ pub struct VpnConfig {
     pub firewall_enabled: bool = true,
     pub lan_subnets: Vec<str> = [],
     pub vpn_input_ports: Vec<u16> = [],
+    pub extra_local_ports: Vec<u16> = [],
+
+    pub exec_cmd: str = "",
+    pub exec_args: Vec<str> = [],
 
     pub port_forward_mode: PortForwardMode = PortForwardMode.Off,
     pub natpmp_gateway: str = "10.2.0.1",
@@ -212,6 +216,13 @@ pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
     }
     if std.sys.Env.var("FIREWALL_VPN_INPUT_PORTS") is .Some(v) {
         cfg.vpn_input_ports = parse_port_csv(v)
+    }
+    if std.sys.Env.var("FIREWALL_LOCAL_PORTS") is .Some(v) {
+        cfg.extra_local_ports = parse_port_csv(v)
+    }
+    if std.sys.Env.var("BLOODVPN_EXEC") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.exec_cmd = t }
     }
 
     if std.sys.Env.var("VPN_PORT_FORWARDING") is .Some(v) {

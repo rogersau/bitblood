@@ -8,9 +8,9 @@
 
 [![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-151%2F151%20Passing-16a34a?style=flat-square)](#development)
+[![Tests](https://img.shields.io/badge/Tests-152%2F152%20Passing-16a34a?style=flat-square)](#development)
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.79%20MiB-7c3aed?style=flat-square)](#benchmarks)
-[![Docker Image](https://img.shields.io/badge/Docker%20Image-15.3%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
+[![Docker Images](https://img.shields.io/badge/Docker-11.4%20%7C%2015.4%20%7C%2022.1%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
 
 [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Compatibility](#compatibility) · [Features](#features) · [Configuration](#configuration)
 
@@ -32,12 +32,22 @@
 
 ## Quick Start
 
+### 3 Variants (Docker `FROM scratch` & Native Binaries)
+
+| Variant | Docker Target / GHCR Tag | Image Size | Idle RAM | What's Inside |
+|---|---|---:|---:|---|
+| **BitBlood** *(BT-only, default)* | `bitblood` / `ghcr.io/rogersau/bitblood:latest` | **15.4 MB** | **1.79 MiB** | Non-root (`1000:1000`) BitTorrent daemon + Web UI v2.5 (`:9091`), zero `NET_ADMIN` |
+| **BloodVPN** *(VPN + Proxy)* | `bloodvpn` / `ghcr.io/rogersau/bitblood:vpn` | **11.4 MB** | **1.04 MiB** | WireGuard + `nftables` kill-switch + SOCKS5 (`:1080`) + HTTP `CONNECT` (`:8888`) + Control UI (`:8000`) |
+| **All-in-One** *(BT + VPN + Proxy)* | `all` / `ghcr.io/rogersau/bitblood:all` | **22.1 MB** | **2.87 MiB** | BloodVPN supervising BitBlood (kill-switch & `wg0` up first, secret scrubbing, auto port-sync, clean `SIGTERM`) |
+
 ### Docker Compose
+
+**Option 1 — BitTorrent only (`docker build .`):**
 
 ```yaml
 services:
   bitblood:
-    build: .
+    build: . # or image: ghcr.io/rogersau/bitblood:latest
     container_name: bitblood
     restart: unless-stopped
     ports:
@@ -54,19 +64,29 @@ services:
       - ./data:/data      # Single mount -> atomic incomplete -> completed rename(2)
 ```
 
-> Or run with **BloodVPN** (pure-Blood WireGuard sidecar + nftables kill-switch + built-in SOCKS5 `:1080` & HTTP/HTTPS `CONNECT` `:8888` proxies): `docker compose -f docker-compose.vpn.yml up -d --build`
->
-> Or run side-by-side with Transmission on `:9092` / `:33023`: `docker compose -f docker-compose.shadow.yml up -d --build`
+> - **All-in-One** (1 single `22.1 MB` container with PIA/AirVPN/Proton WireGuard + kill-switch + proxies + BitBlood): `docker compose -f docker-compose.all.yml up -d --build`
+> - **2-Container Sidecar** (isolated `bloodvpn` + non-root `bitblood`): `docker compose -f docker-compose.vpn.yml up -d --build`
+> - **Side-by-side with Transmission** (`:9092` / `:33023`): `docker compose -f docker-compose.shadow.yml up -d --build`
 
-### Build from Source & CLI
+### Native Linux Binaries (No Docker)
+
+Both `bitblood` (`9.3 MiB`) and `bloodvpn` (`3.5 MiB`) are standalone Linux `x86_64` executables linking only `libc` + `libm`. Prebuilt binaries (`bitblood-linux-x86_64`, `bloodvpn-linux-x86_64`, tarballs + `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/rogersau/bitblood/releases), or build from source:
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-blood build --release -o out/bitblood bitblood.main
+blood build --frozen --release -o out/bitblood bitblood.main
+blood build --frozen --release --opt s -o out/bloodvpn bloodvpn.main
 
-# Run daemon (Web UI on http://127.0.0.1:9091/)
+# 1. BitBlood daemon (Web UI on http://127.0.0.1:9091/)
 ./out/bitblood --config-dir ./cfg --download-dir ./data/completed \
   --incomplete-dir ./data/incomplete --watch-dir ./data/watch
+
+# 2. BloodVPN standalone (requires kernel wireguard, nftables & iproute2)
+sudo VPN_PROVIDER=pia PIA_USER=... PIA_PASS=... PIA_REGION=aus VPN_PORT_FORWARDING=pia ./out/bloodvpn
+
+# 3. Bare-metal All-in-One (BloodVPN brings up kill-switch + wg0, then supervises BitBlood)
+sudo VPN_PROVIDER=pia PIA_USER=... PIA_PASS=... PIA_REGION=aus VPN_PORT_FORWARDING=pia \
+  ./out/bloodvpn --exec ./out/bitblood -- --config-dir ./cfg
 
 # Create a v1, v2, or Hybrid (v1+v2) .torrent
 ./out/bitblood create ./ubuntu.iso -o ./ubuntu.torrent --format hybrid \
@@ -92,7 +112,7 @@ blood build --release -o out/bitblood bitblood.main
 - **Protocol (`bitblood_proto`, `caps: []` zero-I/O isolation):** BitTorrent v1, v2 & Hybrid (**BEP 52** SHA-256 Merkle trees), Magnets (`urn:btih` + `urn:btmh` + `x.pe` + `ws=` + BEP 53 `so=`), Fast Extension (**BEP 6**), IPv4/IPv6 PEX (**BEP 11**), live **BEP 8 MSE/PE** RC4-1024 encryption, **BEP 29 uTP/LEDBAT** codec, dual-stack **BEP 5/32 DHT** with persistence, **BEP 14 LPD**, **NAT-PMP / UPnP-IGD**, HTTP/UDP trackers, and **BEP 19 WebSeeds**.
 - **Engine & Storage:** In-RAM piece assembly with parallel verify & coalesced `write_at` pool, bounded `FdCache`, `O_NOFOLLOW` + canonical path confinement, single-file `bsqlite` (WAL) fast-resume, selective file download & priorities, sequential + first/last piece mode, download queues, seed ratio/idle auto-stop, and turtle alt-speed schedules.
 - **Privacy & Auth:** Fail-closed **VPN interface kill-switch** (`bind-interface: "wg0"`), **RFC 1928/1929 SOCKS5** proxy, **IP blocklists** (P2P/CIDR + HTTP subscriptions), **multi-user RBAC** (`Admin`/`User`/`ReadOnly`), `X-Api-Key`/`Bearer`/`Basic`/trusted-proxy SSO, DNS-rebinding `Host` checks, and CSRF tokens.
-- **BloodVPN (`packages/bloodvpn` + `packages/bloodvpn_proto` `caps: []`):** Pure-Blood WireGuard VPN sidecar (`Dockerfile.bloodvpn`, **`11.4 MB` `FROM scratch`**, **`1.04 MiB` idle RAM / `0.03%` CPU / 6 PIDs**) with fail-closed atomic `nftables` kill-switch, native **PIA WireGuard + 60-day Port Forwarding** (`VPN_PROVIDER=pia`, zero `.conf` needed), static (AirVPN) & RFC 6886 **NAT-PMP** (Proton VPN) port forwarding with automatic BitBlood/Transmission/qBittorrent RPC sync, epoll-driven **SOCKS5 (`:1080`, `2.70 GiB/s` / `0.64 ms` p50)** & **HTTP/HTTPS `CONNECT` (`:8888`, `3.33 GiB/s` / `0.57 ms` p50)** proxies with constant-time auth & VPN source-IP binding, and Gluetun-compatible Control API + Status UI (`:8000`).
+- **BloodVPN (`packages/bloodvpn` + `packages/bloodvpn_proto` `caps: []`):** Pure-Blood WireGuard VPN sidecar (`--target bloodvpn` **`11.4 MB`** / `--target all` **`22.1 MB` `FROM scratch`**, **`1.04 MiB` idle RAM / `0.03%` CPU / 6 PIDs**) with fail-closed atomic `nftables` kill-switch, native **PIA WireGuard + 60-day Port Forwarding** (`VPN_PROVIDER=pia`, zero `.conf` needed), static (AirVPN) & RFC 6886 **NAT-PMP** (Proton VPN) port forwarding with automatic BitBlood/Transmission/qBittorrent RPC sync, `--exec` all-in-one child supervision with secret scrubbing & clean `SIGTERM` forwarding, epoll-driven **SOCKS5 (`:1080`, `2.70 GiB/s` / `0.64 ms` p50)** & **HTTP/HTTPS `CONNECT` (`:8888`, `3.33 GiB/s` / `0.57 ms` p50)** proxies with constant-time auth & VPN source-IP binding, and Gluetun-compatible Control API + Status UI (`:8000`).
 - **Web UI v2.5 & Automation:** Zero-CDN single-file UI with dark/light/system themes, 4-tab Inspector + inline HTML5 media player, `.torrent` creator modal, **Torznab/Newznab** multi-indexer search, **RSS 2.0/Atom** auto-downloader, `script-torrent-done` (`TR_TORRENT_*`) & JSON completion webhooks, and `ETag`/`304` live `/transmission/events`.
 
 ---
@@ -147,7 +167,7 @@ flowchart LR
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood lint   # 151 unit, property & loopback E2E tests
+blood check && blood test && blood lint   # 152 unit, property & loopback E2E tests
 ```
 
 - **TLS note:** Blood `v0.0.27`'s C-FFI sandbox currently blocks linking `tls.openssl`; BitBlood stays FFI-free using `tls.Unaudited` + `std.sys.TlsRoots.Live` X.509 verification.
