@@ -8,7 +8,7 @@
 
 [![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-140%2F140%20Passing-16a34a?style=flat-square)](#development)
+[![Tests](https://img.shields.io/badge/Tests-141%2F141%20Passing-16a34a?style=flat-square)](#development)
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.79%20MiB-7c3aed?style=flat-square)](#benchmarks)
 [![Docker Image](https://img.shields.io/badge/Docker%20Image-15.3%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
 
@@ -142,7 +142,7 @@ flowchart LR
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood lint   # 140 unit, property & loopback E2E tests
+blood check && blood test && blood lint   # 141 unit, property & loopback E2E tests
 ```
 
 - **TLS note:** Blood `v0.0.27`'s C-FFI sandbox currently blocks linking `tls.openssl`; BitBlood stays FFI-free using `tls.Unaudited` + `std.sys.TlsRoots.Live` X.509 verification.

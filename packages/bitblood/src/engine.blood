@@ -3470,6 +3470,7 @@ pub fn EngineState.remove_torrents(
 /// Queue torrents for non-blocking background verification (zero disk I/O while mutex is held).
 /// The daemon's verify task (or `verify_torrents_unlocked`) performs disk hashing outside the lock.
 pub fn EngineState.verify_torrents(mut eng: EngineState, ids: Option<Vec<i64>>) {
+    let enqueued = false
     for i in 0..eng.torrents.len() {
         let tid = eng.torrents[i].id
         let matched = if ids is .Some(list) { list.contains(tid) } else { true }
@@ -3493,8 +3494,40 @@ pub fn EngineState.verify_torrents(mut eng: EngineState, ids: Option<Vec<i64>>) 
             eng.torrents[i].status = STATUS_CHECK_WAIT
             eng.mark_torrent_changed(i)
             eng.verify_queue.push((tid, restore))
+            enqueued = true
         }
     }
+    if enqueued {
+        eng.coord_wake_seq += 1
+    }
+}
+
+priv fn EngineState.schedule_post_verify_announce(
+    mut eng: EngineState,
+    idx: u64,
+    was_finalized: bool,
+    finalized_now: bool,
+) {
+    if eng.torrents[idx].status == STATUS_STOPPED {
+        return
+    }
+    let any_started = false
+    for ti in 0..eng.torrents[idx].tracker_entries.len() {
+        if eng.torrents[idx].tracker_entries[ti].started_sent {
+            any_started = true
+        }
+        if (finalized_now && !was_finalized) || !eng.torrents[idx].tracker_entries[ti].started_sent {
+            eng.torrents[idx].tracker_entries[ti].next_announce_at = 0
+        }
+    }
+    if finalized_now && !was_finalized {
+        if any_started {
+            eng.torrents[idx].pending_event = .Some(bitblood_proto.tracker.AnnounceEvent.Completed)
+        } else if eng.torrents[idx].pending_event.is_none() {
+            eng.torrents[idx].pending_event = .Some(bitblood_proto.tracker.AnnounceEvent.Started)
+        }
+    }
+    eng.coord_wake_seq += 1
 }
 
 /// Enqueue and verify matched torrents while releasing the `EngineState` mutex during all disk I/O.
@@ -3531,6 +3564,9 @@ pub fn process_verify_queue_unlocked(
                 }
                 let .Some(meta) = eng.torrents[idx].meta else {
                     eng.torrents[idx].status = restore_status
+                    if restore_status != STATUS_STOPPED {
+                        eng.coord_wake_seq += 1
+                    }
                     eng.mark_torrent_changed(idx)
                     return .None
                 }
@@ -3622,6 +3658,7 @@ pub fn process_verify_queue_unlocked(
                 }
                 eng.queue_dirty = true
                 let _ = eng.enforce_download_queue()
+                eng.schedule_post_verify_announce(idx, was_finalized, finalized_now)
                 eng.torrents[idx].dirty_pieces = 0
                 eng.torrents[idx].last_persist_s = now
                 eng.mark_torrent_changed(idx)
@@ -3664,6 +3701,9 @@ pub fn process_verify_queue_unlocked_parallel(
                 }
                 let .Some(meta) = eng.torrents[idx].meta else {
                     eng.torrents[idx].status = restore_status
+                    if restore_status != STATUS_STOPPED {
+                        eng.coord_wake_seq += 1
+                    }
                     eng.mark_torrent_changed(idx)
                     return .None
                 }
@@ -3750,6 +3790,7 @@ pub fn process_verify_queue_unlocked_parallel(
                 }
                 eng.queue_dirty = true
                 let _ = eng.enforce_download_queue()
+                eng.schedule_post_verify_announce(idx, was_finalized, finalized_now)
                 eng.torrents[idx].dirty_pieces = 0
                 eng.torrents[idx].last_persist_s = now
                 eng.mark_torrent_changed(idx)

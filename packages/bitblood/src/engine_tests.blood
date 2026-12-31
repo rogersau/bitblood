@@ -1458,3 +1458,103 @@ test "SQLite torrent_boot_cache stays in sync and compact Bitfield round-trips" 
         }
     }
 }
+
+test "post-verify transition to Seeding bumps coord_wake_seq and resets announce schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_verify_announce_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let done_dir = tmp.join("completed")?
+        let inc_dir = tmp.join("incomplete")?
+        let db_path = tmp.join("state.db")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: false,
+            rename_partial_files: false,
+            watch_dir_enabled: false,
+        }
+        let d1: Vec<u8> = Vec.filled(40000, 0x31u8)
+        let d2: Vec<u8> = Vec.filled(40000, 0x42u8)
+        let r1 = bitblood_proto.metainfo.build_single_file_torrent(
+            "seed_unannounced.bin",
+            d1,
+            16384,
+            .Some("udp://tracker.test:6969/announce"),
+        )
+        let r2 = bitblood_proto.metainfo.build_single_file_torrent(
+            "seed_already_started.bin",
+            d2,
+            16384,
+            .Some("udp://tracker.test:6969/announce"),
+        )
+
+        // Write complete files into completed dir before adding & verifying.
+        std.sys.Fs.write(std.path.join(done_dir, "seed_unannounced.bin"), d1)?
+        std.sys.Fs.write(std.path.join(done_dir, "seed_already_started.bin"), d2)?
+
+        let eng = bitblood.engine.EngineState.new(cfg, db_path)
+        let a1 = eng.add_torrent_bytes(r1, .None, false, [])?
+        let a2 = eng.add_torrent_bytes(r2, .None, false, [])?
+
+        // Simulate a1 having never announced yet (and next_announce_at artificially future),
+        // and a2 having previously announced while downloading (started_sent = true, next_announce_at future).
+        eng.torrents[0].finalized = false
+        eng.torrents[0].status = bitblood.engine.STATUS_DOWNLOAD
+        eng.torrents[0].pending_event = .None
+        eng.torrents[0].tracker_entries[0].started_sent = false
+        eng.torrents[0].tracker_entries[0].next_announce_at = 9999999999
+
+        eng.torrents[1].finalized = false
+        eng.torrents[1].status = bitblood.engine.STATUS_DOWNLOAD
+        eng.torrents[1].pending_event = .None
+        eng.torrents[1].tracker_entries[0].started_sent = true
+        eng.torrents[1].tracker_entries[0].next_announce_at = 9999999999
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // 1. Enqueue verify for a1 -> must bump coord_wake_seq immediately.
+        let (seq_before_q, seq_after_q) = std.sync.Shared.with_mutex(shared) { mut e =>
+            let b = e.coord_wake_seq
+            e.verify_torrents(.Some([a1.id]))
+            (b, e.coord_wake_seq)
+        }
+        assert seq_after_q > seq_before_q
+
+        // 2. Drain via parallel verifier -> transitions Checking -> Seeding, bumps coord_wake_seq,
+        //    resets next_announce_at = 0, and ensures Started event is queued.
+        bitblood.engine.process_verify_queue_unlocked_parallel(shared)
+        let (seq_after_v1, st1, next1, ev1_started) = std.sync.Shared.with_mutex(shared) { e =>
+            let ev_ok = if e.torrents[0].pending_event is .Some(bitblood_proto.tracker.AnnounceEvent.Started) {
+                true
+            } else {
+                false
+            }
+            (e.coord_wake_seq, e.torrents[0].status, e.torrents[0].tracker_entries[0].next_announce_at, ev_ok)
+        }
+        assert seq_after_v1 > seq_after_q
+        assert st1 == bitblood.engine.STATUS_SEED
+        assert next1 == 0
+        assert ev1_started
+
+        // 3. Verify a2 (started_sent = true) via sequential verifier -> transitions Checking -> Seeding,
+        //    bumps coord_wake_seq, resets next_announce_at = 0, and sets Completed event!
+        bitblood.engine.verify_torrents_unlocked(shared, .Some([a2.id]))
+        let (seq_after_v2, st2, next2, ev2_completed) = std.sync.Shared.with_mutex(shared) { e =>
+            let ev_ok = if e.torrents[1].pending_event is .Some(bitblood_proto.tracker.AnnounceEvent.Completed) {
+                true
+            } else {
+                false
+            }
+            (e.coord_wake_seq, e.torrents[1].status, e.torrents[1].tracker_entries[0].next_announce_at, ev_ok)
+        }
+        assert seq_after_v2 > seq_after_v1
+        assert st2 == bitblood.engine.STATUS_SEED
+        assert next2 == 0
+        assert ev2_completed
+    }
+}

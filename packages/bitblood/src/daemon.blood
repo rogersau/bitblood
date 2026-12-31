@@ -316,6 +316,10 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     let wake_ch: std.sync.Channel<()> = std.sync.Channel.new(64)
     defer std.sync.Channel.release(move wake_ch)
 
+    // Event-driven wakeup channel for the background torrent verifier (zero idle polling).
+    let verify_ch: std.sync.Channel<()> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move verify_ch)
+
     // Bounded daemon-wide parallel verify+write pipeline (64 pieces = 16 MiB max RAM) so peer TCP
     // recv threads overlap network I/O & RC4 with multi-core SHA-1/SHA-256 hashing and coalesced pwrite.
     let piece_write_ch: std.sync.Channel<bitblood.peer.PieceWriteJob> =
@@ -327,6 +331,8 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
         let signal_task = fork {
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
+            let sig_wake_sink = wake_ch.sink()
+            defer std.sync.Sink.release(move sig_wake_sink)
             let watcher_opt: Option<std.sys.SignalWatcher> = try {
                 .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
             } catch {
@@ -345,6 +351,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                     if sig_opt.is_some() {
                         std.sys.Stdio.eprintln("bitblood: shutdown signal received, flushing state...")
                         std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        let _ = sig_wake_sink.try_send(())
                         break
                     }
                 }
@@ -403,12 +410,25 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
             defer std.sync.Shared.release_mutex(move e)
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
+            let v_wake_sink = wake_ch.sink()
+            defer std.sync.Sink.release(move v_wake_sink)
             while !stop_requested(st) {
                 let has_work = std.sync.Shared.with_mutex(e) { eng => eng.verify_queue.len() > 0 }
                 if has_work {
                     bitblood.engine.process_verify_queue_unlocked_parallel(e)
+                    // Wake coordinator immediately so torrents exiting Checking -> Seeding/Downloading
+                    // announce to trackers and start dialing peers without waiting for the next tick.
+                    let _ = v_wake_sink.try_send(())
                 } else {
-                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+                    let tok: Option<()> = try {
+                        .Some(verify_ch.recv()?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if tok.is_none() {
+                        break
+                    }
+                    while verify_ch.try_recv() is .Ok(_) {}
                 }
             }
         }
@@ -427,12 +447,24 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
         // Main thread: Discovery (DHT/LPD), NAT mapping, tracker lifecycle, choker, rate refresh,
         // completion hooks, RSS auto-downloader, and periodic DB persistence.
         let coord_sink = dial_ch.sink()
-        run_coordinator(shared_eng, stop, coord_sink, wake_ch, cfg.peer_port, cfg.dht_enabled, cfg.config_dir)
+        let verify_sink = verify_ch.sink()
+        run_coordinator(
+            shared_eng,
+            stop,
+            coord_sink,
+            wake_ch,
+            verify_sink,
+            cfg.peer_port,
+            cfg.dht_enabled,
+            cfg.config_dir,
+        )
         std.sync.Sink.release(move coord_sink)
+        std.sync.Sink.release(move verify_sink)
 
         std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
         std.sync.Channel.close(dial_ch)
         std.sync.Channel.close(wake_ch)
+        std.sync.Channel.close(verify_ch)
 
         let _ = std.tasks.Task.join(move signal_task)
         let _ = std.tasks.Task.join(move rpc_task)
@@ -1267,6 +1299,7 @@ priv fn run_coordinator(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     sink: std.sync.Sink<(i64, bitblood_proto.wire.PeerAddr)>,
     wake_ch: std.sync.Channel<()>,
+    verify_sink: std.sync.Sink<()>,
     peer_port: u16,
     dht_enabled: bool,
     config_dir: str,
@@ -1368,6 +1401,7 @@ priv fn run_coordinator(
             earliest_next_ann,
             cur_wake_seq,
             has_completed_hooks,
+            has_verify_work,
         ): (
             str,
             Vec<bitblood.state.SavedTorrent>,
@@ -1385,6 +1419,7 @@ priv fn run_coordinator(
             bool,
             i64,
             u64,
+            bool,
             bool,
         ) = std.sync.Shared.with_mutex(engine) { mut eng =>
             let seq_changed = eng.coord_wake_seq != last_seen_wake_seq
@@ -1538,9 +1573,13 @@ priv fn run_coordinator(
                 if eff_ann { min_ann } else { next_announce_s },
                 eng.coord_wake_seq,
                 eng.completed_events.len() > 0,
+                eng.verify_queue.len() > 0,
             )
         }
 
+        if has_verify_work {
+            let _ = verify_sink.try_send(())
+        }
         last_seen_wake_seq = cur_wake_seq
         woke_by_event = false
         next_announce_s = earliest_next_ann
@@ -1707,9 +1746,14 @@ priv fn run_coordinator(
                 allow_private_http_now,
                 ANNOUNCE_CONCURRENCY,
             )
-            // Refresh earliest next_announce_s after batch completes (minimum across updated entries).
+            // Refresh earliest next_announce_s after batch completes without pushing back earlier torrents.
             let post_ann_now = bitblood.engine.now_unix_secs()
-            next_announce_s = post_ann_now + bitblood.engine.MIN_TRACKER_INTERVAL_S.to_i64()
+            let fallback_ann = post_ann_now + bitblood.engine.MIN_TRACKER_INTERVAL_S.to_i64()
+            next_announce_s = if earliest_next_ann > post_ann_now && earliest_next_ann < fallback_ann {
+                earliest_next_ann
+            } else {
+                fallback_ann
+            }
 
             // BEP 27: strictly disable DHT for private torrents.
             for di in 0..dht_jobs.len() {
