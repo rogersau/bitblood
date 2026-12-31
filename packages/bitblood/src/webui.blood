@@ -12,7 +12,7 @@ pub fn index_html_for(rpc_url: str) -> str {
     let norm = normalize_base_url(rpc_url)
     let default_rpc = "${norm}rpc"
     let default_events = "${norm}events"
-    let html_template = r##"""
+    let html_template = r##"
 <!DOCTYPE html>
 <html lang="en" data-theme="system">
 <head>
@@ -2444,7 +2444,7 @@ setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
-"""##
+"##
     let step0 = std.text.replace(html_template, "__BITBLOOD_DEFAULT_BASE__", norm)
     let step1 = std.text.replace(step0, "__BITBLOOD_DEFAULT_RPC__", default_rpc)
     std.text.replace(step1, "__BITBLOOD_DEFAULT_EVENTS__", default_events)
