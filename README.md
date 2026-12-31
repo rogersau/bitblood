@@ -8,7 +8,7 @@
 
 [![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-141%2F141%20Passing-16a34a?style=flat-square)](#development)
+[![Tests](https://img.shields.io/badge/Tests-150%2F150%20Passing-16a34a?style=flat-square)](#development)
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.79%20MiB-7c3aed?style=flat-square)](#benchmarks)
 [![Docker Image](https://img.shields.io/badge/Docker%20Image-15.3%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
 
@@ -54,6 +54,8 @@ services:
       - ./data:/data      # Single mount -> atomic incomplete -> completed rename(2)
 ```
 
+> Or run with **BloodVPN** (pure-Blood WireGuard sidecar + nftables kill-switch + built-in SOCKS5 `:1080` & HTTP/HTTPS `CONNECT` `:8888` proxies): `docker compose -f docker-compose.vpn.yml up -d --build`
+>
 > Or run side-by-side with Transmission on `:9092` / `:33023`: `docker compose -f docker-compose.shadow.yml up -d --build`
 
 ### Build from Source & CLI
@@ -90,6 +92,7 @@ blood build --release -o out/bitblood bitblood.main
 - **Protocol (`bitblood_proto`, `caps: []` zero-I/O isolation):** BitTorrent v1, v2 & Hybrid (**BEP 52** SHA-256 Merkle trees), Magnets (`urn:btih` + `urn:btmh` + `x.pe` + `ws=` + BEP 53 `so=`), Fast Extension (**BEP 6**), IPv4/IPv6 PEX (**BEP 11**), live **BEP 8 MSE/PE** RC4-1024 encryption, **BEP 29 uTP/LEDBAT** codec, dual-stack **BEP 5/32 DHT** with persistence, **BEP 14 LPD**, **NAT-PMP / UPnP-IGD**, HTTP/UDP trackers, and **BEP 19 WebSeeds**.
 - **Engine & Storage:** In-RAM piece assembly with parallel verify & coalesced `write_at` pool, bounded `FdCache`, `O_NOFOLLOW` + canonical path confinement, single-file `bsqlite` (WAL) fast-resume, selective file download & priorities, sequential + first/last piece mode, download queues, seed ratio/idle auto-stop, and turtle alt-speed schedules.
 - **Privacy & Auth:** Fail-closed **VPN interface kill-switch** (`bind-interface: "wg0"`), **RFC 1928/1929 SOCKS5** proxy, **IP blocklists** (P2P/CIDR + HTTP subscriptions), **multi-user RBAC** (`Admin`/`User`/`ReadOnly`), `X-Api-Key`/`Bearer`/`Basic`/trusted-proxy SSO, DNS-rebinding `Host` checks, and CSRF tokens.
+- **BloodVPN (`packages/bloodvpn` + `packages/bloodvpn_proto` `caps: []`):** Optional pure-Blood WireGuard VPN sidecar (`Dockerfile.bloodvpn`, `FROM scratch`) with fail-closed atomic `nftables` kill-switch, concurrent **SOCKS5 (`:1080`, RFC 1928/1929)** & **HTTP/HTTPS `CONNECT` (`:8888`)** proxies with constant-time auth and VPN source-IP binding, static (AirVPN) & RFC 6886 **NAT-PMP** (Proton VPN) port forwarding with automatic BitBlood/Transmission/qBittorrent RPC port sync, and Gluetun-compatible Control API + Status UI (`:8000`).
 - **Web UI v2.5 & Automation:** Zero-CDN single-file UI with dark/light/system themes, 4-tab Inspector + inline HTML5 media player, `.torrent` creator modal, **Torznab/Newznab** multi-indexer search, **RSS 2.0/Atom** auto-downloader, `script-torrent-done` (`TR_TORRENT_*`) & JSON completion webhooks, and `ETag`/`304` live `/transmission/events`.
 
 ---
@@ -131,8 +134,10 @@ flowchart LR
     Proto --> Daemon --> HTTP
 ```
 
-- `packages/bitblood_proto/src/` — pure zero-capability protocol codecs, crypto, Merkle trees, picker & choker
-- `packages/bitblood/src/` — native daemon, storage, SQLite state, networking, APIs & embedded Web UI v2.5
+- `packages/bitblood_proto/src/` — pure zero-capability BitTorrent codecs, crypto, Merkle trees, picker & choker
+- `packages/bitblood/src/` — native BitTorrent daemon, storage, SQLite state, networking, APIs & embedded Web UI v2.5
+- `packages/bloodvpn_proto/src/` — pure zero-capability WireGuard `.conf`/X25519, SOCKS5, HTTP proxy, NAT-PMP & `nftables` rule compiler
+- `packages/bloodvpn/src/` — pure-Blood WireGuard sidecar, fail-closed kill-switch, SOCKS5/HTTP proxies & Gluetun-compatible Control API
 
 </details>
 
@@ -142,7 +147,7 @@ flowchart LR
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood lint   # 141 unit, property & loopback E2E tests
+blood check && blood test && blood lint   # 150 unit, property & loopback E2E tests
 ```
 
 - **TLS note:** Blood `v0.0.27`'s C-FFI sandbox currently blocks linking `tls.openssl`; BitBlood stays FFI-free using `tls.Unaudited` + `std.sys.TlsRoots.Live` X.509 verification.

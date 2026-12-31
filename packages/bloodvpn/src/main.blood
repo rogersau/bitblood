@@ -1,0 +1,143 @@
+namespace bloodvpn
+
+// BloodVPN CLI entry point:
+//   bloodvpn                 -> run full WireGuard + nftables kill-switch + SOCKS5/HTTP proxy + Control API
+//   bloodvpn proxy-only      -> run SOCKS5 (:1080) + HTTP/CONNECT (:8888) + Control API (:8000) without WG/nft
+//   bloodvpn check-config    -> validate WIREGUARD_CONF / env vars & print derived public key + nftables ruleset
+//   bloodvpn genkey          -> generate a fresh X25519 WireGuard private + public keypair using OS CSPRNG
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+    } {
+        run_cli()
+    }
+}
+
+priv fn run_cli() -> u8
+needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let cfg = bloodvpn.config.load_from_env()
+
+    let cmd = if args.len() >= 1 { args[0].clone() } else { "" }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "genkey" {
+        return cmd_genkey()
+    }
+    if cmd == "check-config" {
+        if args.len() >= 2 {
+            cfg.wg_conf_path = args[1].clone()
+        }
+        return cmd_check_config(cfg)
+    }
+    if cmd == "proxy-only" {
+        cfg.proxy_only = true
+    }
+
+    // Parse optional CLI overrides (`--wg-conf`, `--socks5-port`, `--http-port`, `--control-port`, `--proxy-only`)
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--proxy-only" {
+            cfg.proxy_only = true
+        } else if a == "--wg-conf" && i + 1 < args.len() {
+            cfg.wg_conf_path = args[i + 1].clone()
+            i += 1
+        } else if a == "--socks5-port" && i + 1 < args.len() {
+            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
+                if p > 0 && p <= 65535 { cfg.socks5_port = p.to_u16() }
+            }
+            i += 1
+        } else if a == "--http-port" && i + 1 < args.len() {
+            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
+                if p > 0 && p <= 65535 { cfg.http_proxy_port = p.to_u16() }
+            }
+            i += 1
+        } else if a == "--control-port" && i + 1 < args.len() {
+            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
+                if p > 0 && p <= 65535 { cfg.control_port = p.to_u16() }
+            }
+            i += 1
+        }
+        i += 1
+    }
+
+    bloodvpn.daemon.run_daemon(cfg)
+}
+
+priv fn cmd_genkey() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let rnd = match try std.sys.Random.bytes(32) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodvpn: CSPRNG failed: ${err}")
+            return 1u8
+        },
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32 { raw[i] = rnd[i] }
+    // Clamp scalar per RFC 7748 / WireGuard spec
+    raw[0] = raw[0] & 248u8
+    raw[31] = (raw[31] & 127u8) | 64u8
+    let pub_raw = std.crypto.x25519_public(raw)
+    let priv_b64 = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    let pub_b64 = std.enc.base64_str(pub_raw, std.enc.Base64.Standard)
+    try {
+        std.sys.Stdio.write_out("PrivateKey = ${priv_b64}\nPublicKey  = ${pub_b64}\n")?
+    } catch { _ => () }
+    0u8
+}
+
+priv fn cmd_check_config(cfg: bloodvpn.config.VpnConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match bloodvpn.config.resolve_wg_config(cfg) {
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodvpn: invalid config: ${err}")
+            1u8
+        },
+        .Ok(wg) => {
+            let pub_k = match try bloodvpn_proto.wg_conf.derive_public_key_b64(wg.private_key) {
+                .Ok(p) => p,
+                .Err(e) => e.message(),
+            }
+            let out = "OK: valid WireGuard config\n"
+            out.push("  Interface:   ${wg.interface_name}\n")
+            out.push("  PublicKey:   ${pub_k}\n")
+            out.push("  Endpoint:    ${wg.peer.endpoint_host}:${wg.peer.endpoint_port}\n")
+            out.push("  MTU:         ${wg.mtu}\n")
+            out.push("  Addresses:   ${wg.addresses.len()}\n")
+            try { std.sys.Stdio.write_out(out)? } catch { _ => () }
+            0u8
+        },
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = "BloodVPN 0.1.0 — Pure-Blood WireGuard VPN Sidecar, Kill-Switch & SOCKS5/HTTP Proxy\n\n"
+    msg.push("USAGE:\n")
+    msg.push("  bloodvpn [OPTIONS]\n")
+    msg.push("  bloodvpn proxy-only [--socks5-port 1080] [--http-port 8888] [--control-port 8000]\n")
+    msg.push("  bloodvpn check-config [wg0.conf]\n")
+    msg.push("  bloodvpn genkey\n\n")
+    msg.push("ENVIRONMENT (Gluetun-compatible):\n")
+    msg.push("  WIREGUARD_CONF               Path to standard WireGuard .conf file\n")
+    msg.push("  WIREGUARD_PRIVATE_KEY        Base64 private key (if not using WIREGUARD_CONF)\n")
+    msg.push("  WIREGUARD_ADDRESSES          Interface CIDR(s), comma-separated\n")
+    msg.push("  WIREGUARD_PUBLIC_KEY         Peer public key\n")
+    msg.push("  VPN_ENDPOINT_IP / _PORT      WireGuard server endpoint\n")
+    msg.push("  FIREWALL_OUTBOUND_SUBNETS    Allowed LAN CIDRs (e.g. 192.168.88.0/24)\n")
+    msg.push("  FIREWALL_VPN_INPUT_PORTS     Static forwarded ports on wg0 (e.g. AirVPN)\n")
+    msg.push("  VPN_PORT_FORWARDING          off | static | natpmp (Proton VPN)\n")
+    msg.push("  TORRENT_SYNC_URL / _TYPE     Auto-sync forwarded port to BitBlood/Transmission/qBit\n")
+    msg.push("  SOCKS5_ENABLED / _PORT       Built-in RFC 1928/1929 SOCKS5 proxy (default :1080)\n")
+    msg.push("  HTTPPROXY / HTTP_PROXY_PORT  Built-in HTTP & HTTPS CONNECT proxy (default :8888)\n")
+    msg.push("  PROXY_USER / PROXY_PASSWORD  Optional constant-time auth for SOCKS5 & HTTP proxies\n")
+    msg.push("  CONTROL_PORT                 Gluetun-compatible Control API + Status UI (:8000)\n")
+    try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+}

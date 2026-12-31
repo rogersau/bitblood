@@ -1,0 +1,452 @@
+namespace bloodvpn.daemon_tests
+
+// End-to-end loopback tests for BloodVPN:
+//   1. Live SOCKS5 proxy (RFC 1928 + RFC 1929 auth, bad-auth rejection, full-duplex streaming & byte counters)
+//   2. Live HTTP CONNECT tunnel & plain HTTP forward proxy (407 auth enforcement, Proxy-Authorization stripping)
+//   3. Live RFC 6886 NAT-PMP UDP mapping exchange (Proton VPN style UDP+TCP lease)
+//   4. Live Control API (/health, /v1/publicip/ip, /v1/openvpn/portforwarded, /v1/status, /metrics, /)
+//   5. Live BitBlood / Transmission RPC port-sync (409 X-Transmission-Session-Id handshake + Basic Auth)
+
+test "E2E: live SOCKS5 proxy with RFC 1929 auth and bidirectional streaming" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let echo_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move echo_port_ch)
+        let socks_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move socks_port_ch)
+
+        let state = std.sync.Shared.new_mutex(bloodvpn.config.VpnRuntimeState { proxy_only: true })
+        defer std.sync.Shared.release_mutex(move state)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let echo_t = fork {
+                let echo_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+                let lopts = std.sys.ListenOptions { backlog: 16, reuse_addr: true, reuse_port: false }
+                if (try std.sys.Net.listen(echo_sa, lopts)) is .Ok(echo_l) {
+                    defer std.sys.Net.close_quiet(move echo_l)
+                    let ep = (try std.sys.Net.local_port(echo_l)).unwrap_or(0u16)
+                    let _ = echo_port_ch.try_send(ep)
+                    if (try std.sys.Net.accept(echo_l)) is .Ok(cfd) {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let b = std.bytes.Bytes.with_capacity(256)
+                        if (try std.sys.Net.recv_upto(cfd, mut b, 256)) is .Ok(n) {
+                            if n > 0 {
+                                let _ = try std.sys.Net.send(cfd, b.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move echo_t) }
+
+            let socks_t = fork {
+                let sh = state.share()
+                defer std.sync.Shared.release_mutex(move sh)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                if bloodvpn.proxy.bind_proxy_listener(0u16) is .Ok(socks_fd) {
+                    let sp = (try std.sys.Net.local_port(socks_fd)).unwrap_or(0u16)
+                    let _ = socks_port_ch.try_send(sp)
+                    let auth = bloodvpn.proxy.ProxyAuthConfig {
+                        username: "vpnuser",
+                        password: "vpnpass",
+                        bind_ipv4: .None,
+                    }
+                    bloodvpn.proxy.serve_proxy_loop(move socks_fd, true, auth, sh, st)
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move socks_t)
+            }
+
+            let echo_port = echo_port_ch.recv()?
+            let socks_port = socks_port_ch.recv()?
+            assert echo_port > 0u16 && socks_port > 0u16
+            std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
+
+            // 1. Connect with WRONG password -> must be rejected (status != 0)
+            let bad_c = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(socks_port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move bad_c)
+            std.sys.Net.send(bad_c, [5u8, 1u8, 2u8])?
+            let r1 = std.bytes.Bytes.with_capacity(16)
+            let _ = std.sys.Net.recv_upto(bad_c, mut r1, 2)?
+            assert r1.len() == 2 && r1.byte(0) == 5u8 && r1.byte(1) == 2u8
+            let bad_auth = std.bytes.Bytes.new()
+            bad_auth.push_byte(1u8)
+            bad_auth.push_byte(7u8)
+            bad_auth.push_bytes(std.bytes.of_str("vpnuser").view_of())
+            bad_auth.push_byte(5u8)
+            bad_auth.push_bytes(std.bytes.of_str("wrong").view_of())
+            std.sys.Net.send(bad_c, bad_auth.view_of())?
+            let r2 = std.bytes.Bytes.with_capacity(16)
+            let _ = std.sys.Net.recv_upto(bad_c, mut r2, 2)?
+            assert r2.len() == 2 && r2.byte(1) != 0u8
+
+            // 2. Connect with VALID password -> CONNECT to 127.0.0.1:echo_port -> echo payload!
+            let ok_c = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(socks_port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move ok_c)
+            std.sys.Net.send(ok_c, [5u8, 1u8, 2u8])?
+            let g1 = std.bytes.Bytes.with_capacity(16)
+            let _ = std.sys.Net.recv_upto(ok_c, mut g1, 2)?
+            assert g1.byte(1) == 2u8
+
+            let ok_auth = std.bytes.Bytes.new()
+            ok_auth.push_byte(1u8)
+            ok_auth.push_byte(7u8)
+            ok_auth.push_bytes(std.bytes.of_str("vpnuser").view_of())
+            ok_auth.push_byte(7u8)
+            ok_auth.push_bytes(std.bytes.of_str("vpnpass").view_of())
+            std.sys.Net.send(ok_c, ok_auth.view_of())?
+            let g2 = std.bytes.Bytes.with_capacity(16)
+            let _ = std.sys.Net.recv_upto(ok_c, mut g2, 2)?
+            assert g2.len() == 2 && g2.byte(1) == 0u8
+
+            let creq: [u8; 10] = [
+                5u8, 1u8, 0u8, 1u8,
+                127u8, 0u8, 0u8, 1u8,
+                (echo_port >> 8).to_u8(), (echo_port & 0xFFu16).to_u8(),
+            ]
+            std.sys.Net.send(ok_c, creq)?
+            let rep = std.bytes.Bytes.with_capacity(16)
+            let _ = std.sys.Net.recv_upto(ok_c, mut rep, 10)?
+            assert rep.len() == 10 && rep.byte(1) == 0u8
+
+            let payload = std.bytes.of_str("hello-bloodvpn-socks5")
+            std.sys.Net.send(ok_c, payload.view_of())?
+            let echoed = std.bytes.Bytes.with_capacity(64)
+            let _ = std.sys.Net.recv_upto(ok_c, mut echoed, 64)?
+            assert std.text.from_utf8_lossy(echoed.view_of()) == "hello-bloodvpn-socks5"
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+        }
+
+        let (tot, tx, rx) = std.sync.Shared.with_mutex(state) { st =>
+            (st.total_socks5_conns, st.proxy_tx_bytes, st.proxy_rx_bytes)
+        }
+        assert tot == 2
+        assert tx >= 21 && rx >= 21
+    }
+}
+
+test "E2E: live HTTP CONNECT and forward proxy with Basic auth and header stripping" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let up_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move up_port_ch)
+        let hp_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move hp_port_ch)
+
+        let state = std.sync.Shared.new_mutex(bloodvpn.config.VpnRuntimeState { proxy_only: true })
+        defer std.sync.Shared.release_mutex(move state)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let up_t = fork {
+                let up_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+                let lopts = std.sys.ListenOptions { backlog: 16, reuse_addr: true, reuse_port: false }
+                if (try std.sys.Net.listen(up_sa, lopts)) is .Ok(up_l) {
+                    defer std.sys.Net.close_quiet(move up_l)
+                    let up = (try std.sys.Net.local_port(up_l)).unwrap_or(0u16)
+                    let _ = up_port_ch.try_send(up)
+                    // Conn 1: raw tunnel echo
+                    if (try std.sys.Net.accept(up_l)) is .Ok(c1) {
+                        defer std.sys.Net.close_quiet(move c1)
+                        let b = std.bytes.Bytes.with_capacity(256)
+                        if (try std.sys.Net.recv_upto(c1, mut b, 256)) is .Ok(n) {
+                            if n > 0 { let _ = try std.sys.Net.send(c1, b.view_of()) }
+                        }
+                    }
+                    // Conn 2: plain HTTP forward inspection
+                    if (try std.sys.Net.accept(up_l)) is .Ok(c2) {
+                        defer std.sys.Net.close_quiet(move c2)
+                        let b = std.bytes.Bytes.with_capacity(1024)
+                        let _ = try std.sys.Net.recv_upto(c2, mut b, 1024)
+                        let got = std.text.from_utf8_lossy(b.view_of())
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: ${got.len()}\r\nConnection: close\r\n\r\n${got}"
+                        let rb = std.bytes.of_str(resp)
+                        let _ = try std.sys.Net.send(c2, rb.view_of())
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move up_t) }
+
+            let hp_t = fork {
+                let sh = state.share()
+                defer std.sync.Shared.release_mutex(move sh)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                if bloodvpn.proxy.bind_proxy_listener(0u16) is .Ok(hp_fd) {
+                    let hp = (try std.sys.Net.local_port(hp_fd)).unwrap_or(0u16)
+                    let _ = hp_port_ch.try_send(hp)
+                    let auth = bloodvpn.proxy.ProxyAuthConfig {
+                        username: "proxyu",
+                        password: "proxyp",
+                        bind_ipv4: .None,
+                    }
+                    bloodvpn.proxy.serve_proxy_loop(move hp_fd, false, auth, sh, st)
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move hp_t)
+            }
+
+            let up_port = up_port_ch.recv()?
+            let hp_port = hp_port_ch.recv()?
+            assert up_port > 0u16 && hp_port > 0u16
+            std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
+
+            // 1. Missing Proxy-Authorization -> 407 Proxy Authentication Required
+            let c_noauth = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(hp_port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move c_noauth)
+            let req0 = std.bytes.of_str("CONNECT 127.0.0.1:${up_port} HTTP/1.1\r\nHost: 127.0.0.1:${up_port}\r\n\r\n")
+            std.sys.Net.send(c_noauth, req0.view_of())?
+            let r0 = std.bytes.Bytes.with_capacity(256)
+            let _ = std.sys.Net.recv_upto(c_noauth, mut r0, 256)?
+            assert std.text.from_utf8_lossy(r0.view_of()).starts_with("HTTP/1.1 407")
+
+            // 2. Authorized CONNECT tunnel -> 200 Connection Established + raw echo
+            let auth_hdr = bloodvpn_proto.port_sync.build_basic_auth_header("proxyu", "proxyp")
+            let c_conn = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(hp_port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move c_conn)
+            let req1 = std.bytes.of_str("CONNECT 127.0.0.1:${up_port} HTTP/1.1\r\nHost: 127.0.0.1:${up_port}\r\nProxy-Authorization: ${auth_hdr}\r\n\r\n")
+            std.sys.Net.send(c_conn, req1.view_of())?
+            let r1 = std.bytes.Bytes.with_capacity(256)
+            let _ = std.sys.Net.recv_upto(c_conn, mut r1, 256)?
+            assert std.text.from_utf8_lossy(r1.view_of()).starts_with("HTTP/1.1 200")
+            let ping = std.bytes.of_str("tls-bytes-through-connect")
+            std.sys.Net.send(c_conn, ping.view_of())?
+            let r1b = std.bytes.Bytes.with_capacity(128)
+            let _ = std.sys.Net.recv_upto(c_conn, mut r1b, 128)?
+            assert std.text.from_utf8_lossy(r1b.view_of()) == "tls-bytes-through-connect"
+
+            // 3. Authorized plain HTTP forward -> verify Proxy-Authorization stripped upstream!
+            let c_fwd = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(hp_port),
+                .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+            )?
+            defer std.sys.Net.close_quiet(move c_fwd)
+            let req2 = std.bytes.of_str("GET http://127.0.0.1:${up_port}/check HTTP/1.1\r\nHost: 127.0.0.1:${up_port}\r\nProxy-Authorization: ${auth_hdr}\r\nX-Custom: ok\r\n\r\n")
+            std.sys.Net.send(c_fwd, req2.view_of())?
+            let r2 = std.bytes.Bytes.with_capacity(1024)
+            let _ = std.sys.Net.recv_upto(c_fwd, mut r2, 1024)?
+            let s2 = std.text.from_utf8_lossy(r2.view_of())
+            assert s2.contains("GET /check HTTP/1.1")
+            assert s2.contains("X-Custom: ok")
+            assert !s2.contains("Proxy-Authorization")
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+        }
+    }
+}
+
+test "E2E: live NAT-PMP UDP mapping exchange on loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gw_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move gw_port_ch)
+
+        scope {
+            let gw_t = fork {
+                let gw_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+                if (try std.sys.bind_udp(gw_sa)) is .Ok(gw_fd) {
+                    defer std.sys.Net.close_quiet(move gw_fd)
+                    let gp = (try std.sys.Net.local_port(gw_fd)).unwrap_or(0u16)
+                    let _ = gw_port_ch.try_send(gp)
+                    let buf = std.bytes.Bytes.with_capacity(64)
+                    for _ in 0..2 {
+                        buf.clear()
+                        if (try std.sys.Net.recv_from(gw_fd, mut buf, 64)) is .Ok(info) {
+                            if info.len >= 12 {
+                                let op = buf.byte(1)
+                                let resp: [u8; 16] = [
+                                    0u8, op | 0x80u8, 0u8, 0u8,
+                                    0u8, 0u8, 0u8, 42u8,
+                                    0xC8u8, 0xD5u8,
+                                    0xC8u8, 0xD5u8,
+                                    0u8, 0u8, 0u8, 60u8,
+                                ]
+                                let _ = try std.sys.Net.send_to(gw_fd, info.addr, resp)
+                            }
+                        }
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move gw_t) }
+
+            let gw_port = gw_port_ch.recv()?
+            assert gw_port > 0u16
+            let granted = match bloodvpn.portfwd.request_natpmp_mapping("127.0.0.1", gw_port, 60u32, 2000) {
+                .Ok(p) => p,
+                .Err(_) => 0u16,
+            }
+            assert granted == 51413u16
+        }
+    }
+}
+
+priv layer MockTransmissionRpc(
+    seen_port: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/transmission/rpc", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let sid_ok = if req.header("x-transmission-session-id") is .Some(v) {
+            v == "blood-test-sid-42"
+        } else {
+            false
+        }
+        if !sid_ok {
+            return http.Response.text(409u16, "Conflict")
+                .with_header("X-Transmission-Session-Id", "blood-test-sid-42")
+        }
+        let body_str = std.text.from_utf8_lossy(req.body_bytes())
+        if body_str.contains("\"peer-port\":51413") {
+            std.sync.Shared.with(seen_port) { a => a.store(51413, std.sync.Ordering.Relaxed) }
+        }
+        http.Response.text(200u16, "{\"result\":\"success\"}")
+            .with_header("Content-Type", "application/json")
+    }
+}
+
+test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let ctrl_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move ctrl_port_ch)
+        let rpc_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move rpc_port_ch)
+
+        let state = std.sync.Shared.new_mutex(bloodvpn.config.VpnRuntimeState {
+            tunnel_up: true,
+            firewall_active: true,
+            iface: "wg0",
+            tunnel_ip: "10.128.0.2",
+            endpoint: "203.0.113.10:1637",
+            public_ip: "198.51.100.77",
+            forwarded_port: 51413u16,
+            last_port_sync_ok: true,
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        let seen_port = std.sync.Shared.new_atomic(0)
+        defer std.sync.Shared.release_atomic(move seen_port)
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let ct = fork {
+                let sh = state.share()
+                defer std.sync.Shared.release_mutex(move sh)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let lopts = std.sys.ListenOptions { backlog: 16, reuse_addr: true, reuse_port: false }
+                if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), lopts)) is .Ok(ctrl_l) {
+                    defer std.sys.Net.close_quiet(move ctrl_l)
+                    let cp = (try std.sys.Net.local_port(ctrl_l)).unwrap_or(0u16)
+                    let _ = ctrl_port_ch.try_send(cp)
+                    let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(50), drain_ms: 200 }
+                    provide { bloodvpn.control.ControlApp(sh) } {
+                        try {
+                            http.serve_on(ctrl_l, opts) { _ms =>
+                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                    http.TickAction.Stop
+                                } else {
+                                    http.TickAction.Continue
+                                }
+                            }?
+                        } catch { _ => () }
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move ct)
+            }
+
+            let rt = fork {
+                let sp = seen_port.share()
+                defer std.sync.Shared.release_atomic(move sp)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let lopts = std.sys.ListenOptions { backlog: 16, reuse_addr: true, reuse_port: false }
+                if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), lopts)) is .Ok(rpc_l) {
+                    defer std.sys.Net.close_quiet(move rpc_l)
+                    let rp = (try std.sys.Net.local_port(rpc_l)).unwrap_or(0u16)
+                    let _ = rpc_port_ch.try_send(rp)
+                    let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(50), drain_ms: 200 }
+                    provide { MockTransmissionRpc(sp) } {
+                        try {
+                            http.serve_on(rpc_l, opts) { _ms =>
+                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                    http.TickAction.Stop
+                                } else {
+                                    http.TickAction.Continue
+                                }
+                            }?
+                        } catch { _ => () }
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move rt)
+            }
+
+            let ctrl_port = ctrl_port_ch.recv()?
+            let rpc_port = rpc_port_ch.recv()?
+            assert ctrl_port > 0u16 && rpc_port > 0u16
+            std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
+
+            let h = http.Client.get("http://127.0.0.1:${ctrl_port}/health", http.RequestOptions {})?
+            assert h.status == 200u16
+
+            let pub_r = http.Client.get("http://127.0.0.1:${ctrl_port}/v1/publicip/ip", http.RequestOptions {})?
+            assert std.text.from_utf8_lossy(pub_r.bytes()).contains("198.51.100.77")
+
+            let pf_r = http.Client.get("http://127.0.0.1:${ctrl_port}/v1/openvpn/portforwarded", http.RequestOptions {})?
+            assert std.text.from_utf8_lossy(pf_r.bytes()) == "{\"port\":51413}"
+
+            let met_r = http.Client.get("http://127.0.0.1:${ctrl_port}/metrics", http.RequestOptions {})?
+            let met_txt = std.text.from_utf8_lossy(met_r.bytes())
+            assert met_txt.contains("bloodvpn_up 1")
+            assert met_txt.contains("bloodvpn_forwarded_port 51413")
+
+            let sync_res = bloodvpn.portfwd.sync_port_transmission(
+                "http://127.0.0.1:${rpc_port}/transmission/rpc",
+                "admin",
+                "secret",
+                51413u16,
+                2000,
+            )
+            assert sync_res is .Ok(_)
+            let synced = std.sync.Shared.with(seen_port) { a => a.load(std.sync.Ordering.Relaxed) }
+            assert synced == 51413
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+        }
+    }
+}

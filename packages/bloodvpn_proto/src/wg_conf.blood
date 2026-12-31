@@ -1,0 +1,518 @@
+namespace bloodvpn_proto.wg_conf
+
+// Pure zero-I/O WireGuard `.conf` parser, validator, X25519 key derivation, and `wg show dump` parser.
+
+pub enum WgError {
+    EmptyConfig,
+    InvalidKey { field: str },
+    MissingField { field: str },
+    InvalidEndpoint { value: str },
+    InvalidCidr { value: str },
+    InvalidMtu { value: str },
+    InvalidKeepalive { value: str },
+    InvalidInterfaceName { value: str },
+}
+
+pub fn WgError.message(err: WgError) -> str {
+    match err {
+        WgError.EmptyConfig => "empty WireGuard configuration",
+        WgError.InvalidKey { field } => "invalid base64 32-byte WireGuard key in ${field}",
+        WgError.MissingField { field } => "missing required WireGuard field '${field}'",
+        WgError.InvalidEndpoint { value } => "invalid WireGuard endpoint '${value}'",
+        WgError.InvalidCidr { value } => "invalid CIDR address '${value}'",
+        WgError.InvalidMtu { value } => "invalid WireGuard MTU '${value}'",
+        WgError.InvalidKeepalive { value } => "invalid PersistentKeepalive '${value}'",
+        WgError.InvalidInterfaceName { value } => "invalid interface name '${value}'",
+    }
+}
+
+pub struct WgPeer {
+    pub public_key: str,
+    pub preshared_key: Option<str> = .None,
+    pub endpoint_host: str,
+    pub endpoint_port: u16,
+    pub allowed_ips: Vec<str> = ["0.0.0.0/0", "::/0"],
+    pub persistent_keepalive: u16 = 25u16,
+}
+
+pub struct WgConfig {
+    pub interface_name: str = "wg0",
+    pub private_key: str,
+    pub addresses: Vec<str>,
+    pub dns: Vec<str> = [],
+    pub mtu: u16 = 1280u16,
+    pub listen_port: Option<u16> = .None,
+    pub fwmark: u32 = 51820u32,
+    pub peer: WgPeer,
+}
+
+pub struct WgInterfaceStats {
+    pub public_key: str,
+    pub endpoint: str,
+    pub latest_handshake_s: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub persistent_keepalive: u16,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            out.push_byte(b + 32u8)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push(std.text.from_utf8_lossy([b]))
+        }
+    }
+    out
+}
+
+pub fn str_slice(s: str, from: u64, to: u64) -> str {
+    if from >= to || from >= s.len() {
+        return ""
+    }
+    let end = if to > s.len() { s.len() } else { to }
+    let v = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(v.view_of()[from..end])
+}
+
+pub fn validate_iface_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 15 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let ok = (b >= 0x61u8 && b <= 0x7Au8)
+            || (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2Du8
+            || b == 0x5Fu8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_base64_key32(b64: str, field: str) -> [u8; 32] fails { WgError } {
+    let trimmed = b64.trim()
+    let v = std.bytes.of_str(trimmed)
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec(v.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        _ => fail WgError.InvalidKey { field: field.clone() },
+    }
+    if raw.len() != 32 {
+        fail WgError.InvalidKey { field: field.clone() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+/// Derive the Base64 WireGuard public key from a Base64 private key using X25519.
+pub fn derive_public_key_b64(private_key_b64: str) -> str fails { WgError } {
+    let priv_bytes = validate_base64_key32(private_key_b64, "PrivateKey")?
+    let pub_bytes = std.crypto.x25519_public(priv_bytes)
+    std.enc.base64_str(pub_bytes, std.enc.Base64.Standard)
+}
+
+pub fn parse_u64_ascii(s: str) -> Option<u64> {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0 || n > 20 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = t.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 0x30u8).to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn parse_i64_ascii(s: str) -> Option<i64> {
+    let .Some(v) = parse_u64_ascii(s) else { return .None }
+    .Some(v.to_i64())
+}
+
+pub fn parse_ipv4_literal(s: str) -> Option<[u8; 4]> {
+    let parts = s.trim().split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0..4 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3 {
+            return .None
+        }
+        let .Some(v) = parse_u64_ascii(p) else { return .None }
+        if v > 255 {
+            return .None
+        }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+pub fn is_valid_ipv6_literal(s: str) -> bool {
+    let t = s.trim()
+    let n = t.len()
+    if n < 2 || n > 45 {
+        return false
+    }
+    let colons: u64 = 0
+    for i in 0..n {
+        let b = t.byte(i)
+        if b == 0x3Au8 {
+            colons += 1
+        } else {
+            let ok = (b >= 0x30u8 && b <= 0x39u8)
+                || (b >= 0x61u8 && b <= 0x66u8)
+                || (b >= 0x41u8 && b <= 0x46u8)
+                || b == 0x2Eu8
+            if !ok {
+                return false
+            }
+        }
+    }
+    colons >= 2 && colons <= 7
+}
+
+pub fn validate_cidr(cidr: str) -> bool {
+    let s = cidr.trim()
+    let parts = s.split("/")
+    if parts.len() != 2 {
+        return false
+    }
+    let ip_part = parts[0]
+    let .Some(prefix) = parse_u64_ascii(parts[1]) else {
+        return false
+    }
+    if parse_ipv4_literal(ip_part).is_some() {
+        return prefix <= 32
+    }
+    if is_valid_ipv6_literal(ip_part) {
+        return prefix <= 128
+    }
+    false
+}
+
+pub fn is_valid_host_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 253 {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 0x61u8 && b <= 0x7Au8)
+            || (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2Du8
+            || b == 0x2Eu8
+            || b == 0x3Au8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_endpoint(ep: str) -> (str, u16) fails { WgError } {
+    let s = ep.trim()
+    let n = s.len()
+    if n == 0 {
+        fail WgError.InvalidEndpoint { value: ep.clone() }
+    }
+    let host = ""
+    let port_str = ""
+    if s.byte(0) == 0x5Bu8 {
+        let close_idx: Option<u64> = .None
+        for i in 1..n {
+            if s.byte(i) == 0x5Du8 {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ci) = close_idx else {
+            fail WgError.InvalidEndpoint { value: ep.clone() }
+        }
+        if ci + 2 >= n || s.byte(ci + 1) != 0x3Au8 {
+            fail WgError.InvalidEndpoint { value: ep.clone() }
+        }
+        host = str_slice(s, 1, ci)
+        port_str = str_slice(s, ci + 2, n)
+        if !is_valid_ipv6_literal(host) {
+            fail WgError.InvalidEndpoint { value: ep.clone() }
+        }
+    } else {
+        let colon_idx: Option<u64> = .None
+        for i in 0..n {
+            if s.byte(i) == 0x3Au8 {
+                colon_idx = .Some(i)
+            }
+        }
+        let .Some(ci) = colon_idx else {
+            fail WgError.InvalidEndpoint { value: ep.clone() }
+        }
+        host = str_slice(s, 0, ci)
+        port_str = str_slice(s, ci + 1, n)
+        if !is_valid_host_token(host) {
+            fail WgError.InvalidEndpoint { value: ep.clone() }
+        }
+    }
+    let .Some(p) = parse_u64_ascii(port_str) else {
+        fail WgError.InvalidEndpoint { value: ep.clone() }
+    }
+    if p == 0 || p > 65535 {
+        fail WgError.InvalidEndpoint { value: ep.clone() }
+    }
+    (host, p.to_u16())
+}
+
+priv fn strip_comment(line: str) -> str {
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if b == 0x23u8 || b == 0x3Bu8 {
+            return str_slice(line, 0, i).trim()
+        }
+    }
+    line.trim()
+}
+
+/// Parse a standard WireGuard `.conf` file (`[Interface]` and `[Peer]` sections).
+pub fn parse_wg_conf(text: str) -> WgConfig fails { WgError } {
+    if text.trim().is_empty() {
+        fail WgError.EmptyConfig
+    }
+    let section = ""
+    let private_key = ""
+    let addresses: Vec<str> = []
+    let dns: Vec<str> = []
+    let mtu: u16 = 1280u16
+    let listen_port: Option<u16> = .None
+    let pub_key = ""
+    let psk: Option<str> = .None
+    let ep_host = ""
+    let ep_port: u16 = 0u16
+    let allowed_ips: Vec<str> = []
+    let keepalive: u16 = 25u16
+
+    let lines = text.split("\n")
+    for li in 0..lines.len() {
+        let line = strip_comment(lines[li])
+        let n = line.len()
+        if n == 0 {
+            continue
+        }
+        if line.byte(0) == 0x5Bu8 && line.byte(n - 1) == 0x5Du8 {
+            section = ascii_lower(str_slice(line, 1, n - 1).trim())
+            continue
+        }
+        let eq_opt: Option<u64> = .None
+        for i in 0..n {
+            if line.byte(i) == 0x3Du8 {
+                eq_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(eq) = eq_opt else { continue }
+        let k = ascii_lower(str_slice(line, 0, eq).trim())
+        let v = str_slice(line, eq + 1, n).trim()
+
+        if section == "interface" {
+            if k == "privatekey" {
+                private_key = v
+            } else if k == "address" {
+                let items = v.split(",")
+                for ii in 0..items.len() {
+                    let c = items[ii].trim()
+                    if !c.is_empty() {
+                        if !validate_cidr(c) {
+                            fail WgError.InvalidCidr { value: c }
+                        }
+                        addresses.push(c)
+                    }
+                }
+            } else if k == "dns" {
+                let items = v.split(",")
+                for ii in 0..items.len() {
+                    let d = items[ii].trim()
+                    if !d.is_empty() && (parse_ipv4_literal(d).is_some() || is_valid_ipv6_literal(d)) {
+                        dns.push(d)
+                    }
+                }
+            } else if k == "mtu" {
+                let .Some(m) = parse_u64_ascii(v) else {
+                    fail WgError.InvalidMtu { value: v }
+                }
+                if m < 576 || m > 9000 {
+                    fail WgError.InvalidMtu { value: v }
+                }
+                mtu = m.to_u16()
+            } else if k == "listenport" {
+                let .Some(lp) = parse_u64_ascii(v) else {
+                    fail WgError.InvalidEndpoint { value: v }
+                }
+                if lp > 0 && lp <= 65535 {
+                    listen_port = .Some(lp.to_u16())
+                }
+            }
+        } else if section == "peer" {
+            if k == "publickey" {
+                pub_key = v
+            } else if k == "presharedkey" {
+                if !v.is_empty() {
+                    let _ = validate_base64_key32(v, "PresharedKey")?
+                    psk = .Some(v)
+                }
+            } else if k == "endpoint" {
+                let (h, p) = parse_endpoint(v)?
+                ep_host = h
+                ep_port = p
+            } else if k == "allowedips" {
+                let items = v.split(",")
+                for ii in 0..items.len() {
+                    let c = items[ii].trim()
+                    if !c.is_empty() {
+                        if !validate_cidr(c) {
+                            fail WgError.InvalidCidr { value: c }
+                        }
+                        allowed_ips.push(c)
+                    }
+                }
+            } else if k == "persistentkeepalive" {
+                let .Some(ka) = parse_u64_ascii(v) else {
+                    fail WgError.InvalidKeepalive { value: v }
+                }
+                if ka > 65535 {
+                    fail WgError.InvalidKeepalive { value: v }
+                }
+                keepalive = ka.to_u16()
+            }
+        }
+    }
+
+    if private_key.is_empty() {
+        fail WgError.MissingField { field: "PrivateKey" }
+    }
+    let _ = validate_base64_key32(private_key, "PrivateKey")?
+    if addresses.len() == 0 {
+        fail WgError.MissingField { field: "Address" }
+    }
+    if pub_key.is_empty() {
+        fail WgError.MissingField { field: "PublicKey" }
+    }
+    let _ = validate_base64_key32(pub_key, "PublicKey")?
+    if ep_host.is_empty() || ep_port == 0u16 {
+        fail WgError.MissingField { field: "Endpoint" }
+    }
+    if allowed_ips.len() == 0 {
+        allowed_ips = ["0.0.0.0/0", "::/0"]
+    }
+
+    WgConfig {
+        interface_name: "wg0",
+        private_key,
+        addresses: move addresses,
+        dns: move dns,
+        mtu,
+        listen_port,
+        fwmark: 51820u32,
+        peer: WgPeer {
+            public_key: pub_key,
+            preshared_key: psk,
+            endpoint_host: ep_host,
+            endpoint_port: ep_port,
+            allowed_ips: move allowed_ips,
+            persistent_keepalive: keepalive,
+        },
+    }
+}
+
+/// Render a clean `wg setconf`-compatible file (strips `wg-quick`-only keys like Address/DNS/MTU).
+pub fn render_wg_setconf(cfg: WgConfig, resolved_endpoint_ip: str) -> str {
+    let out = "[Interface]\n"
+    out.push("PrivateKey = ${cfg.private_key}\n")
+    if cfg.listen_port is .Some(lp) {
+        out.push("ListenPort = ${lp}\n")
+    }
+    if cfg.fwmark > 0u32 {
+        out.push("FwMark = ${cfg.fwmark}\n")
+    }
+    out.push("\n[Peer]\n")
+    out.push("PublicKey = ${cfg.peer.public_key}\n")
+    if cfg.peer.preshared_key is .Some(psk) {
+        out.push("PresharedKey = ${psk}\n")
+    }
+    let ep_formatted = if is_valid_ipv6_literal(resolved_endpoint_ip) {
+        "[${resolved_endpoint_ip}]:${cfg.peer.endpoint_port}"
+    } else {
+        "${resolved_endpoint_ip}:${cfg.peer.endpoint_port}"
+    }
+    out.push("Endpoint = ${ep_formatted}\n")
+    out.push("AllowedIPs = ")
+    for i in 0..cfg.peer.allowed_ips.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(cfg.peer.allowed_ips[i])
+    }
+    out.push("\n")
+    if cfg.peer.persistent_keepalive > 0u16 {
+        out.push("PersistentKeepalive = ${cfg.peer.persistent_keepalive}\n")
+    }
+    out
+}
+
+/// Extract the first IPv4 address (without prefix length) from `WgConfig.addresses`.
+pub fn first_ipv4_address(cfg: WgConfig) -> Option<str> {
+    for i in 0..cfg.addresses.len() {
+        let parts = cfg.addresses[i].split("/")
+        if parts.len() == 2 && parse_ipv4_literal(parts[0]).is_some() {
+            return .Some(parts[0].clone())
+        }
+    }
+    .None
+}
+
+/// Parse `wg show <iface> dump` output to extract peer stats (line 2+).
+pub fn parse_wg_dump(dump: str) -> Option<WgInterfaceStats> {
+    let lines = dump.split("\n")
+    if lines.len() < 2 {
+        return .None
+    }
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() >= 8 {
+            let hs = parse_i64_ascii(cols[4]) ?? 0
+            let rx = parse_u64_ascii(cols[5]) ?? 0
+            let tx = parse_u64_ascii(cols[6]) ?? 0
+            let ka = (parse_u64_ascii(cols[7]) ?? 0).to_u16()
+            return .Some(WgInterfaceStats {
+                public_key: cols[0].clone(),
+                endpoint: cols[2].clone(),
+                latest_handshake_s: hs,
+                rx_bytes: rx,
+                tx_bytes: tx,
+                persistent_keepalive: ka,
+            })
+        }
+    }
+    .None
+}

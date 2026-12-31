@@ -1,0 +1,10 @@
+Package {
+    name: "bloodvpn"
+    version: "0.1.0"
+    entry: "bloodvpn.main"
+    deps: [
+        Dep { name: "bloodvpn_proto" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

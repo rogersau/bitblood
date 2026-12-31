@@ -1,0 +1,364 @@
+namespace bloodvpn.daemon
+
+// BloodVPN orchestrator:
+//   1. Atomic fail-closed nftables kill-switch
+//   2. Kernel WireGuard tunnel bring-up + handshake monitor
+//   3. Pure-Blood concurrent SOCKS5 (:1080) & HTTP/HTTPS CONNECT (:8888) proxy servers
+//   4. Static / RFC 6886 NAT-PMP port forwarding + BitBlood/Transmission/qBittorrent RPC sync
+//   5. Gluetun-compatible Control API + Prometheus /metrics + Status UI (:8000)
+//   6. Graceful SIGINT/SIGTERM signal handler with clean firewall & interface teardown
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+pub fn run_daemon(cfg: bloodvpn.config.VpnConfig) -> u8
+needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    let now0 = bloodvpn.config.now_unix_secs()
+    let init_state = bloodvpn.config.VpnRuntimeState {
+        proxy_only: cfg.proxy_only,
+        iface: cfg.wg_iface.clone(),
+        socks5_enabled: cfg.socks5_enabled,
+        socks5_port: cfg.socks5_port,
+        http_proxy_enabled: cfg.http_proxy_enabled,
+        http_proxy_port: cfg.http_proxy_port,
+        started_at_s: now0,
+    }
+
+    let wg_opt: Option<bloodvpn_proto.wg_conf.WgConfig> = .None
+    let resolved_ep_ip = ""
+    let vpn_bind_ip: Option<[u8; 4]> = .None
+    let local_svc_ports: Vec<u16> = []
+    if cfg.socks5_enabled { local_svc_ports.push(cfg.socks5_port) }
+    if cfg.http_proxy_enabled { local_svc_ports.push(cfg.http_proxy_port) }
+    if cfg.control_enabled { local_svc_ports.push(cfg.control_port) }
+
+    if !cfg.proxy_only {
+        // 1. Parse & validate WireGuard config
+        let wg_cfg = match bloodvpn.config.resolve_wg_config(cfg) {
+            .Ok(w) => move w,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodvpn: config error: ${err}")
+                return 1u8
+            },
+        }
+        let ep_ip = match bloodvpn.wg.resolve_endpoint_ip(wg_cfg.peer.endpoint_host) {
+            .Ok(ip) => ip,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodvpn: ${err}")
+                return 1u8
+            },
+        }
+        resolved_ep_ip = ep_ip.clone()
+        init_state.endpoint = "${ep_ip}:${wg_cfg.peer.endpoint_port}"
+        if bloodvpn_proto.wg_conf.first_ipv4_address(wg_cfg) is .Some(tip) {
+            init_state.tunnel_ip = tip.clone()
+            if cfg.proxy_bind_vpn_ip {
+                vpn_bind_ip = bloodvpn_proto.wg_conf.parse_ipv4_literal(tip)
+            }
+        }
+
+        // 2. Install fail-closed nftables kill-switch BEFORE bringing traffic up!
+        if cfg.firewall_enabled {
+            let plan = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+                iface: wg_cfg.interface_name.clone(),
+                endpoint_ip: resolved_ep_ip.clone(),
+                endpoint_port: wg_cfg.peer.endpoint_port,
+                lan_subnets: cfg.lan_subnets.clone(),
+                vpn_input_ports: cfg.vpn_input_ports.clone(),
+                local_service_ports: local_svc_ports.clone(),
+                fwmark: wg_cfg.fwmark,
+            }
+            match bloodvpn.firewall.apply_kill_switch(plan) {
+                .Ok(_) => {
+                    init_state.firewall_active = true
+                    std.sys.Stdio.eprintln("bloodvpn: nftables kill-switch active (endpoint ${resolved_ep_ip}:${wg_cfg.peer.endpoint_port})")
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: ${err}")
+                    return 1u8
+                },
+            }
+        }
+
+        // 3. Bring up kernel WireGuard interface + policy routing
+        match bloodvpn.wg.bring_up(wg_cfg, resolved_ep_ip, cfg.lan_subnets) {
+            .Ok(_) => {
+                init_state.tunnel_up = true
+                std.sys.Stdio.eprintln("bloodvpn: WireGuard interface ${wg_cfg.interface_name} is UP")
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodvpn: WireGuard bring-up failed: ${err}")
+                if cfg.firewall_enabled {
+                    bloodvpn.firewall.teardown_kill_switch()
+                }
+                return 1u8
+            },
+        }
+        wg_opt = .Some(move wg_cfg)
+    } else {
+        std.sys.Stdio.eprintln("bloodvpn: starting in proxy-only mode (no WireGuard/nftables)")
+    }
+
+    let shared_state = std.sync.Shared.new_mutex(move init_state)
+    defer std.sync.Shared.release_mutex(move shared_state)
+    let stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    scope {
+        // Task 0: Signal watcher (SIGINT/SIGTERM)
+        let sig_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let w_opt: Option<std.sys.SignalWatcher> = try {
+                .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+            } catch {
+                _ => .None,
+            }
+            if move w_opt is .Some(w) {
+                defer { try { std.sys.Signals.close(move w)? } catch { _ => () } }
+                while !stop_requested(st) {
+                    let s_opt: Option<std.sys.Signal> = try {
+                        std.sys.Signals.wait(w, .Some(500000000))?
+                    } catch {
+                        _ => .None,
+                    }
+                    if s_opt.is_some() {
+                        std.sys.Stdio.eprintln("bloodvpn: shutdown signal received, tearing down...")
+                        std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        break
+                    }
+                }
+            }
+        }
+        defer { let _ = std.tasks.Task.join(move sig_task) }
+
+        // Task 1: SOCKS5 proxy
+        let socks_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let sh = shared_state.share()
+            defer std.sync.Shared.release_mutex(move sh)
+            if cfg.socks5_enabled {
+                match bloodvpn.proxy.bind_proxy_listener(cfg.socks5_port) {
+                    .Ok(lfd) => {
+                        std.sys.Stdio.eprintln("bloodvpn: SOCKS5 proxy listening on 0.0.0.0:${cfg.socks5_port}")
+                        let auth = bloodvpn.proxy.ProxyAuthConfig {
+                            username: cfg.proxy_user.clone(),
+                            password: cfg.proxy_password.clone(),
+                            bind_ipv4: vpn_bind_ip,
+                        }
+                        bloodvpn.proxy.serve_proxy_loop(move lfd, true, auth, sh, st)
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bloodvpn: SOCKS5 bind failed: ${err}")
+                        std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                    },
+                }
+            }
+        }
+        defer { let _ = std.tasks.Task.join(move socks_task) }
+
+        // Task 2: HTTP / HTTPS CONNECT proxy
+        let http_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let sh = shared_state.share()
+            defer std.sync.Shared.release_mutex(move sh)
+            if cfg.http_proxy_enabled {
+                match bloodvpn.proxy.bind_proxy_listener(cfg.http_proxy_port) {
+                    .Ok(lfd) => {
+                        std.sys.Stdio.eprintln("bloodvpn: HTTP/CONNECT proxy listening on 0.0.0.0:${cfg.http_proxy_port}")
+                        let auth = bloodvpn.proxy.ProxyAuthConfig {
+                            username: cfg.proxy_user.clone(),
+                            password: cfg.proxy_password.clone(),
+                            bind_ipv4: vpn_bind_ip,
+                        }
+                        bloodvpn.proxy.serve_proxy_loop(move lfd, false, auth, sh, st)
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bloodvpn: HTTP proxy bind failed: ${err}")
+                        std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                    },
+                }
+            }
+        }
+        defer { let _ = std.tasks.Task.join(move http_task) }
+
+        // Task 3: Control API / Health / Prometheus / Dashboard
+        let ctrl_task = fork {
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let sh = shared_state.share()
+            defer std.sync.Shared.release_mutex(move sh)
+            if cfg.control_enabled {
+                let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), cfg.control_port)
+                let lopts = std.sys.ListenOptions { backlog: 64, reuse_addr: true, reuse_port: false }
+                match try std.sys.Net.listen(sa, lopts) {
+                    .Ok(lfd) => {
+                        defer std.sys.Net.close_quiet(move lfd)
+                        std.sys.Stdio.eprintln("bloodvpn: Control API & Dashboard listening on 0.0.0.0:${cfg.control_port}")
+                        let opts = http.ServeOptions {
+                            addr: http.ANY_ADDR,
+                            tick_ms: .Some(500),
+                            drain_ms: 1000,
+                        }
+                        provide { bloodvpn.control.ControlApp(sh) } {
+                            try {
+                                http.serve_on(lfd, opts) { _ms =>
+                                    if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
+                                }?
+                            } catch {
+                                _ => (),
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bloodvpn: Control API bind failed: ${err}")
+                        std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                    },
+                }
+            }
+        }
+        defer { let _ = std.tasks.Task.join(move ctrl_task) }
+
+        // Main loop: WireGuard stats monitor, public IP check, static / NAT-PMP port forwarding & RPC sync.
+        let last_ip_check_s: i64 = 0
+        let last_natpmp_s: i64 = 0
+        let active_fwd_port: u16 = 0u16
+        let static_synced = false
+
+        while !stop_requested(stop) {
+            let now = bloodvpn.config.now_unix_secs()
+
+            // A. Poll WireGuard handshake + byte counters
+            if !cfg.proxy_only {
+                if bloodvpn.wg.poll_stats(cfg.wg_iface) is .Some(stats) {
+                    std.sync.Shared.with_mutex(shared_state) { mut s =>
+                        s.latest_handshake_s = stats.latest_handshake_s
+                        s.wg_rx_bytes = stats.rx_bytes
+                        s.wg_tx_bytes = stats.tx_bytes
+                        s.tunnel_up = true
+                    }
+                }
+            }
+
+            // B. Public IP check every 120s (or on first pass)
+            if !cfg.proxy_only && (last_ip_check_s == 0 || (now - last_ip_check_s) >= 120) {
+                last_ip_check_s = now
+                if bloodvpn.portfwd.fetch_public_ip(cfg.public_ip_check_url, 5000) is .Some(ip) {
+                    std.sync.Shared.with_mutex(shared_state) { mut s =>
+                        s.public_ip = ip.clone()
+                    }
+                    std.sys.Stdio.eprintln("bloodvpn: verified VPN public IP ${ip}")
+                }
+            }
+
+            // C. Port forwarding (Static or RFC 6886 NAT-PMP 45s lease renewal)
+            match cfg.port_forward_mode {
+                bloodvpn.config.PortForwardMode.Off => (),
+                bloodvpn.config.PortForwardMode.Static => {
+                    if !static_synced && cfg.vpn_input_ports.len() > 0 {
+                        let sp = cfg.vpn_input_ports[0]
+                        active_fwd_port = sp
+                        bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, sp)
+                        let sync_res = provide {
+                            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                        } {
+                            bloodvpn.portfwd.sync_port_to_torrent_client(cfg, sp)
+                        }
+                        let (sync_ok, sync_err) = match sync_res {
+                            .Ok(_) => (true, ""),
+                            .Err(e) => (false, e.clone()),
+                        }
+                        std.sync.Shared.with_mutex(shared_state) { mut s =>
+                            s.forwarded_port = sp
+                            s.last_port_sync_ok = sync_ok
+                            s.last_port_sync_err = sync_err.clone()
+                        }
+                        if sync_ok {
+                            static_synced = true
+                            std.sys.Stdio.eprintln("bloodvpn: static forwarded port ${sp} synced")
+                        }
+                    }
+                },
+                bloodvpn.config.PortForwardMode.NatPmp => {
+                    if !cfg.proxy_only && (last_natpmp_s == 0 || (now - last_natpmp_s) >= 45) {
+                        last_natpmp_s = now
+                        match bloodvpn.portfwd.request_natpmp_mapping(
+                            cfg.natpmp_gateway,
+                            bloodvpn_proto.natpmp.NATPMP_PORT,
+                            60u32,
+                            4000,
+                        ) {
+                            .Ok(new_port) => {
+                                if new_port != active_fwd_port {
+                                    active_fwd_port = new_port
+                                    bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, new_port)
+                                    // Dynamically update nftables firewall to open the new forwarded port on wg0!
+                                    if cfg.firewall_enabled {
+                                        if wg_opt is .Some(wg_cfg) {
+                                            let ports = cfg.vpn_input_ports.clone()
+                                            if !ports.contains(new_port) {
+                                                ports.push(new_port)
+                                            }
+                                            let plan = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+                                                iface: wg_cfg.interface_name.clone(),
+                                                endpoint_ip: resolved_ep_ip.clone(),
+                                                endpoint_port: wg_cfg.peer.endpoint_port,
+                                                lan_subnets: cfg.lan_subnets.clone(),
+                                                vpn_input_ports: move ports,
+                                                local_service_ports: local_svc_ports.clone(),
+                                                fwmark: wg_cfg.fwmark,
+                                            }
+                                            let _ = bloodvpn.firewall.apply_kill_switch(plan)
+                                        }
+                                    }
+                                    let sync_res = provide {
+                                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                                    } {
+                                        bloodvpn.portfwd.sync_port_to_torrent_client(cfg, new_port)
+                                    }
+                                    let (sync_ok, sync_err) = match sync_res {
+                                        .Ok(_) => (true, ""),
+                                        .Err(e) => (false, e.clone()),
+                                    }
+                                    std.sync.Shared.with_mutex(shared_state) { mut s =>
+                                        s.forwarded_port = new_port
+                                        s.last_port_sync_ok = sync_ok
+                                        s.last_port_sync_err = sync_err.clone()
+                                    }
+                                    std.sys.Stdio.eprintln("bloodvpn: NAT-PMP forwarded port updated -> ${new_port}")
+                                }
+                            },
+                            .Err(err) => {
+                                std.sync.Shared.with_mutex(shared_state) { mut s =>
+                                    s.last_error = err.clone()
+                                }
+                                std.sys.Stdio.eprintln("bloodvpn: NAT-PMP renewal warning: ${err}")
+                            },
+                        }
+                    }
+                },
+            }
+
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+        }
+    }
+
+    cleanup_tunnel(wg_opt, cfg.firewall_enabled)
+    std.sys.Stdio.eprintln("bloodvpn: shutdown complete")
+    0u8
+}
+
+priv fn cleanup_tunnel(
+    wg_opt: Option<bloodvpn_proto.wg_conf.WgConfig>,
+    firewall_enabled: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if wg_opt is .Some(wg) {
+        bloodvpn.wg.teardown(wg.interface_name, wg.fwmark)
+    }
+    if firewall_enabled {
+        bloodvpn.firewall.teardown_kill_switch()
+    }
+}

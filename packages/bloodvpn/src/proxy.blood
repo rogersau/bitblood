@@ -1,0 +1,469 @@
+namespace bloodvpn.proxy
+
+// Pure-Blood concurrent SOCKS5 (RFC 1928/1929) and HTTP/HTTPS CONNECT proxy servers.
+// Supports optional constant-time auth and strict source-IP binding to the WireGuard tunnel interface.
+
+pub const RELAY_BUF_SIZE: u64 = 65536
+pub const CONNECT_TIMEOUT_SECS: i64 = 15
+
+pub struct ProxyAuthConfig {
+    pub username: str = "",
+    pub password: str = "",
+    pub bind_ipv4: Option<[u8; 4]> = .None,
+}
+
+pub fn ProxyAuthConfig.is_auth_required(cfg: ProxyAuthConfig) -> bool {
+    !cfg.username.is_empty() || !cfg.password.is_empty()
+}
+
+/// Dial an upstream TCP target, optionally binding the outbound socket strictly to `bind_ipv4`
+/// (fail-closed VPN source-IP binding so proxy traffic cannot leak outside `wg0`).
+pub fn dial_upstream(
+    host: str,
+    port: u16,
+    bind_ipv4: Option<[u8; 4]>,
+) -> Result<std.os.Fd, str>
+needs { std.sys.Net, std.sys.Dns } {
+    let target_addr: std.sys.SocketAddr = if bloodvpn_proto.wg_conf.parse_ipv4_literal(host) is .Some(octs) {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), port)
+    } else {
+        let addrs_res = try std.sys.Dns.resolve(host)
+        let addrs = match addrs_res {
+            .Ok(a) => a,
+            .Err(err) => return .Err("DNS failed for '${host}': ${err}"),
+        }
+        let chosen: Option<std.sys.SocketAddr> = .None
+        for i in 0..addrs.len() {
+            if bloodvpn_proto.wg_conf.parse_ipv4_literal(addrs[i]) is .Some(octs) {
+                chosen = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), port))
+                break
+            }
+        }
+        if chosen.is_none() && bind_ipv4.is_none() && addrs.len() > 0 {
+            if (try std.sys.IpAddr.parse(addrs[0])).ok() is .Some(ip_parsed) {
+                match ip_parsed {
+                    std.sys.IpAddr.V6(ip6) => {
+                        chosen = .Some(std.sys.SocketAddr.V6 { ip: ip6, port, scope_id: 0u32 })
+                    },
+                    std.sys.IpAddr.V4(ip4) => {
+                        chosen = .Some(std.sys.SocketAddr.v4(ip4, port))
+                    },
+                }
+            }
+        }
+        match chosen {
+            .Some(sa) => sa,
+            .None => return .Err("no usable address resolved for '${host}'"),
+        }
+    }
+
+    if bind_ipv4 is .Some(bip) {
+        let fd_res = try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)
+        let fd = match fd_res {
+            .Ok(f) => f,
+            .Err(err) => return .Err("socket() failed: ${err}"),
+        }
+        let local_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bip), 0u16)
+        if (try std.sys.Net.bind(fd, local_sa)) is .Err(err) {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("bind to VPN IP failed: ${err}")
+        }
+        if (try std.sys.Net.connect_fd(fd, target_addr)) is .Err(err) {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("connect to ${host}:${port} failed: ${err}")
+        }
+        return .Ok(move fd)
+    }
+
+    let ts = std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 }
+    match try std.sys.Net.connect(target_addr, .Some(ts)) {
+        .Ok(fd) => .Ok(move fd),
+        .Err(err) => .Err("connect to ${host}:${port} failed: ${err}"),
+    }
+}
+
+/// Full-duplex concurrent relay between `client_fd` and `upstream_fd`, returning `(tx_bytes, rx_bytes)`.
+pub fn relay_bidirectional(
+    client_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    initial_upstream_bytes: [u8],
+) -> (u64, u64)
+needs { std.sys.Net, std.tasks.Tasks } {
+    let tx_total: u64 = 0
+    if initial_upstream_bytes.len > 0 {
+        if (try std.sys.Net.send(upstream_fd, initial_upstream_bytes)) is .Ok(_) {
+            tx_total += initial_upstream_bytes.len
+        } else {
+            return (0, 0)
+        }
+    }
+
+    let rx_total: u64 = 0
+    scope {
+        // Upstream -> Client pump
+        let u2c = fork {
+            let buf = std.bytes.Bytes.with_capacity(RELAY_BUF_SIZE)
+            let count: u64 = 0
+            while true {
+                buf.clear()
+                let n_res = try std.sys.Net.recv_upto(upstream_fd, mut buf, RELAY_BUF_SIZE)
+                let n = match n_res {
+                    .Ok(k) => k,
+                    .Err(_) => break,
+                }
+                if n == 0 {
+                    break
+                }
+                if (try std.sys.Net.send(client_fd, buf.view_of())) is .Err(_) {
+                    break
+                }
+                count += n
+            }
+            let _ = try std.sys.Net.shutdown_write(client_fd)
+            count
+        }
+
+        // Client -> Upstream pump on current task
+        let cbuf = std.bytes.Bytes.with_capacity(RELAY_BUF_SIZE)
+        while true {
+            cbuf.clear()
+            let n_res = try std.sys.Net.recv_upto(client_fd, mut cbuf, RELAY_BUF_SIZE)
+            let n = match n_res {
+                .Ok(k) => k,
+                .Err(_) => break,
+            }
+            if n == 0 {
+                break
+            }
+            if (try std.sys.Net.send(upstream_fd, cbuf.view_of())) is .Err(_) {
+                break
+            }
+            tx_total += n
+        }
+        let _ = try std.sys.Net.shutdown_write(upstream_fd)
+
+        rx_total = match u2c.join() {
+            .Ok(v) => v,
+            .Err(_) => 0,
+        }
+    }
+    (tx_total, rx_total)
+}
+
+/// Handle a single SOCKS5 client connection (RFC 1928 + RFC 1929).
+pub fn handle_socks5_conn(
+    move client_fd: std.os.Fd,
+    auth: ProxyAuthConfig,
+    state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
+) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.active_socks5_conns += 1
+        st.total_socks5_conns += 1
+    }
+    defer std.sync.Shared.with_mutex(state) { mut st =>
+        if st.active_socks5_conns > 0 { st.active_socks5_conns -= 1 }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    // 1. Read greeting
+    let methods: Vec<u8> = []
+    let greeting_done = false
+    while !greeting_done && buf.len() < 512 {
+        let tmp = std.bytes.Bytes.with_capacity(256)
+        let n = match try std.sys.Net.recv_upto(client_fd, mut tmp, 256) {
+            .Ok(k) => k,
+            .Err(_) => return,
+        }
+        if n == 0 { return }
+        buf.push_bytes(tmp.view_of())
+        match try bloodvpn_proto.socks5.parse_greeting(buf.view_of()) {
+            .Ok(.Some((m, consumed))) => {
+                methods = move m
+                let rem = buf.view_range(consumed, buf.len()).to_vec()
+                buf.clear()
+                buf.push_bytes(rem.view_of())
+                greeting_done = true
+            },
+            .Ok(.None) => (),
+            .Err(_) => return,
+        }
+    }
+    if !greeting_done { return }
+
+    let require_auth = auth.is_auth_required()
+    let chosen = bloodvpn_proto.socks5.select_auth_method(methods.view_of(), require_auth)
+    let sel = bloodvpn_proto.socks5.encode_method_select(chosen)
+    if (try std.sys.Net.send(client_fd, sel)) is .Err(_) { return }
+    if chosen == bloodvpn_proto.socks5.AUTH_NO_ACCEPTABLE { return }
+
+    // 2. Optional RFC 1929 username/password subnegotiation
+    if chosen == bloodvpn_proto.socks5.AUTH_USERPASS {
+        let authed = false
+        while !authed && buf.len() < 1024 {
+            match try bloodvpn_proto.socks5.parse_userpass_auth(buf.view_of()) {
+                .Ok(.Some(creds)) => {
+                    let ok = bloodvpn_proto.socks5.verify_credentials_ct(
+                        creds.username,
+                        creds.password,
+                        auth.username,
+                        auth.password,
+                    )
+                    let arep = bloodvpn_proto.socks5.encode_auth_reply(ok)
+                    let _ = try std.sys.Net.send(client_fd, arep)
+                    if !ok { return }
+                    let rem = buf.view_range(creds.consumed, buf.len()).to_vec()
+                    buf.clear()
+                    buf.push_bytes(rem.view_of())
+                    authed = true
+                },
+                .Ok(.None) => {
+                    let tmp = std.bytes.Bytes.with_capacity(256)
+                    let n = match try std.sys.Net.recv_upto(client_fd, mut tmp, 256) {
+                        .Ok(k) => k,
+                        .Err(_) => return,
+                    }
+                    if n == 0 { return }
+                    buf.push_bytes(tmp.view_of())
+                },
+                .Err(_) => return,
+            }
+        }
+        if !authed { return }
+    }
+
+    // 3. Parse CONNECT request
+    let req_opt: Option<bloodvpn_proto.socks5.Socks5Request> = .None
+    while req_opt.is_none() && buf.len() < 1024 {
+        match try bloodvpn_proto.socks5.parse_request(buf.view_of()) {
+            .Ok(.Some(r)) => {
+                let rem = buf.view_range(r.consumed, buf.len()).to_vec()
+                buf.clear()
+                buf.push_bytes(rem.view_of())
+                req_opt = .Some(move r)
+            },
+            .Ok(.None) => {
+                let tmp = std.bytes.Bytes.with_capacity(256)
+                let n = match try std.sys.Net.recv_upto(client_fd, mut tmp, 256) {
+                    .Ok(k) => k,
+                    .Err(_) => return,
+                }
+                if n == 0 { return }
+                buf.push_bytes(tmp.view_of())
+            },
+            .Err(_) => {
+                let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_ATYP_NOT_SUPPORTED, [0u8; 4], 0u16)
+                let _ = try std.sys.Net.send(client_fd, rep)
+                return
+            },
+        }
+    }
+    let .Some(req) = req_opt else { return }
+    if req.cmd != bloodvpn_proto.socks5.CMD_CONNECT {
+        let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_CMD_NOT_SUPPORTED, [0u8; 4], 0u16)
+        let _ = try std.sys.Net.send(client_fd, rep)
+        return
+    }
+
+    let (dst_host, dst_port): (str, u16) = match req.target {
+        bloodvpn_proto.socks5.Socks5Target.Ipv4 { ip, port } => {
+            ("${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}", port)
+        },
+        bloodvpn_proto.socks5.Socks5Target.Domain { host, port } => (host, port),
+        bloodvpn_proto.socks5.Socks5Target.Ipv6 { ip, port } => {
+            let ip6 = std.sys.Ipv6Addr.from_octets(ip)
+            (std.sys.IpAddr.V6(ip6).text(), port)
+        },
+    }
+
+    // 4. Dial upstream (optionally bound to VPN interface IP)
+    let up_res = dial_upstream(dst_host, dst_port, auth.bind_ipv4)
+    let upstream_fd = match up_res {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_HOST_UNREACHABLE, [0u8; 4], 0u16)
+            let _ = try std.sys.Net.send(client_fd, rep)
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    let ok_rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_SUCCEEDED, [0u8; 4], 0u16)
+    if (try std.sys.Net.send(client_fd, ok_rep)) is .Err(_) { return }
+
+    // 5. Bidirectional streaming relay
+    let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, buf.view_of())
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.proxy_tx_bytes += tx
+        st.proxy_rx_bytes += rx
+    }
+}
+
+/// Handle a single HTTP/HTTPS `CONNECT` proxy connection.
+pub fn handle_http_proxy_conn(
+    move client_fd: std.os.Fd,
+    auth: ProxyAuthConfig,
+    state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
+) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.active_http_conns += 1
+        st.total_http_conns += 1
+    }
+    defer std.sync.Shared.with_mutex(state) { mut st =>
+        if st.active_http_conns > 0 { st.active_http_conns -= 1 }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let parsed_opt: Option<bloodvpn_proto.http_proxy.ParsedProxyRequest> = .None
+    while parsed_opt.is_none() {
+        let tmp = std.bytes.Bytes.with_capacity(2048)
+        let n = match try std.sys.Net.recv_upto(client_fd, mut tmp, 2048) {
+            .Ok(k) => k,
+            .Err(_) => return,
+        }
+        if n == 0 { return }
+        buf.push_bytes(tmp.view_of())
+        match try bloodvpn_proto.http_proxy.parse_proxy_request(buf.view_of()) {
+            .Ok(.Some(req)) => {
+                parsed_opt = .Some(move req)
+            },
+            .Ok(.None) => (),
+            .Err(_) => {
+                let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_BAD_REQUEST)
+                let _ = try std.sys.Net.send(client_fd, r.view_of())
+                return
+            },
+        }
+    }
+    let .Some(req) = parsed_opt else { return }
+
+    // Enforce constant-time Proxy-Authorization if configured.
+    if auth.is_auth_required() {
+        if !bloodvpn_proto.http_proxy.verify_proxy_basic_auth(req.proxy_auth, auth.username, auth.password) {
+            let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_PROXY_AUTH_REQUIRED)
+            let _ = try std.sys.Net.send(client_fd, r.view_of())
+            return
+        }
+    }
+
+    let up_res = dial_upstream(req.host, req.port, auth.bind_ipv4)
+    let upstream_fd = match up_res {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_BAD_GATEWAY)
+            let _ = try std.sys.Net.send(client_fd, r.view_of())
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    let trailing = if req.body_offset < buf.len() {
+        buf.view_range(req.body_offset, buf.len()).to_vec()
+    } else {
+        []
+    }
+
+    match req.mode {
+        bloodvpn_proto.http_proxy.ProxyMode.Connect => {
+            let ok = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_CONNECT_OK)
+            if (try std.sys.Net.send(client_fd, ok.view_of())) is .Err(_) { return }
+            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, trailing.view_of())
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.proxy_tx_bytes += tx
+                st.proxy_rx_bytes += rx
+            }
+        },
+        bloodvpn_proto.http_proxy.ProxyMode.Forward => {
+            let init_req = bloodvpn_proto.http_proxy.build_upstream_http_request(req)
+            for i in 0..trailing.len() {
+                init_req.push(trailing[i])
+            }
+            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, init_req.view_of())
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.proxy_tx_bytes += tx
+                st.proxy_rx_bytes += rx
+            }
+        },
+    }
+}
+
+pub const PROXY_WORKERS: u64 = 32
+
+/// Bind a TCP listener on `0.0.0.0:<port>` with `SO_REUSEADDR`.
+pub fn bind_proxy_listener(port: u16) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), port)
+    let opts = std.sys.ListenOptions { backlog: 128, reuse_addr: true, reuse_port: false }
+    match try std.sys.Net.listen(sa, opts) {
+        .Ok(fd) => .Ok(move fd),
+        .Err(err) => .Err("failed to listen on 0.0.0.0:${port}: ${err}"),
+    }
+}
+
+/// Concurrent bounded-worker-pool accept loop for SOCKS5 (`is_socks5 = true`) or HTTP/HTTPS proxy (`is_socks5 = false`).
+pub fn serve_proxy_loop(
+    move listener: std.os.Fd,
+    is_socks5: bool,
+    auth: ProxyAuthConfig,
+    state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
+        for _ in 0..PROXY_WORKERS {
+            let wt = fork {
+                let st_ref = state.share()
+                defer std.sync.Shared.release_mutex(move st_ref)
+                let auth_copy = ProxyAuthConfig {
+                    username: auth.username.clone(),
+                    password: auth.password.clone(),
+                    bind_ipv4: auth.bind_ipv4,
+                }
+                while true {
+                    let fd_opt: Option<std.os.Fd> = try {
+                        .Some(conn_ch.recv()?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(cfd) = fd_opt else { break }
+                    if is_socks5 {
+                        handle_socks5_conn(move cfd, auth_copy, st_ref)
+                    } else {
+                        handle_http_proxy_conn(move cfd, auth_copy, st_ref)
+                    }
+                }
+            }
+            workers.push(move wt)
+        }
+
+        let sink = conn_ch.sink()
+        while !(std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }) {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(conn_fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(conn_fd, false)
+                    match sink.try_send(move conn_fd) {
+                        .Ok(()) => (),
+                        .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                },
+                .Err(_) => {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+                },
+            }
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close(conn_ch)
+        std.Vec.drain_with(move workers) { move wt =>
+            let _ = std.tasks.Task.join(move wt)
+        }
+    }
+}

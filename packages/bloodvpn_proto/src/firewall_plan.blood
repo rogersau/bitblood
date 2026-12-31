@@ -1,0 +1,121 @@
+namespace bloodvpn_proto.firewall_plan
+
+// Pure zero-I/O atomic nftables kill-switch rule compiler (`caps: []`).
+// Validates every interface, IP, CIDR, and port strictly so no injection is possible.
+
+pub enum FirewallPlanError {
+    InvalidInterface { value: str },
+    InvalidEndpointIp { value: str },
+    InvalidEndpointPort,
+    InvalidSubnet { value: str },
+    InvalidPort { value: u16 },
+}
+
+pub fn FirewallPlanError.message(err: FirewallPlanError) -> str {
+    match err {
+        FirewallPlanError.InvalidInterface { value } => "invalid firewall interface '${value}'",
+        FirewallPlanError.InvalidEndpointIp { value } => "invalid firewall endpoint IP '${value}'",
+        FirewallPlanError.InvalidEndpointPort => "invalid firewall endpoint port (0)",
+        FirewallPlanError.InvalidSubnet { value } => "invalid firewall LAN subnet '${value}'",
+        FirewallPlanError.InvalidPort { value } => "invalid firewall port ${value}",
+    }
+}
+
+pub struct FirewallPlanConfig {
+    pub iface: str = "wg0",
+    pub endpoint_ip: str,
+    pub endpoint_port: u16,
+    pub lan_subnets: Vec<str> = [],
+    pub vpn_input_ports: Vec<u16> = [],
+    pub local_service_ports: Vec<u16> = [1080u16, 8888u16, 8000u16],
+    pub fwmark: u32 = 51820u32,
+}
+
+/// Compile a complete, atomic `nft -f -` script for `table inet bloodvpn`.
+pub fn compile_nft_ruleset(cfg: FirewallPlanConfig) -> str fails { FirewallPlanError } {
+    if !bloodvpn_proto.wg_conf.validate_iface_name(cfg.iface) {
+        fail FirewallPlanError.InvalidInterface { value: cfg.iface.clone() }
+    }
+    if cfg.endpoint_port == 0u16 {
+        fail FirewallPlanError.InvalidEndpointPort
+    }
+    let is_v4 = bloodvpn_proto.wg_conf.parse_ipv4_literal(cfg.endpoint_ip).is_some()
+    let is_v6 = !is_v4 && bloodvpn_proto.wg_conf.is_valid_ipv6_literal(cfg.endpoint_ip)
+    if !is_v4 && !is_v6 {
+        fail FirewallPlanError.InvalidEndpointIp { value: cfg.endpoint_ip.clone() }
+    }
+    for i in 0..cfg.lan_subnets.len() {
+        if !bloodvpn_proto.wg_conf.validate_cidr(cfg.lan_subnets[i]) {
+            fail FirewallPlanError.InvalidSubnet { value: cfg.lan_subnets[i].clone() }
+        }
+    }
+    for i in 0..cfg.vpn_input_ports.len() {
+        if cfg.vpn_input_ports[i] == 0u16 {
+            fail FirewallPlanError.InvalidPort { value: 0u16 }
+        }
+    }
+    for i in 0..cfg.local_service_ports.len() {
+        if cfg.local_service_ports[i] == 0u16 {
+            fail FirewallPlanError.InvalidPort { value: 0u16 }
+        }
+    }
+
+    let proto = if is_v4 { "ip" } else { "ip6" }
+    let out = "table inet bloodvpn\n"
+    out.push("flush table inet bloodvpn\n\n")
+    out.push("table inet bloodvpn {\n")
+
+    // INPUT chain
+    out.push("  chain input {\n")
+    out.push("    type filter hook input priority 0; policy drop;\n")
+    out.push("    iifname \"lo\" accept\n")
+    out.push("    ct state established,related accept\n")
+    out.push("    ${proto} saddr ${cfg.endpoint_ip} udp sport ${cfg.endpoint_port} accept\n")
+    for i in 0..cfg.lan_subnets.len() {
+        let sub = cfg.lan_subnets[i]
+        let s_proto = if sub.contains(":") { "ip6" } else { "ip" }
+        out.push("    ${s_proto} saddr ${sub} accept\n")
+    }
+    for i in 0..cfg.local_service_ports.len() {
+        let lp = cfg.local_service_ports[i]
+        out.push("    iifname != \"${cfg.iface}\" tcp dport ${lp} accept\n")
+    }
+    for i in 0..cfg.vpn_input_ports.len() {
+        let vp = cfg.vpn_input_ports[i]
+        out.push("    iifname \"${cfg.iface}\" tcp dport ${vp} accept\n")
+        out.push("    iifname \"${cfg.iface}\" udp dport ${vp} accept\n")
+    }
+    out.push("  }\n\n")
+
+    // OUTPUT chain (strict kill-switch!)
+    out.push("  chain output {\n")
+    out.push("    type filter hook output priority 0; policy drop;\n")
+    out.push("    oifname \"lo\" accept\n")
+    out.push("    oifname \"${cfg.iface}\" accept\n")
+    if cfg.fwmark > 0u32 {
+        out.push("    meta mark ${cfg.fwmark} ${proto} daddr ${cfg.endpoint_ip} udp dport ${cfg.endpoint_port} accept\n")
+    }
+    out.push("    ${proto} daddr ${cfg.endpoint_ip} udp dport ${cfg.endpoint_port} accept\n")
+    for i in 0..cfg.lan_subnets.len() {
+        let sub = cfg.lan_subnets[i]
+        let s_proto = if sub.contains(":") { "ip6" } else { "ip" }
+        out.push("    ${s_proto} daddr ${sub} accept\n")
+    }
+    for i in 0..cfg.local_service_ports.len() {
+        let lp = cfg.local_service_ports[i]
+        out.push("    oifname != \"${cfg.iface}\" tcp sport ${lp} ct state established,related accept\n")
+    }
+    out.push("  }\n\n")
+
+    // FORWARD chain
+    out.push("  chain forward {\n")
+    out.push("    type filter hook forward priority 0; policy drop;\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out
+}
+
+/// Compile a teardown script that cleanly removes `table inet bloodvpn`.
+pub fn compile_nft_teardown() -> str {
+    "table inet bloodvpn\ndelete table inet bloodvpn\n"
+}

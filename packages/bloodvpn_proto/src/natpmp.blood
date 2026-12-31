@@ -1,0 +1,105 @@
+namespace bloodvpn_proto.natpmp
+
+// RFC 6886 NAT-PMP codec (UDP port 5351) for Proton VPN dynamic port forwarding (`caps: []`).
+
+pub const NATPMP_VERSION: u8 = 0u8
+pub const NATPMP_PORT: u16 = 5351u16
+pub const OP_PUBLIC_ADDR: u8 = 0u8
+pub const OP_MAP_UDP: u8 = 1u8
+pub const OP_MAP_TCP: u8 = 2u8
+
+pub enum NatPmpProtoError {
+    Truncated,
+    BadVersion { got: u8 },
+    UnexpectedOpcode { got: u8 },
+    ResultError { code: u16 },
+}
+
+pub struct NatPmpMapping {
+    pub is_tcp: bool,
+    pub epoch_secs: u32,
+    pub internal_port: u16,
+    pub external_port: u16,
+    pub lifetime_secs: u32,
+}
+
+pub fn encode_public_addr_req() -> [u8; 2] {
+    [NATPMP_VERSION, OP_PUBLIC_ADDR]
+}
+
+pub fn decode_public_addr_resp(buf: [u8]) -> [u8; 4] fails { NatPmpProtoError } {
+    if buf.len < 12 {
+        fail NatPmpProtoError.Truncated
+    }
+    if buf[0] != NATPMP_VERSION {
+        fail NatPmpProtoError.BadVersion { got: buf[0] }
+    }
+    if buf[1] != (OP_PUBLIC_ADDR | 0x80u8) {
+        fail NatPmpProtoError.UnexpectedOpcode { got: buf[1] }
+    }
+    let code = ((buf[2].to_u16()) << 8) | buf[3].to_u16()
+    if code != 0u16 {
+        fail NatPmpProtoError.ResultError { code }
+    }
+    [buf[8], buf[9], buf[10], buf[11]]
+}
+
+pub fn encode_map_req(
+    is_tcp: bool,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+) -> [u8; 12] {
+    let op = if is_tcp { OP_MAP_TCP } else { OP_MAP_UDP }
+    [
+        NATPMP_VERSION,
+        op,
+        0u8,
+        0u8,
+        (internal_port >> 8).to_u8(),
+        (internal_port & 0xFFu16).to_u8(),
+        (external_port >> 8).to_u8(),
+        (external_port & 0xFFu16).to_u8(),
+        ((lifetime_secs >> 24) & 0xFFu32).to_u8(),
+        ((lifetime_secs >> 16) & 0xFFu32).to_u8(),
+        ((lifetime_secs >> 8) & 0xFFu32).to_u8(),
+        (lifetime_secs & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn decode_map_resp(buf: [u8]) -> NatPmpMapping fails { NatPmpProtoError } {
+    if buf.len < 16 {
+        fail NatPmpProtoError.Truncated
+    }
+    if buf[0] != NATPMP_VERSION {
+        fail NatPmpProtoError.BadVersion { got: buf[0] }
+    }
+    let is_tcp = if buf[1] == (OP_MAP_TCP | 0x80u8) {
+        true
+    } else if buf[1] == (OP_MAP_UDP | 0x80u8) {
+        false
+    } else {
+        fail NatPmpProtoError.UnexpectedOpcode { got: buf[1] }
+    }
+    let code = ((buf[2].to_u16()) << 8) | buf[3].to_u16()
+    if code != 0u16 {
+        fail NatPmpProtoError.ResultError { code }
+    }
+    let epoch = ((buf[4].to_u32()) << 24)
+        | ((buf[5].to_u32()) << 16)
+        | ((buf[6].to_u32()) << 8)
+        | buf[7].to_u32()
+    let internal_port = ((buf[8].to_u16()) << 8) | buf[9].to_u16()
+    let external_port = ((buf[10].to_u16()) << 8) | buf[11].to_u16()
+    let lifetime = ((buf[12].to_u32()) << 24)
+        | ((buf[13].to_u32()) << 16)
+        | ((buf[14].to_u32()) << 8)
+        | buf[15].to_u32()
+    NatPmpMapping {
+        is_tcp,
+        epoch_secs: epoch,
+        internal_port,
+        external_port,
+        lifetime_secs: lifetime,
+    }
+}

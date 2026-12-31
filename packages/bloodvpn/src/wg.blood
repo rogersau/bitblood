@@ -1,0 +1,195 @@
+namespace bloodvpn.wg
+
+// Kernel WireGuard interface manager using direct `ip` / `wg` execution (zero shell interpolation).
+
+pub fn run_cmd(prog: str, args: Vec<str>, timeout_ms: u64) -> Result<str, str>
+needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, timeout_ms * 1000000)
+
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.timed_out {
+                return .Err("${prog} timed out after ${timeout_ms}ms")
+            }
+            let stdout_s = out.stdout
+            let stderr_s = out.stderr
+            match out.status {
+                std.sys.Exit.Code { code } => {
+                    if code == 0u8 {
+                        .Ok(stdout_s)
+                    } else {
+                        .Err("${prog} exited with code ${code}: ${stderr_s.trim()}")
+                    }
+                },
+                std.sys.Exit.Signal { number } => {
+                    .Err("${prog} killed by signal ${number}")
+                },
+                _ => .Err("${prog} exited with unknown status"),
+            }
+        },
+        .Err(err) => .Err("failed to execute ${prog}: ${err}"),
+    }
+}
+
+/// Resolve a WireGuard endpoint host (IPv4/IPv6 literal or DNS name) to an IP string.
+pub fn resolve_endpoint_ip(host: str) -> Result<str, str> needs { std.sys.Dns } {
+    if bloodvpn_proto.wg_conf.parse_ipv4_literal(host).is_some()
+        || bloodvpn_proto.wg_conf.is_valid_ipv6_literal(host)
+    {
+        return .Ok(host.clone())
+    }
+    let addrs_res = try std.sys.Dns.resolve(host)
+    let addrs = match addrs_res {
+        .Ok(a) => a,
+        .Err(err) => return .Err("DNS lookup failed for WireGuard endpoint '${host}': ${err}"),
+    }
+    // Prefer IPv4 first for broad Docker bridge compatibility.
+    for i in 0..addrs.len() {
+        if bloodvpn_proto.wg_conf.parse_ipv4_literal(addrs[i]).is_some() {
+            return .Ok(addrs[i].clone())
+        }
+    }
+    if addrs.len() > 0 {
+        return .Ok(addrs[0].clone())
+    }
+    .Err("DNS lookup returned no addresses for '${host}'")
+}
+
+/// Bring up the Linux kernel WireGuard interface, assign addresses, install policy routing
+/// (so local LAN subnets stay reachable while all default traffic uses `wg0`), and write `/etc/resolv.conf`.
+pub fn bring_up(
+    cfg: bloodvpn_proto.wg_conf.WgConfig,
+    resolved_endpoint_ip: str,
+    lan_subnets: Vec<str>,
+) -> Result<(), str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let iface = cfg.interface_name.clone()
+    if !bloodvpn_proto.wg_conf.validate_iface_name(iface) {
+        return .Err("invalid WireGuard interface name '${iface}'")
+    }
+
+    // Best-effort remove stale interface from prior crash.
+    let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+
+    // 1. Create kernel WireGuard link.
+    let _ = run_cmd("ip", ["link", "add", "dev", iface.clone(), "type", "wireguard"], 5000)?
+
+    // 2. Write temporary `wg setconf` file (0600) and apply to kernel interface, then delete immediately.
+    let setconf_path = "/tmp/bloodvpn_${iface}.conf"
+    let setconf_text = bloodvpn_proto.wg_conf.render_wg_setconf(cfg, resolved_endpoint_ip)
+    let setconf_bytes = std.bytes.of_str(setconf_text)
+    let write_res = try std.sys.Fs.write(setconf_path, setconf_bytes)
+    if write_res is .Err(err) {
+        let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+        return .Err("failed to write temporary wg setconf: ${err}")
+    }
+    let setconf_res = run_cmd("wg", ["setconf", iface.clone(), setconf_path.clone()], 5000)
+    let _ = try std.sys.Fs.remove(setconf_path)
+    if setconf_res is .Err(err) {
+        let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+        return .Err(err)
+    }
+
+    // 3. Assign interface IPv4 / IPv6 addresses.
+    let has_v4 = false
+    let has_v6 = false
+    for i in 0..cfg.addresses.len() {
+        let addr = cfg.addresses[i].clone()
+        if addr.contains(":") {
+            has_v6 = true
+            let _ = run_cmd("ip", ["-6", "addr", "add", addr, "dev", iface.clone()], 5000)?
+        } else {
+            has_v4 = true
+            let _ = run_cmd("ip", ["addr", "add", addr, "dev", iface.clone()], 5000)?
+        }
+    }
+
+    // 4. Set MTU and bring link UP.
+    let _ = run_cmd("ip", ["link", "set", "mtu", "${cfg.mtu}", "up", "dev", iface.clone()], 5000)?
+
+    // 5. Policy routing table (`fwmark`, e.g., 51820):
+    //    - Route all unmarked traffic via `wg0` (`ip rule add not fwmark 51820 table 51820`)
+    //    - Keep `suppress_prefixlength 0` in main table so local container bridge & LAN routes still work!
+    let table = "${cfg.fwmark}"
+    if has_v4 {
+        let _ = run_cmd("ip", ["-4", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000)?
+        let _ = run_cmd("ip", ["-4", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000)?
+        let _ = run_cmd("ip", ["-4", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000)?
+    }
+    if has_v6 {
+        let _ = run_cmd("ip", ["-6", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000)
+        let _ = run_cmd("ip", ["-6", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000)
+        let _ = run_cmd("ip", ["-6", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000)
+    }
+
+    // 6. Optional explicit LAN subnet routes via main gateway if `ip route` exposes a default gw.
+    if lan_subnets.len() > 0 {
+        if find_default_gw_v4() is .Some((gw_ip, gw_dev)) {
+            for i in 0..lan_subnets.len() {
+                let sub = lan_subnets[i]
+                if !sub.contains(":") {
+                    let _ = run_cmd("ip", ["-4", "route", "replace", sub.clone(), "via", gw_ip.clone(), "dev", gw_dev.clone()], 3000)
+                }
+            }
+        }
+    }
+
+    // 7. Write VPN DNS servers to `/etc/resolv.conf` to prevent DNS leaks.
+    if cfg.dns.len() > 0 {
+        let resolv = "# Managed by BloodVPN\n"
+        for i in 0..cfg.dns.len() {
+            resolv.push("nameserver ${cfg.dns[i]}\n")
+        }
+        let rbytes = std.bytes.of_str(resolv)
+        let _ = try std.sys.Fs.write("/etc/resolv.conf", rbytes)
+    }
+
+    .Ok(())
+}
+
+/// Find the container's default IPv4 gateway (`via <ip> dev <dev>`) from `ip -4 route show default`.
+priv fn find_default_gw_v4() -> Option<(str, str)> needs { std.sys.Process, std.sys.Clock } {
+    let .Ok(out) = run_cmd("ip", ["-4", "route", "show", "default"], 3000) else {
+        return .None
+    }
+    let lines = out.split("\n")
+    for li in 0..lines.len() {
+        let toks = lines[li].trim().split(" ")
+        let via = ""
+        let dev = ""
+        for i in 0..toks.len() {
+            if toks[i] == "via" && i + 1 < toks.len() {
+                via = toks[i + 1].clone()
+            } else if toks[i] == "dev" && i + 1 < toks.len() {
+                dev = toks[i + 1].clone()
+            }
+        }
+        if !via.is_empty() && !dev.is_empty() {
+            return .Some((via, dev))
+        }
+    }
+    .None
+}
+
+/// Cleanly remove policy routing rules and delete the WireGuard interface.
+pub fn teardown(iface: str, fwmark: u32) needs { std.sys.Process, std.sys.Clock } {
+    let table = "${fwmark}"
+    let _ = run_cmd("ip", ["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"], 3000)
+    let _ = run_cmd("ip", ["-4", "rule", "del", "not", "fwmark", table.clone(), "table", table.clone()], 3000)
+    let _ = run_cmd("ip", ["-6", "rule", "del", "table", "main", "suppress_prefixlength", "0"], 3000)
+    let _ = run_cmd("ip", ["-6", "rule", "del", "not", "fwmark", table.clone(), "table", table.clone()], 3000)
+    let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+}
+
+/// Query live WireGuard handshake & RX/TX byte counters via `wg show <iface> dump`.
+pub fn poll_stats(iface: str) -> Option<bloodvpn_proto.wg_conf.WgInterfaceStats>
+needs { std.sys.Process, std.sys.Clock } {
+    match run_cmd("wg", ["show", iface.clone(), "dump"], 3000) {
+        .Ok(dump) => bloodvpn_proto.wg_conf.parse_wg_dump(dump),
+        .Err(_) => .None,
+    }
+}

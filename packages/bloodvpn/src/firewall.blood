@@ -1,0 +1,33 @@
+namespace bloodvpn.firewall
+
+// Atomic fail-closed nftables kill-switch manager (zero shell interpolation).
+
+/// Atomically install or update the `table inet bloodvpn` kill-switch via `nft -f`.
+pub fn apply_kill_switch(plan: bloodvpn_proto.firewall_plan.FirewallPlanConfig) -> Result<(), str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ruleset = match try bloodvpn_proto.firewall_plan.compile_nft_ruleset(plan) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.message()),
+    }
+    let path = "/tmp/bloodvpn_ruleset.nft"
+    let rbytes = std.bytes.of_str(ruleset)
+    if (try std.sys.Fs.write(path, rbytes)) is .Err(err) {
+        return .Err("failed to write nftables ruleset '${path}': ${err}")
+    }
+    let res = bloodvpn.wg.run_cmd("nft", ["-f", path.clone()], 5000)
+    let _ = try std.sys.Fs.remove(path)
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err("nftables kill-switch apply failed (failing closed): ${err}"),
+    }
+}
+
+/// Cleanly delete `table inet bloodvpn` on graceful shutdown.
+pub fn teardown_kill_switch() needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = "/tmp/bloodvpn_teardown.nft"
+    let td = std.bytes.of_str(bloodvpn_proto.firewall_plan.compile_nft_teardown())
+    if (try std.sys.Fs.write(path, td)) is .Ok(_) {
+        let _ = bloodvpn.wg.run_cmd("nft", ["-f", path.clone()], 3000)
+        let _ = try std.sys.Fs.remove(path)
+    }
+}

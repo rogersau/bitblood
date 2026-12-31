@@ -1,0 +1,164 @@
+namespace bloodvpn_proto.proto_tests
+
+test "WireGuard conf parser, X25519 key derivation, setconf renderer, and wg dump parser" {
+    let priv_bytes: [u8; 32] = [
+        0x77u8, 0x07u8, 0x6du8, 0x0au8, 0x73u8, 0x18u8, 0xa5u8, 0x7du8,
+        0x3cu8, 0x16u8, 0xc1u8, 0x72u8, 0x51u8, 0xb2u8, 0x66u8, 0x45u8,
+        0xdfu8, 0x4cu8, 0x2fu8, 0x87u8, 0xebu8, 0xc0u8, 0x99u8, 0x2au8,
+        0xb1u8, 0x77u8, 0xfbu8, 0xa5u8, 0x1du8, 0xb9u8, 0x2cu8, 0x2au8,
+    ]
+    let priv_b64 = std.enc.base64_str(priv_bytes, std.enc.Base64.Standard)
+    let pub_b64 = bloodvpn_proto.wg_conf.derive_public_key_b64(priv_b64)?
+    assert pub_b64.len() == 44
+
+    let peer_priv: [u8; 32] = [0x42u8; 32]
+    let peer_pub_b64 = std.enc.base64_str(std.crypto.x25519_public(peer_priv), std.enc.Base64.Standard)
+    let psk_b64 = std.enc.base64_str([0x99u8; 32], std.enc.Base64.Standard)
+
+    let conf_text = "# AirVPN NZ WireGuard\n[Interface]\nPrivateKey = ${priv_b64}\nAddress = 10.128.0.2/32, fd7d:76ee:e68f:a993::2/128\nDNS = 10.128.0.1\nMTU = 1320\n\n[Peer]\nPublicKey = ${peer_pub_b64}\nPresharedKey = ${psk_b64}\nEndpoint = nz3.vpn.airdns.org:1637\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 15\n"
+
+    let cfg = bloodvpn_proto.wg_conf.parse_wg_conf(conf_text)?
+    assert cfg.mtu == 1320u16
+    assert cfg.addresses.len() == 2
+    assert cfg.dns.len() == 1 && cfg.dns[0] == "10.128.0.1"
+    assert cfg.peer.endpoint_host == "nz3.vpn.airdns.org"
+    assert cfg.peer.endpoint_port == 1637u16
+    assert cfg.peer.persistent_keepalive == 15u16
+    assert bloodvpn_proto.wg_conf.first_ipv4_address(cfg) == .Some("10.128.0.2")
+
+    let setconf = bloodvpn_proto.wg_conf.render_wg_setconf(cfg, "203.0.113.10")
+    assert setconf.contains("PrivateKey = ${priv_b64}")
+    assert setconf.contains("Endpoint = 203.0.113.10:1637")
+    assert setconf.contains("FwMark = 51820")
+    assert !setconf.contains("Address =")
+    assert !setconf.contains("DNS =")
+
+    let dump = "priv\tpub\t0\t51820\n${peer_pub_b64}\t(none)\t203.0.113.10:1637\t0.0.0.0/0\t1767150000\t1048576\t524288\t15\n"
+    let .Some(stats) = bloodvpn_proto.wg_conf.parse_wg_dump(dump) else { assert false }
+    assert stats.latest_handshake_s == 1767150000
+    assert stats.rx_bytes == 1048576
+    assert stats.tx_bytes == 524288
+    assert stats.persistent_keepalive == 15u16
+}
+
+test "SOCKS5 server codec: greeting, RFC 1929 auth, CONNECT IPv4/Domain/IPv6 & replies" {
+    let .Some((methods, c1)) = bloodvpn_proto.socks5.parse_greeting([5u8, 2u8, 0u8, 2u8])? else { assert false }
+    assert c1 == 4 && methods.len() == 2
+    assert bloodvpn_proto.socks5.select_auth_method(methods.view_of(), false) == bloodvpn_proto.socks5.AUTH_NONE
+    assert bloodvpn_proto.socks5.select_auth_method(methods.view_of(), true) == bloodvpn_proto.socks5.AUTH_USERPASS
+    assert bloodvpn_proto.socks5.select_auth_method([0u8], true) == bloodvpn_proto.socks5.AUTH_NO_ACCEPTABLE
+
+    let auth_pkt: Vec<u8> = [1u8, 5u8, 0x6au8, 0x61u8, 0x6du8, 0x65u8, 0x73u8, 6u8, 0x73u8, 0x33u8, 0x63u8, 0x72u8, 0x33u8, 0x74u8]
+    let .Some(creds) = bloodvpn_proto.socks5.parse_userpass_auth(auth_pkt.view_of())? else { assert false }
+    assert creds.username == "james" && creds.password == "s3cr3t"
+    assert bloodvpn_proto.socks5.verify_credentials_ct(creds.username, creds.password, "james", "s3cr3t")
+    assert !bloodvpn_proto.socks5.verify_credentials_ct(creds.username, "wrong", "james", "s3cr3t")
+
+    let dom = std.bytes.of_str("example.com")
+    let req_pkt: Vec<u8> = [5u8, 1u8, 0u8, 3u8, 11u8]
+    for i in 0..dom.len() { req_pkt.push(dom[i]) }
+    req_pkt.push(0x01u8)
+    req_pkt.push(0xBBu8)
+    let .Some(req) = bloodvpn_proto.socks5.parse_request(req_pkt.view_of())? else { assert false }
+    assert req.cmd == bloodvpn_proto.socks5.CMD_CONNECT
+    match req.target {
+        bloodvpn_proto.socks5.Socks5Target.Domain { host, port } => {
+            assert host == "example.com" && port == 443u16
+        },
+        _ => assert false,
+    }
+
+    let rep = bloodvpn_proto.socks5.encode_reply_v4(0u8, [10u8, 0u8, 0u8, 2u8], 1080u16)
+    assert rep[0] == 5u8 && rep[1] == 0u8 && rep[4] == 10u8 && rep[8] == 0x04u8 && rep[9] == 0x38u8
+}
+
+test "HTTP proxy codec: CONNECT, plain HTTP forward, Basic auth & proxy-header stripping" {
+    let auth_hdr = bloodvpn_proto.port_sync.build_basic_auth_header("admin", "hunter2")
+    let raw_connect = std.bytes.of_str("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nProxy-Authorization: ${auth_hdr}\r\nProxy-Connection: keep-alive\r\n\r\n")
+    let .Some(creq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_connect.view_of())? else { assert false }
+    match creq.mode {
+        bloodvpn_proto.http_proxy.ProxyMode.Connect => (),
+        _ => assert false,
+    }
+    assert creq.host == "api.github.com" && creq.port == 443u16
+    assert bloodvpn_proto.http_proxy.verify_proxy_basic_auth(creq.proxy_auth, "admin", "hunter2")
+    assert !bloodvpn_proto.http_proxy.verify_proxy_basic_auth(creq.proxy_auth, "admin", "badpass")
+
+    let raw_get = std.bytes.of_str("GET http://example.org:8080/status?ok=1 HTTP/1.1\r\nHost: example.org:8080\r\nProxy-Authorization: ${auth_hdr}\r\nUser-Agent: BloodTest\r\n\r\n")
+    let .Some(freq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_get.view_of())? else { assert false }
+    assert freq.host == "example.org" && freq.port == 8080u16 && freq.origin_path == "/status?ok=1"
+    let up_vec = bloodvpn_proto.http_proxy.build_upstream_http_request(freq)
+    let upstream = std.text.from_utf8_lossy(up_vec.view_of())
+    assert upstream.starts_with("GET /status?ok=1 HTTP/1.1\r\n")
+    assert upstream.contains("User-Agent: BloodTest")
+    assert !upstream.contains("Proxy-Authorization")
+    assert upstream.contains("Connection: close\r\n")
+}
+
+test "Firewall kill-switch nftables compiler validates inputs and blocks injection" {
+    let plan = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+        iface: "wg0",
+        endpoint_ip: "203.0.113.10",
+        endpoint_port: 51820u16,
+        lan_subnets: ["192.168.88.0/24"],
+        vpn_input_ports: [41234u16],
+        local_service_ports: [1080u16, 8888u16, 8000u16, 9091u16],
+        fwmark: 51820u32,
+    }
+    let nft = bloodvpn_proto.firewall_plan.compile_nft_ruleset(plan)?
+    assert nft.contains("type filter hook output priority 0; policy drop;")
+    assert nft.contains("oifname \"wg0\" accept")
+    assert nft.contains("ip daddr 203.0.113.10 udp dport 51820 accept")
+    assert nft.contains("iifname \"wg0\" tcp dport 41234 accept")
+    assert nft.contains("iifname \"wg0\" udp dport 41234 accept")
+    assert nft.contains("ip daddr 192.168.88.0/24 accept")
+
+    let bad_iface = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+        iface: "wg0; drop table",
+        endpoint_ip: "203.0.113.10",
+        endpoint_port: 51820u16,
+    }
+    let bad_res = try {
+        let _ = bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_iface)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !bad_res
+
+    let bad_sub = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+        iface: "wg0",
+        endpoint_ip: "203.0.113.10",
+        endpoint_port: 51820u16,
+        lan_subnets: ["192.168.88.0/24; accept"],
+    }
+    let bad_sub_ok = try {
+        let _ = bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_sub)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !bad_sub_ok
+}
+
+test "NAT-PMP RFC 6886 codec round-trips TCP/UDP mappings and public address" {
+    let req_tcp = bloodvpn_proto.natpmp.encode_map_req(true, 0u16, 0u16, 60u32)
+    assert req_tcp[0] == 0u8 && req_tcp[1] == 2u8 && req_tcp[11] == 60u8
+
+    let resp_bytes: [u8; 16] = [
+        0u8, 0x82u8, 0u8, 0u8,
+        0u8, 0u8, 0x01u8, 0x00u8,
+        0xC0u8, 0x01u8,
+        0xD4u8, 0x31u8,
+        0u8, 0u8, 0u8, 60u8,
+    ]
+    let m = bloodvpn_proto.natpmp.decode_map_resp(resp_bytes)?
+    assert m.is_tcp && m.epoch_secs == 256u32 && m.internal_port == 49153u16 && m.external_port == 54321u16 && m.lifetime_secs == 60u32
+
+    let pub_resp: [u8; 12] = [0u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 198u8, 51u8, 100u8, 7u8]
+    let pub_ip = bloodvpn_proto.natpmp.decode_public_addr_resp(pub_resp)?
+    assert pub_ip[0] == 198u8 && pub_ip[1] == 51u8 && pub_ip[2] == 100u8 && pub_ip[3] == 7u8
+
+    let tr_body = bloodvpn_proto.port_sync.build_transmission_set_port_body(54321u16)
+    assert tr_body.contains("\"peer-port\":54321")
+}
