@@ -187,6 +187,10 @@ priv fn clone_qbit_store(
             save_path: c.save_path.clone(),
         })
     }
+    let cps: Vec<bitblood.qbit_api.SyncCheckpoint> = Vec.with_capacity(src.sync_checkpoints.len())
+    for i in 0..src.sync_checkpoints.len() {
+        cps.push(src.sync_checkpoints[i])
+    }
     bitblood.qbit_api.QbitSessionStore {
         sessions: move sessions,
         categories: move categories,
@@ -194,6 +198,11 @@ priv fn clone_qbit_store(
         torrent_categories: src.torrent_categories.clone(),
         rid_counter: src.rid_counter,
         loaded_from_disk: src.loaded_from_disk,
+        cached_free_space_bytes: src.cached_free_space_bytes,
+        cached_free_space_dir: src.cached_free_space_dir.clone(),
+        cached_free_space_at_s: src.cached_free_space_at_s,
+        qbit_meta_rev: src.qbit_meta_rev,
+        sync_checkpoints: move cps,
     }
 }
 
@@ -1289,167 +1298,185 @@ pub fn render_prometheus_metrics(
 }
 
 /// Build the deterministic live JSON snapshot emitted on `GET <base>events`.
+/// Serializes directly from `EngineState` into `Bytes` with zero `TorrentSnapshot` cloning.
 pub fn build_events_snapshot_json(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
 ) -> str needs { std.sys.Clock } {
     let now = bitblood.engine.now_unix_secs()
-    let (cfg, alt_active, active, paused, total, dl_speed, up_speed, cum_dl, cum_ul, snaps) =
-        std.sync.Shared.with_mutex(engine) { eng =>
-            let act: u64 = 0
-            let pau: u64 = 0
-            let dls: u64 = 0
-            let ups: u64 = 0
-            let list: Vec<bitblood.engine.TorrentSnapshot> = []
-            for i in 0..eng.torrents.len() {
-                let t = eng.torrents[i]
-                if t.status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
-                dls += t.rate_download
-                ups += t.rate_upload
-                list.push(t.snapshot())
+    std.sync.Shared.with_mutex(engine) { eng =>
+        let n = eng.torrents.len()
+        let act: u64 = 0
+        let pau: u64 = 0
+        let dls: u64 = 0
+        let ups: u64 = 0
+        for i in 0..n {
+            if eng.torrents[i].status == bitblood.engine.STATUS_STOPPED { pau += 1 } else { act += 1 }
+            dls += eng.torrents[i].rate_download
+            ups += eng.torrents[i].rate_upload
+        }
+        let (_, cum) = eng.current_and_cumulative_stats(now)
+        let out = std.bytes.Bytes.with_capacity(n * 448 + 384)
+        out.push_str("{\"stats\":{\"activeTorrentCount\":")
+        out.push_u64(act)
+        out.push_str(",\"pausedTorrentCount\":")
+        out.push_u64(pau)
+        out.push_str(",\"torrentCount\":")
+        out.push_u64(n)
+        out.push_str(",\"downloadSpeed\":")
+        out.push_u64(dls)
+        out.push_str(",\"uploadSpeed\":")
+        out.push_u64(ups)
+        out.push_str(",\"downloadedBytes\":")
+        out.push_u64(cum.downloaded_bytes)
+        out.push_str(",\"uploadedBytes\":")
+        out.push_u64(cum.uploaded_bytes)
+        out.push_str("},\"session\":{\"alt-speed-enabled\":")
+        out.push_str(json_bool_str(eng.alt_speed_active))
+        out.push_str(",\"alt-speed-down\":")
+        out.push_u64(eng.config.alt_speed_down)
+        out.push_str(",\"alt-speed-up\":")
+        out.push_u64(eng.config.alt_speed_up)
+        out.push_str(",\"speed-limit-down\":")
+        out.push_u64(eng.config.speed_limit_down_kbps)
+        out.push_str(",\"speed-limit-down-enabled\":")
+        out.push_str(json_bool_str(eng.config.speed_limit_down_enabled))
+        out.push_str(",\"speed-limit-up\":")
+        out.push_u64(eng.config.speed_limit_up_kbps)
+        out.push_str(",\"speed-limit-up-enabled\":")
+        out.push_str(json_bool_str(eng.config.speed_limit_up_enabled))
+        out.push_str(",\"download-dir\":")
+        push_json_escaped(mut out, eng.config.download_dir)
+        out.push_str("},\"torrents\":[")
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let t = eng.torrents[i]
+            let total_size: u64 = if t.meta is .Some(m) { m.total_length } else { 0 }
+            let (left, wanted_total): (u64, u64) = if t.picker is .Some(p) {
+                (p.wanted_bytes_remaining(), p.wanted_bytes_total())
+            } else {
+                (total_size, total_size)
             }
-            let (_, cum) = eng.current_and_cumulative_stats(now)
-            (
-                eng.config.clone(),
-                eng.alt_speed_active,
-                act,
-                pau,
-                eng.torrents.len(),
-                dls,
-                ups,
-                cum.downloaded_bytes,
-                cum.uploaded_bytes,
-                move list,
-            )
+            let has_meta = t.meta.is_some()
+            let pct: f64 = if !has_meta {
+                0.0
+            } else if wanted_total == 0 {
+                if total_size == 0 { 1.0 } else { 0.0 }
+            } else if left == 0 {
+                1.0
+            } else {
+                (wanted_total - left).to_f64() / wanted_total.to_f64()
+            }
+            let ratio: f64 = if t.downloaded > 0 {
+                t.uploaded.to_f64() / t.downloaded.to_f64()
+            } else if total_size > 0 && t.uploaded > 0 {
+                t.uploaded.to_f64() / total_size.to_f64()
+            } else {
+                0.0
+            }
+            let err_code: i64 = if t.error_string.is_empty() { 0 } else { 3 }
+            let is_fin = t.finalized && left == 0 && has_meta
+            out.push_str("{\"id\":")
+            out.push_i64(t.id)
+            out.push_str(",\"hashString\":")
+            push_json_escaped(mut out, t.info_hash_hex)
+            out.push_str(",\"name\":")
+            push_json_escaped(mut out, t.name)
+            out.push_str(",\"status\":")
+            out.push_i64(t.status)
+            out.push_str(",\"downloadDir\":")
+            push_json_escaped(mut out, t.download_dir)
+            out.push_str(",\"totalSize\":")
+            out.push_u64(total_size)
+            out.push_str(",\"leftUntilDone\":")
+            out.push_u64(left)
+            out.push_str(",\"percentDone\":")
+            push_fast_f64(mut out, pct)
+            out.push_str(",\"metadataPercentComplete\":")
+            out.push_byte(if has_meta { '1' } else { '0' })
+            out.push_str(",\"rateDownload\":")
+            out.push_u64(t.rate_download)
+            out.push_str(",\"rateUpload\":")
+            out.push_u64(t.rate_upload)
+            out.push_str(",\"eta\":")
+            out.push_i64(t.compute_eta())
+            out.push_str(",\"uploadedEver\":")
+            out.push_u64(t.uploaded)
+            out.push_str(",\"downloadedEver\":")
+            out.push_u64(t.downloaded)
+            out.push_str(",\"uploadRatio\":")
+            push_fast_f64(mut out, ratio)
+            out.push_str(",\"addedDate\":")
+            out.push_i64(t.added_at)
+            out.push_str(",\"doneDate\":")
+            out.push_i64(t.done_at)
+            out.push_str(",\"peersConnected\":")
+            out.push_u64(t.connected_peers.len())
+            out.push_str(",\"peersSendingToUs\":")
+            out.push_u64(t.peers_sending_to_us)
+            out.push_str(",\"peersGettingFromUs\":")
+            out.push_u64(t.peers_getting_from_us)
+            out.push_str(",\"queuePosition\":")
+            out.push_i64(t.queue_position)
+            out.push_str(",\"labels\":")
+            push_json_str_array(mut out, t.labels)
+            out.push_str(",\"error\":")
+            out.push_i64(err_code)
+            out.push_str(",\"errorString\":")
+            push_json_escaped(mut out, t.error_string)
+            out.push_str(",\"isFinished\":")
+            out.push_str(json_bool_str(is_fin))
+            out.push_str(",\"isPrivate\":")
+            out.push_str(json_bool_str(t.is_private))
+            out.push_str(",\"sequentialDownload\":")
+            out.push_str(json_bool_str(t.sequential_download))
+            out.push_byte('}')
         }
-
-    let out = std.bytes.Bytes.with_capacity(snaps.len() * 512 + 384)
-    out.push_str("{\"stats\":{\"activeTorrentCount\":")
-    out.push_u64(active)
-    out.push_str(",\"pausedTorrentCount\":")
-    out.push_u64(paused)
-    out.push_str(",\"torrentCount\":")
-    out.push_u64(total)
-    out.push_str(",\"downloadSpeed\":")
-    out.push_u64(dl_speed)
-    out.push_str(",\"uploadSpeed\":")
-    out.push_u64(up_speed)
-    out.push_str(",\"downloadedBytes\":")
-    out.push_u64(cum_dl)
-    out.push_str(",\"uploadedBytes\":")
-    out.push_u64(cum_ul)
-    out.push_str("},\"session\":{\"alt-speed-enabled\":")
-    out.push_str(json_bool_str(alt_active))
-    out.push_str(",\"alt-speed-down\":")
-    out.push_u64(cfg.alt_speed_down)
-    out.push_str(",\"alt-speed-up\":")
-    out.push_u64(cfg.alt_speed_up)
-    out.push_str(",\"speed-limit-down\":")
-    out.push_u64(cfg.speed_limit_down_kbps)
-    out.push_str(",\"speed-limit-down-enabled\":")
-    out.push_str(json_bool_str(cfg.speed_limit_down_enabled))
-    out.push_str(",\"speed-limit-up\":")
-    out.push_u64(cfg.speed_limit_up_kbps)
-    out.push_str(",\"speed-limit-up-enabled\":")
-    out.push_str(json_bool_str(cfg.speed_limit_up_enabled))
-    out.push_str(",\"download-dir\":")
-    push_json_escaped(mut out, cfg.download_dir)
-    out.push_str("},\"torrents\":[")
-    for i in 0..snaps.len() {
-        if i > 0 { out.push_byte(',') }
-        let s = snaps[i]
-        let ratio: f64 = if s.downloaded > 0 {
-            s.uploaded.to_f64() / s.downloaded.to_f64()
-        } else if s.total_size > 0 && s.uploaded > 0 {
-            s.uploaded.to_f64() / s.total_size.to_f64()
-        } else {
-            0.0
-        }
-        let err_code: i64 = if s.error_string.is_empty() { 0 } else { 3 }
-        out.push_str("{\"id\":")
-        out.push_i64(s.id)
-        out.push_str(",\"hashString\":")
-        push_json_escaped(mut out, s.info_hash_hex)
-        out.push_str(",\"name\":")
-        push_json_escaped(mut out, s.name)
-        out.push_str(",\"status\":")
-        out.push_i64(s.status)
-        out.push_str(",\"downloadDir\":")
-        push_json_escaped(mut out, s.download_dir)
-        out.push_str(",\"totalSize\":")
-        out.push_u64(s.total_size)
-        out.push_str(",\"leftUntilDone\":")
-        out.push_u64(s.left_until_done)
-        out.push_str(",\"percentDone\":${s.percent_done},\"metadataPercentComplete\":${s.metadata_percent_complete},\"rateDownload\":")
-        out.push_u64(s.rate_download)
-        out.push_str(",\"rateUpload\":")
-        out.push_u64(s.rate_upload)
-        out.push_str(",\"eta\":")
-        out.push_i64(s.eta)
-        out.push_str(",\"uploadedEver\":")
-        out.push_u64(s.uploaded)
-        out.push_str(",\"downloadedEver\":")
-        out.push_u64(s.downloaded)
-        out.push_str(",\"uploadRatio\":${ratio},\"addedDate\":")
-        out.push_i64(s.added_at)
-        out.push_str(",\"doneDate\":")
-        out.push_i64(s.done_at)
-        out.push_str(",\"peersConnected\":")
-        out.push_u64(s.peers_connected)
-        out.push_str(",\"peersSendingToUs\":")
-        out.push_u64(s.peers_sending_to_us)
-        out.push_str(",\"peersGettingFromUs\":")
-        out.push_u64(s.peers_getting_from_us)
-        out.push_str(",\"queuePosition\":")
-        out.push_i64(s.queue_position)
-        out.push_str(",\"labels\":")
-        push_json_str_array(mut out, s.labels)
-        out.push_str(",\"error\":")
-        out.push_i64(err_code)
-        out.push_str(",\"errorString\":")
-        push_json_escaped(mut out, s.error_string)
-        out.push_str(",\"isFinished\":")
-        out.push_str(json_bool_str(s.is_finished))
-        out.push_str(",\"isPrivate\":")
-        out.push_str(json_bool_str(s.is_private))
-        out.push_str(",\"sequentialDownload\":")
-        out.push_str(json_bool_str(s.sequential_download))
-        out.push_byte('}')
+        out.push_str("]}")
+        out.into_str() ?? "{\"stats\":{},\"session\":{},\"torrents\":[]}"
     }
-    out.push_str("]}")
-    out.into_str() ?? "{\"stats\":{},\"session\":{},\"torrents\":[]}"
 }
 
-/// Serve `GET <base>events`: single-shot SSE snapshot (Blood 0.0.27 `http.Response` is buffered)
-/// with `retry: 2000` and `ETag` / `If-None-Match` (`304 Not Modified`) for near-zero-bandwidth
-/// live updates.
+/// Serve `GET <base>events`: single-shot SSE snapshot with O(1) `state_version` `ETag` /
+/// `If-None-Match` (`304 Not Modified`) checked BEFORE serializing any torrent JSON.
 pub fn handle_events(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let fast_open = std.sync.Shared.with_mutex(engine) { eng =>
-        !eng.config.rpc_host_whitelist_enabled
-            && !eng.config.rpc_whitelist_enabled
-            && !eng.config.multi_user_enabled
-            && !eng.config.rpc_authentication_required
-    }
+    let (fast_open, state_ver, cfg_opt): (bool, u64, Option<bitblood.config.DaemonConfig>) =
+        std.sync.Shared.with_mutex(engine) { eng =>
+            let open = !eng.config.rpc_host_whitelist_enabled
+                && !eng.config.rpc_whitelist_enabled
+                && !eng.config.multi_user_enabled
+                && !eng.config.rpc_authentication_required
+            if open {
+                (true, eng.state_version, .None)
+            } else {
+                (false, eng.state_version, .Some(eng.config.clone()))
+            }
+        }
     if !fast_open {
-        let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-        if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-            return err_resp
+        if cfg_opt is .Some(cfg) {
+            if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
+                return err_resp
+            }
         }
     }
-    let snapshot_json = build_events_snapshot_json(engine)
-    let digest = std.crypto.sha1(std.bytes.of_str(snapshot_json))
-    let tag_hex = std.enc.hex_str(digest)
-    let etag = "\"${tag_hex}\""
+    let tag_id = "v${state_ver}"
+    let etag = "\"${tag_id}\""
     let inm = req.header("if-none-match") ?? (req.header("If-None-Match") ?? "")
     if !inm.is_empty() && etag_matches(inm, etag) {
         return http.Response.empty(304u16)
             .with_header("ETag", etag)
             .with_header("Cache-Control", "no-cache")
     }
-    let sse_body = "retry: 2000\nid: ${tag_hex}\nevent: snapshot\ndata: ${snapshot_json}\n\n"
-    http.Response.text(200u16, sse_body)
+    let snapshot_json = build_events_snapshot_json(engine)
+    let sse_out = std.bytes.Bytes.with_capacity(snapshot_json.len() + 64)
+    sse_out.push_str("retry: 2000\nid: ")
+    sse_out.push_str(tag_id)
+    sse_out.push_str("\nevent: snapshot\ndata: ")
+    sse_out.push_str(snapshot_json)
+    sse_out.push_str("\n\n")
+    http.Response.text(200u16, sse_out.into_str() ?? "")
         .with_header("Content-Type", "text/event-stream; charset=utf-8")
         .with_header("Cache-Control", "no-cache")
         .with_header("ETag", etag)
@@ -1696,6 +1723,8 @@ priv fn handle_session_set(
         eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
         eng.set_global_seed_idle(eng.config.seed_idle_limited, eng.config.seed_idle_limit)
         let _ = eng.update_alt_speed_state(now_s, now_ns)
+        eng.mark_server_changed()
+        eng.queue_dirty = true
         let q_changed = eng.enforce_download_queue()
         let rows: Vec<bitblood.state.SavedTorrent> = []
         for qi in 0..q_changed.len() {
@@ -1781,6 +1810,123 @@ pub fn probe_local_port(port: u16) -> bool needs { std.sys.Net } {
     bitblood.nat.probe_tcp_addr(std.sys.SocketAddr.localhost(port), 1000)
 }
 
+priv const TG_ID: u64 = 1u64 << 0
+priv const TG_HASH: u64 = 1u64 << 1
+priv const TG_NAME: u64 = 1u64 << 2
+priv const TG_STATUS: u64 = 1u64 << 3
+priv const TG_DL_DIR: u64 = 1u64 << 4
+priv const TG_TOTAL_SIZE: u64 = 1u64 << 5
+priv const TG_SIZE_WHEN_DONE: u64 = 1u64 << 6
+priv const TG_LEFT: u64 = 1u64 << 7
+priv const TG_HAVE_VALID: u64 = 1u64 << 8
+priv const TG_HAVE_UNCHECKED: u64 = 1u64 << 9
+priv const TG_PCT_DONE: u64 = 1u64 << 10
+priv const TG_META_PCT: u64 = 1u64 << 11
+priv const TG_RATE_DL: u64 = 1u64 << 12
+priv const TG_RATE_UL: u64 = 1u64 << 13
+priv const TG_UPLOADED: u64 = 1u64 << 14
+priv const TG_DOWNLOADED: u64 = 1u64 << 15
+priv const TG_RATIO: u64 = 1u64 << 16
+priv const TG_ADDED: u64 = 1u64 << 17
+priv const TG_DONE: u64 = 1u64 << 18
+priv const TG_ACTIVITY: u64 = 1u64 << 19
+priv const TG_ETA: u64 = 1u64 << 20
+priv const TG_ERROR: u64 = 1u64 << 21
+priv const TG_ERROR_STR: u64 = 1u64 << 22
+priv const TG_IS_FIN: u64 = 1u64 << 23
+priv const TG_IS_STALLED: u64 = 1u64 << 24
+priv const TG_IS_PRIV: u64 = 1u64 << 25
+priv const TG_PEERS_CONN: u64 = 1u64 << 26
+priv const TG_PEERS_SEND: u64 = 1u64 << 27
+priv const TG_PEERS_GET: u64 = 1u64 << 28
+priv const TG_QUEUE_POS: u64 = 1u64 << 29
+priv const TG_PIECE_COUNT: u64 = 1u64 << 30
+priv const TG_PIECE_SIZE: u64 = 1u64 << 31
+priv const TG_RATIO_MODE: u64 = 1u64 << 32
+priv const TG_RATIO_LIMIT: u64 = 1u64 << 33
+priv const TG_IDLE_MODE: u64 = 1u64 << 34
+priv const TG_IDLE_LIMIT: u64 = 1u64 << 35
+priv const TG_HONORS_LIM: u64 = 1u64 << 36
+priv const TG_SEQ_KEBAB: u64 = 1u64 << 37
+priv const TG_SEQ_CAMEL: u64 = 1u64 << 38
+priv const TG_DL_LIMIT: u64 = 1u64 << 39
+priv const TG_DL_LIMITED: u64 = 1u64 << 40
+priv const TG_UL_LIMIT: u64 = 1u64 << 41
+priv const TG_UL_LIMITED: u64 = 1u64 << 42
+priv const TG_LABELS: u64 = 1u64 << 43
+priv const TG_MAGNET: u64 = 1u64 << 44
+priv const TG_FILES: u64 = 1u64 << 45
+priv const TG_FILE_STATS: u64 = 1u64 << 46
+priv const TG_WANTED: u64 = 1u64 << 47
+priv const TG_PRIORITIES: u64 = 1u64 << 48
+priv const TG_TRACKERS: u64 = 1u64 << 49
+priv const TG_TRACKER_STATS: u64 = 1u64 << 50
+priv const TG_PEERS: u64 = 1u64 << 51
+priv const TG_ALL_MASK: u64 = (1u64 << 52) - 1u64
+
+priv fn compute_torrent_field_mask(fields_opt: Option<Vec<str>>) -> u64 {
+    let .Some(fields) = fields_opt else {
+        return TG_ALL_MASK
+    }
+    let mask: u64 = 0
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f == "id" { mask = mask | TG_ID }
+        else if f == "hashString" { mask = mask | TG_HASH }
+        else if f == "name" { mask = mask | TG_NAME }
+        else if f == "status" { mask = mask | TG_STATUS }
+        else if f == "downloadDir" { mask = mask | TG_DL_DIR }
+        else if f == "totalSize" { mask = mask | TG_TOTAL_SIZE }
+        else if f == "sizeWhenDone" { mask = mask | TG_SIZE_WHEN_DONE }
+        else if f == "leftUntilDone" { mask = mask | TG_LEFT }
+        else if f == "haveValid" { mask = mask | TG_HAVE_VALID }
+        else if f == "haveUnchecked" { mask = mask | TG_HAVE_UNCHECKED }
+        else if f == "percentDone" { mask = mask | TG_PCT_DONE }
+        else if f == "metadataPercentComplete" { mask = mask | TG_META_PCT }
+        else if f == "rateDownload" { mask = mask | TG_RATE_DL }
+        else if f == "rateUpload" { mask = mask | TG_RATE_UL }
+        else if f == "uploadedEver" { mask = mask | TG_UPLOADED }
+        else if f == "downloadedEver" { mask = mask | TG_DOWNLOADED }
+        else if f == "uploadRatio" { mask = mask | TG_RATIO }
+        else if f == "addedDate" { mask = mask | TG_ADDED }
+        else if f == "doneDate" { mask = mask | TG_DONE }
+        else if f == "activityDate" { mask = mask | TG_ACTIVITY }
+        else if f == "eta" { mask = mask | TG_ETA }
+        else if f == "error" { mask = mask | TG_ERROR }
+        else if f == "errorString" { mask = mask | TG_ERROR_STR }
+        else if f == "isFinished" { mask = mask | TG_IS_FIN }
+        else if f == "isStalled" { mask = mask | TG_IS_STALLED }
+        else if f == "isPrivate" { mask = mask | TG_IS_PRIV }
+        else if f == "peersConnected" { mask = mask | TG_PEERS_CONN }
+        else if f == "peersSendingToUs" { mask = mask | TG_PEERS_SEND }
+        else if f == "peersGettingFromUs" { mask = mask | TG_PEERS_GET }
+        else if f == "queuePosition" { mask = mask | TG_QUEUE_POS }
+        else if f == "pieceCount" { mask = mask | TG_PIECE_COUNT }
+        else if f == "pieceSize" { mask = mask | TG_PIECE_SIZE }
+        else if f == "seedRatioMode" { mask = mask | TG_RATIO_MODE }
+        else if f == "seedRatioLimit" { mask = mask | TG_RATIO_LIMIT }
+        else if f == "seedIdleMode" { mask = mask | TG_IDLE_MODE }
+        else if f == "seedIdleLimit" { mask = mask | TG_IDLE_LIMIT }
+        else if f == "honorsSessionLimits" { mask = mask | TG_HONORS_LIM }
+        else if f == "sequential-download" { mask = mask | TG_SEQ_KEBAB }
+        else if f == "sequentialDownload" { mask = mask | TG_SEQ_CAMEL }
+        else if f == "downloadLimit" { mask = mask | TG_DL_LIMIT }
+        else if f == "downloadLimited" { mask = mask | TG_DL_LIMITED }
+        else if f == "uploadLimit" { mask = mask | TG_UL_LIMIT }
+        else if f == "uploadLimited" { mask = mask | TG_UL_LIMITED }
+        else if f == "labels" { mask = mask | TG_LABELS }
+        else if f == "magnetLink" { mask = mask | TG_MAGNET }
+        else if f == "files" { mask = mask | TG_FILES }
+        else if f == "fileStats" { mask = mask | TG_FILE_STATS }
+        else if f == "wanted" { mask = mask | TG_WANTED }
+        else if f == "priorities" { mask = mask | TG_PRIORITIES }
+        else if f == "trackers" { mask = mask | TG_TRACKERS }
+        else if f == "trackerStats" { mask = mask | TG_TRACKER_STATS }
+        else if f == "peers" { mask = mask | TG_PEERS }
+    }
+    mask
+}
+
 priv fn handle_torrent_get(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
@@ -1788,18 +1934,8 @@ priv fn handle_torrent_get(
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let ids = extract_ids(engine, args)
     let fields_opt = get_str_list(args, "fields")
-    let need_files = want_field(fields_opt, "files")
-        || want_field(fields_opt, "fileStats")
-        || want_field(fields_opt, "wanted")
-        || want_field(fields_opt, "priorities")
-    let need_trackers = want_field(fields_opt, "trackers") || want_field(fields_opt, "trackerStats")
-    let need_peers = want_field(fields_opt, "peers")
-    let need_magnet = want_field(fields_opt, "magnetLink")
-    let need_prefs = want_field(fields_opt, "honorsSessionLimits")
-        || want_field(fields_opt, "downloadLimit")
-        || want_field(fields_opt, "downloadLimited")
-        || want_field(fields_opt, "uploadLimit")
-        || want_field(fields_opt, "uploadLimited")
+    let mask = compute_torrent_field_mask(fields_opt)
+    let need_prefs = (mask & (TG_HONORS_LIM | TG_DL_LIMIT | TG_DL_LIMITED | TG_UL_LIMIT | TG_UL_LIMITED)) != 0
 
     // Lazily load sidecar torrent_prefs.json ONCE into EngineState memory (zero disk I/O per RPC!).
     if need_prefs {
@@ -1820,107 +1956,24 @@ priv fn handle_torrent_get(
     }
 
     let now_s = bitblood.engine.now_unix_secs()
-    let views = std.sync.Shared.with_mutex(engine) { eng =>
-        let out_views: Vec<RpcTorrentView> = Vec.with_capacity(eng.torrents.len())
+    let has_heavy = (mask & (TG_FILES | TG_FILE_STATS | TG_TRACKERS | TG_TRACKER_STATS | TG_MAGNET)) != 0
+    std.sync.Shared.with_mutex(engine) { eng =>
+        let per_t: u64 = if has_heavy { 2400 } else { 512 }
+        let est_n = if ids is .Some(l) { l.len() } else { eng.torrents.len() }
+        let out = std.bytes.Bytes.with_capacity(est_n * per_t + 64)
+        out.push_str("{\"arguments\":{\"torrents\":[")
+        let emitted: u64 = 0
         for i in 0..eng.torrents.len() {
             let tid = eng.torrents[i].id
             let matched = if ids is .Some(list) { list.contains(tid) } else { true }
             if !matched {
                 continue
             }
+            if emitted > 0 { out.push_byte(',') }
+            emitted += 1
             let t = eng.torrents[i]
-            let snap = t.snapshot()
-            let files: Vec<RpcFileInfo> = []
-            if need_files {
-                if t.meta is .Some(m) {
-                    for fi in 0..m.files.len() {
-                        let f = m.files[fi]
-                        let rel_name = if m.is_multi_file {
-                            let cur = m.name.clone()
-                            for pi in 0..f.path.len() {
-                                cur = "${cur}/${f.path[pi]}"
-                            }
-                            cur
-                        } else {
-                            m.name.clone()
-                        }
-                        let done_bytes = if t.picker is .Some(p) {
-                            compute_file_bytes_completed(f.offset, f.length, m.piece_length, p.have)
-                        } else {
-                            0
-                        }
-                        files.push(RpcFileInfo {
-                            name: rel_name,
-                            length: f.length,
-                            bytes_completed: done_bytes,
-                        })
-                    }
-                }
-            }
-            let t_stats: Vec<RpcTrackerInfo> = []
-            if need_trackers {
-                if t.tracker_entries.len() > 0 {
-                    for ti in 0..t.tracker_entries.len() {
-                        let te = t.tracker_entries[ti]
-                        t_stats.push(RpcTrackerInfo {
-                            url: te.url.clone(),
-                            tier: te.tier,
-                            last_announce_at: te.last_announce_at,
-                            next_announce_at: te.next_announce_at,
-                            failures: te.failures,
-                            last_error: te.last_error.clone(),
-                            seeders: te.seeders,
-                            leechers: te.leechers,
-                            last_peer_count: te.last_peer_count,
-                        })
-                    }
-                } else {
-                    for ti in 0..t.trackers.len() {
-                        t_stats.push(RpcTrackerInfo {
-                            url: t.trackers[ti].clone(),
-                            tier: ti,
-                            last_announce_at: 0,
-                            next_announce_at: 0,
-                            failures: 0u32,
-                            last_error: "",
-                            seeders: 0u32,
-                            leechers: 0u32,
-                            last_peer_count: 0u32,
-                        })
-                    }
-                }
-            }
-            let peer_views: Vec<RpcPeerInfo> = []
-            if need_peers {
-                for pi in 0..t.peer_sessions.len() {
-                    let ps = t.peer_sessions[pi]
-                    let rx_bps = ps.dl_window.rate_bps(now_s)
-                    let tx_bps = ps.ul_window.rate_bps(now_s)
-                    let rx_recent = ps.last_rx_block_s > 0 && now_s >= ps.last_rx_block_s && (now_s - ps.last_rx_block_s) <= 10
-                    let tx_recent = ps.last_tx_block_s > 0 && now_s >= ps.last_tx_block_s && (now_s - ps.last_tx_block_s) <= 10
-                    peer_views.push(RpcPeerInfo {
-                        address: ps.addr.to_ip_string(),
-                        port: ps.addr.port,
-                        is_inbound: ps.is_inbound,
-                        is_encrypted: ps.is_encrypted,
-                        am_choking: ps.am_choking,
-                        peer_choking: ps.peer_choking,
-                        am_interested: ps.am_interested,
-                        peer_interested: ps.peer_interested,
-                        rate_to_client: rx_bps,
-                        rate_to_peer: tx_bps,
-                        is_downloading_from: (!ps.peer_choking && ps.am_interested) || rx_recent || rx_bps > 0,
-                        is_uploading_to: (!ps.am_choking && ps.peer_interested) || tx_recent || tx_bps > 0,
-                    })
-                }
-            }
-            let mag = if need_magnet {
-                build_magnet_link(snap.info_hash_hex, snap.name, snap.trackers)
-            } else {
-                ""
-            }
             let prefs = if need_prefs {
-                if eng.torrent_prefs_cache.get_view(snap.info_hash_hex) is .Some(cached_p) {
+                if eng.torrent_prefs_cache.get_view(t.info_hash_hex) is .Some(cached_p) {
                     duplicate_torrent_prefs(cached_p)
                 } else {
                     TorrentRpcPrefs {}
@@ -1928,35 +1981,16 @@ priv fn handle_torrent_get(
             } else {
                 TorrentRpcPrefs {}
             }
-            let fw: Vec<bool> = if need_files { t.file_wanted.clone() } else { [] }
-            let fp: Vec<i8> = if need_files { t.file_priorities.clone() } else { [] }
-            out_views.push(RpcTorrentView {
-                snap: move snap,
-                files: move files,
-                file_wanted: move fw,
-                file_priorities: move fp,
-                tracker_stats: move t_stats,
-                peers: move peer_views,
-                magnet_link: mag,
-                prefs: move prefs,
-            })
+            encode_torrent_direct(t, prefs, mask, now_s, mut out)
         }
-        move out_views
+        out.push_str("]},\"result\":\"success\"")
+        if tag_opt is .Some(tag) {
+            out.push_str(",\"tag\":")
+            out.push_i64(tag)
+        }
+        out.push_byte('}')
+        out.into_str() ?? "{\"arguments\":{\"torrents\":[]},\"result\":\"success\"}"
     }
-
-    let out = std.bytes.Bytes.with_capacity(views.len() * 384 + 64)
-    out.push_str("{\"arguments\":{\"torrents\":[")
-    for i in 0..views.len() {
-        if i > 0 { out.push_byte(',') }
-        encode_torrent_view(views[i], fields_opt, mut out)
-    }
-    out.push_str("]},\"result\":\"success\"")
-    if tag_opt is .Some(tag) {
-        out.push_str(",\"tag\":")
-        out.push_i64(tag)
-    }
-    out.push_byte('}')
-    out.into_str() ?? "{\"arguments\":{\"torrents\":[]},\"result\":\"success\"}"
 }
 
 priv fn handle_torrent_add(
@@ -2188,6 +2222,7 @@ priv fn handle_torrent_set(
                 need_persist = true
             }
             if need_persist {
+                eng.mark_torrent_changed(i)
                 eng.persist_by_index(i)
             }
 
@@ -2276,6 +2311,9 @@ priv fn handle_torrent_set(
             std.sync.Shared.with_mutex(engine) { mut eng =>
                 eng.torrent_prefs_cache.insert(h.clone(), move p)
                 eng.torrent_prefs_loaded = true
+                if eng.find_by_hash(h) is .Some(idx) {
+                    eng.mark_torrent_changed(idx)
+                }
             }
         }
         save_prefs_map(cfg_dir, all_prefs)
@@ -2398,6 +2436,7 @@ priv fn handle_torrent_set_location(
             for mi in 0..moved_ids.len() {
                 if eng.find_by_id(moved_ids[mi]) is .Some(idx) {
                     eng.torrents[idx].download_dir = confined_loc.clone()
+                    eng.mark_torrent_changed(idx)
                     eng.persist_by_index(idx)
                 }
             }
@@ -2416,84 +2455,555 @@ priv fn format_add_result(r: bitblood.engine.AddResult, tag_opt: Option<i64>) ->
     wrap_rpc_ok(body, tag_opt)
 }
 
-priv fn encode_torrent_view(
-    v: RpcTorrentView,
-    fields_opt: Option<Vec<str>>,
+priv fn push_fast_f64(mut out: std.bytes.Bytes, v: f64) {
+    if v == 0.0 {
+        out.push_byte('0')
+    } else if v == 1.0 {
+        out.push_byte('1')
+    } else if v == 2.0 {
+        out.push_byte('2')
+    } else {
+        out.push_str("${v}")
+    }
+}
+
+priv fn push_percent_component_bytes(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b = bs[i]
+        let safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if !safe {
+            if i > run_start {
+                out.push_bytes(bs[run_start..i])
+            }
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Upper)
+            run_start = i + 1
+        }
+    }
+    if run_start < n {
+        out.push_bytes(bs[run_start..n])
+    }
+}
+
+priv fn push_magnet_link_json(mut out: std.bytes.Bytes, hash_hex: str, name: str, trackers: [str]) {
+    out.push_str("\"magnet:?xt=urn:btih:")
+    out.push_str(hash_hex)
+    if !name.is_empty() {
+        out.push_str("&dn=")
+        push_percent_component_bytes(mut out, name)
+    }
+    for i in 0..trackers.len() {
+        if !trackers[i].is_empty() {
+            out.push_str("&tr=")
+            push_percent_component_bytes(mut out, trackers[i])
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_escaped_inner(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b = bs[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > run_start {
+                out.push_bytes(bs[run_start..i])
+            }
+            if b == '"' {
+                out.push_str("\\\"")
+            } else if b == '\\' {
+                out.push_str("\\\\")
+            } else if b == '\n' {
+                out.push_str("\\n")
+            } else if b == '\r' {
+                out.push_str("\\r")
+            } else if b == '\t' {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+            }
+            run_start = i + 1
+        }
+    }
+    if run_start < n {
+        out.push_bytes(bs[run_start..n])
+    }
+}
+
+priv fn push_scrape_url_json(mut out: std.bytes.Bytes, announce: str) {
+    let marker = "/announce"
+    if announce.ends_with(marker) {
+        let bs: [u8] = announce
+        let plen = bs.len() - marker.len()
+        out.push_byte('"')
+        let prefix_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(bs[0..plen])?)
+        } catch {
+            _ => .None,
+        }
+        if prefix_opt is .Some(prefix) {
+            push_json_escaped_inner(mut out, prefix)
+            out.push_str("/scrape")
+        }
+        out.push_byte('"')
+    } else {
+        out.push_str("\"\"")
+    }
+}
+
+priv fn encode_torrent_direct(
+    t: bitblood.engine.TorrentState,
+    p: TorrentRpcPrefs,
+    mask: u64,
+    now_s: i64,
     mut out: std.bytes.Bytes,
 ) {
-    let s = v.snap
-    let p = v.prefs
-    let ratio: f64 = if s.downloaded > 0 {
-        s.uploaded.to_f64() / s.downloaded.to_f64()
-    } else if s.total_size > 0 && s.uploaded > 0 {
-        s.uploaded.to_f64() / s.total_size.to_f64()
+    let has_meta = t.meta.is_some()
+    let total_size: u64 = if t.meta is .Some(m) { m.total_length } else { 0 }
+    let verified: u64 = if t.picker is .Some(pk) { pk.verified_bytes() } else { 0 }
+    let (left, wanted_total): (u64, u64) = if t.picker is .Some(pk) {
+        (pk.wanted_bytes_remaining(), pk.wanted_bytes_total())
     } else {
-        0.0
+        let l = if total_size >= verified { total_size - verified } else { 0 }
+        (l, total_size)
     }
-    let err_code: i64 = if s.error_string.is_empty() { 0 } else { 3 }
-    let seed_ratio_limit: f64 = s.seed_ratio_limit_x100.to_f64() / 100.0
-    let activity_date: i64 = if s.last_activity_ms > 0 { s.last_activity_ms / 1000 } else { s.added_at }
+    let pct: f64 = if !has_meta {
+        0.0
+    } else if wanted_total == 0 {
+        if total_size == 0 { 1.0 } else { 0.0 }
+    } else if left == 0 {
+        1.0
+    } else {
+        (wanted_total - left).to_f64() / wanted_total.to_f64()
+    }
+    let is_finished = t.finalized && left == 0 && has_meta
 
     let first = true
     out.push_byte('{')
 
-    if want_field(fields_opt, "id") { push_field_i64(mut out, mut first, "id", s.id) }
-    if want_field(fields_opt, "hashString") { push_field_str(mut out, mut first, "hashString", s.info_hash_hex) }
-    if want_field(fields_opt, "name") { push_field_str(mut out, mut first, "name", s.name) }
-    if want_field(fields_opt, "status") { push_field_i64(mut out, mut first, "status", s.status) }
-    if want_field(fields_opt, "downloadDir") { push_field_str(mut out, mut first, "downloadDir", s.download_dir) }
-    if want_field(fields_opt, "totalSize") { push_field_u64(mut out, mut first, "totalSize", s.total_size) }
-    if want_field(fields_opt, "sizeWhenDone") { push_field_u64(mut out, mut first, "sizeWhenDone", s.total_size) }
-    if want_field(fields_opt, "leftUntilDone") { push_field_u64(mut out, mut first, "leftUntilDone", s.left_until_done) }
-    if want_field(fields_opt, "haveValid") { push_field_u64(mut out, mut first, "haveValid", s.verified_bytes) }
-    if want_field(fields_opt, "haveUnchecked") { push_field_u64(mut out, mut first, "haveUnchecked", 0) }
-    if want_field(fields_opt, "percentDone") { push_field(mut out, mut first, "percentDone", "${s.percent_done}") }
-    if want_field(fields_opt, "metadataPercentComplete") { push_field(mut out, mut first, "metadataPercentComplete", "${s.metadata_percent_complete}") }
-    if want_field(fields_opt, "rateDownload") { push_field_u64(mut out, mut first, "rateDownload", s.rate_download) }
-    if want_field(fields_opt, "rateUpload") { push_field_u64(mut out, mut first, "rateUpload", s.rate_upload) }
-    if want_field(fields_opt, "uploadedEver") { push_field_u64(mut out, mut first, "uploadedEver", s.uploaded) }
-    if want_field(fields_opt, "downloadedEver") { push_field_u64(mut out, mut first, "downloadedEver", s.downloaded) }
-    if want_field(fields_opt, "uploadRatio") { push_field(mut out, mut first, "uploadRatio", "${ratio}") }
-    if want_field(fields_opt, "addedDate") { push_field_i64(mut out, mut first, "addedDate", s.added_at) }
-    if want_field(fields_opt, "doneDate") { push_field_i64(mut out, mut first, "doneDate", s.done_at) }
-    if want_field(fields_opt, "activityDate") { push_field_i64(mut out, mut first, "activityDate", activity_date) }
-    if want_field(fields_opt, "eta") { push_field_i64(mut out, mut first, "eta", s.eta) }
-    if want_field(fields_opt, "error") { push_field_i64(mut out, mut first, "error", err_code) }
-    if want_field(fields_opt, "errorString") { push_field_str(mut out, mut first, "errorString", s.error_string) }
-    if want_field(fields_opt, "isFinished") { push_field_bool(mut out, mut first, "isFinished", s.is_finished) }
-    if want_field(fields_opt, "isStalled") { push_field_bool(mut out, mut first, "isStalled", false) }
-    if want_field(fields_opt, "isPrivate") { push_field_bool(mut out, mut first, "isPrivate", s.is_private) }
-    if want_field(fields_opt, "peersConnected") { push_field_u64(mut out, mut first, "peersConnected", s.peers_connected) }
-    if want_field(fields_opt, "peersSendingToUs") { push_field_u64(mut out, mut first, "peersSendingToUs", s.peers_sending_to_us) }
-    if want_field(fields_opt, "peersGettingFromUs") { push_field_u64(mut out, mut first, "peersGettingFromUs", s.peers_getting_from_us) }
-    if want_field(fields_opt, "queuePosition") { push_field_i64(mut out, mut first, "queuePosition", s.queue_position) }
-    if want_field(fields_opt, "pieceCount") { push_field_u64(mut out, mut first, "pieceCount", s.piece_count) }
-    if want_field(fields_opt, "pieceSize") { push_field_u64(mut out, mut first, "pieceSize", s.piece_size) }
-    if want_field(fields_opt, "seedRatioMode") { push_field_i64(mut out, mut first, "seedRatioMode", s.seed_ratio_mode) }
-    if want_field(fields_opt, "seedRatioLimit") { push_field(mut out, mut first, "seedRatioLimit", "${seed_ratio_limit}") }
-    if want_field(fields_opt, "seedIdleMode") { push_field_i64(mut out, mut first, "seedIdleMode", s.seed_idle_mode) }
-    if want_field(fields_opt, "seedIdleLimit") { push_field_u64(mut out, mut first, "seedIdleLimit", s.seed_idle_limit) }
-    if want_field(fields_opt, "honorsSessionLimits") { push_field_bool(mut out, mut first, "honorsSessionLimits", p.honors_session_limits) }
-    if want_field(fields_opt, "sequential-download") { push_field_bool(mut out, mut first, "sequential-download", s.sequential_download) }
-    if want_field(fields_opt, "sequentialDownload") { push_field_bool(mut out, mut first, "sequentialDownload", s.sequential_download) }
-    if want_field(fields_opt, "downloadLimit") { push_field_u64(mut out, mut first, "downloadLimit", p.download_limit) }
-    if want_field(fields_opt, "downloadLimited") { push_field_bool(mut out, mut first, "downloadLimited", p.download_limited) }
-    if want_field(fields_opt, "uploadLimit") { push_field_u64(mut out, mut first, "uploadLimit", p.upload_limit) }
-    if want_field(fields_opt, "uploadLimited") { push_field_bool(mut out, mut first, "uploadLimited", p.upload_limited) }
-    if want_field(fields_opt, "labels") {
-        push_field_key(mut out, mut first, "labels")
-        push_json_str_array(mut out, s.labels)
+    if (mask & TG_ID) != 0 { push_field_i64(mut out, mut first, "id", t.id) }
+    if (mask & TG_HASH) != 0 { push_field_str(mut out, mut first, "hashString", t.info_hash_hex) }
+    if (mask & TG_NAME) != 0 { push_field_str(mut out, mut first, "name", t.name) }
+    if (mask & TG_STATUS) != 0 { push_field_i64(mut out, mut first, "status", t.status) }
+    if (mask & TG_DL_DIR) != 0 { push_field_str(mut out, mut first, "downloadDir", t.download_dir) }
+    if (mask & TG_TOTAL_SIZE) != 0 { push_field_u64(mut out, mut first, "totalSize", total_size) }
+    if (mask & TG_SIZE_WHEN_DONE) != 0 { push_field_u64(mut out, mut first, "sizeWhenDone", total_size) }
+    if (mask & TG_LEFT) != 0 { push_field_u64(mut out, mut first, "leftUntilDone", left) }
+    if (mask & TG_HAVE_VALID) != 0 { push_field_u64(mut out, mut first, "haveValid", verified) }
+    if (mask & TG_HAVE_UNCHECKED) != 0 { push_field_u64(mut out, mut first, "haveUnchecked", 0) }
+    if (mask & TG_PCT_DONE) != 0 {
+        push_field_key(mut out, mut first, "percentDone")
+        push_fast_f64(mut out, pct)
     }
-    if want_field(fields_opt, "magnetLink") { push_field_str(mut out, mut first, "magnetLink", v.magnet_link) }
-    if want_field(fields_opt, "files") { push_field(mut out, mut first, "files", encode_files_json(v.files)) }
-    if want_field(fields_opt, "fileStats") { push_field(mut out, mut first, "fileStats", encode_file_stats_json(v.files, v.file_wanted, v.file_priorities)) }
-    if want_field(fields_opt, "wanted") { push_field(mut out, mut first, "wanted", encode_wanted_json(v.files.len(), v.file_wanted)) }
-    if want_field(fields_opt, "priorities") { push_field(mut out, mut first, "priorities", encode_priorities_json(v.files.len(), v.file_priorities)) }
-    if want_field(fields_opt, "trackers") { push_field(mut out, mut first, "trackers", encode_trackers_json(v.tracker_stats)) }
-    if want_field(fields_opt, "trackerStats") { push_field(mut out, mut first, "trackerStats", encode_tracker_stats_json(v.tracker_stats, s.status)) }
-    if want_field(fields_opt, "peers") { push_field(mut out, mut first, "peers", encode_peers_json(v.peers)) }
+    if (mask & TG_META_PCT) != 0 {
+        push_field_key(mut out, mut first, "metadataPercentComplete")
+        out.push_byte(if has_meta { '1' } else { '0' })
+    }
+    if (mask & TG_RATE_DL) != 0 { push_field_u64(mut out, mut first, "rateDownload", t.rate_download) }
+    if (mask & TG_RATE_UL) != 0 { push_field_u64(mut out, mut first, "rateUpload", t.rate_upload) }
+    if (mask & TG_UPLOADED) != 0 { push_field_u64(mut out, mut first, "uploadedEver", t.uploaded) }
+    if (mask & TG_DOWNLOADED) != 0 { push_field_u64(mut out, mut first, "downloadedEver", t.downloaded) }
+    if (mask & TG_RATIO) != 0 {
+        let ratio: f64 = if t.downloaded > 0 {
+            t.uploaded.to_f64() / t.downloaded.to_f64()
+        } else if total_size > 0 && t.uploaded > 0 {
+            t.uploaded.to_f64() / total_size.to_f64()
+        } else {
+            0.0
+        }
+        push_field_key(mut out, mut first, "uploadRatio")
+        push_fast_f64(mut out, ratio)
+    }
+    if (mask & TG_ADDED) != 0 { push_field_i64(mut out, mut first, "addedDate", t.added_at) }
+    if (mask & TG_DONE) != 0 { push_field_i64(mut out, mut first, "doneDate", t.done_at) }
+    if (mask & TG_ACTIVITY) != 0 {
+        let activity_date: i64 = if t.last_activity_ms > 0 { t.last_activity_ms / 1000 } else { t.added_at }
+        push_field_i64(mut out, mut first, "activityDate", activity_date)
+    }
+    if (mask & TG_ETA) != 0 { push_field_i64(mut out, mut first, "eta", t.compute_eta()) }
+    if (mask & TG_ERROR) != 0 {
+        let err_code: i64 = if t.error_string.is_empty() { 0 } else { 3 }
+        push_field_i64(mut out, mut first, "error", err_code)
+    }
+    if (mask & TG_ERROR_STR) != 0 { push_field_str(mut out, mut first, "errorString", t.error_string) }
+    if (mask & TG_IS_FIN) != 0 { push_field_bool(mut out, mut first, "isFinished", is_finished) }
+    if (mask & TG_IS_STALLED) != 0 { push_field_bool(mut out, mut first, "isStalled", false) }
+    if (mask & TG_IS_PRIV) != 0 { push_field_bool(mut out, mut first, "isPrivate", t.is_private) }
+    if (mask & TG_PEERS_CONN) != 0 { push_field_u64(mut out, mut first, "peersConnected", t.connected_peers.len()) }
+    if (mask & TG_PEERS_SEND) != 0 { push_field_u64(mut out, mut first, "peersSendingToUs", t.peers_sending_to_us) }
+    if (mask & TG_PEERS_GET) != 0 { push_field_u64(mut out, mut first, "peersGettingFromUs", t.peers_getting_from_us) }
+    if (mask & TG_QUEUE_POS) != 0 { push_field_i64(mut out, mut first, "queuePosition", t.queue_position) }
+    if (mask & TG_PIECE_COUNT) != 0 {
+        let pc: u64 = if t.meta is .Some(m) { m.piece_count() } else { 0 }
+        push_field_u64(mut out, mut first, "pieceCount", pc)
+    }
+    if (mask & TG_PIECE_SIZE) != 0 {
+        let psz: u64 = if t.meta is .Some(m) { m.piece_length } else { 0 }
+        push_field_u64(mut out, mut first, "pieceSize", psz)
+    }
+    if (mask & TG_RATIO_MODE) != 0 { push_field_i64(mut out, mut first, "seedRatioMode", t.seed_ratio_mode) }
+    if (mask & TG_RATIO_LIMIT) != 0 {
+        let seed_ratio_limit: f64 = t.seed_ratio_limit_x100.to_f64() / 100.0
+        push_field_key(mut out, mut first, "seedRatioLimit")
+        push_fast_f64(mut out, seed_ratio_limit)
+    }
+    if (mask & TG_IDLE_MODE) != 0 { push_field_i64(mut out, mut first, "seedIdleMode", t.seed_idle_mode) }
+    if (mask & TG_IDLE_LIMIT) != 0 { push_field_u64(mut out, mut first, "seedIdleLimit", t.seed_idle_limit) }
+    if (mask & TG_HONORS_LIM) != 0 { push_field_bool(mut out, mut first, "honorsSessionLimits", p.honors_session_limits) }
+    if (mask & TG_SEQ_KEBAB) != 0 { push_field_bool(mut out, mut first, "sequential-download", t.sequential_download) }
+    if (mask & TG_SEQ_CAMEL) != 0 { push_field_bool(mut out, mut first, "sequentialDownload", t.sequential_download) }
+    if (mask & TG_DL_LIMIT) != 0 { push_field_u64(mut out, mut first, "downloadLimit", p.download_limit) }
+    if (mask & TG_DL_LIMITED) != 0 { push_field_bool(mut out, mut first, "downloadLimited", p.download_limited) }
+    if (mask & TG_UL_LIMIT) != 0 { push_field_u64(mut out, mut first, "uploadLimit", p.upload_limit) }
+    if (mask & TG_UL_LIMITED) != 0 { push_field_bool(mut out, mut first, "uploadLimited", p.upload_limited) }
+    if (mask & TG_LABELS) != 0 {
+        push_field_key(mut out, mut first, "labels")
+        push_json_str_array(mut out, t.labels)
+    }
+    if (mask & TG_MAGNET) != 0 {
+        push_field_key(mut out, mut first, "magnetLink")
+        push_magnet_link_json(mut out, t.info_hash_hex, t.name, t.trackers)
+    }
+    if (mask & TG_FILES) != 0 {
+        push_field_key(mut out, mut first, "files")
+        push_files_json_direct(t, mut out)
+    }
+    if (mask & TG_FILE_STATS) != 0 {
+        push_field_key(mut out, mut first, "fileStats")
+        push_file_stats_json_direct(t, mut out)
+    }
+    if (mask & TG_WANTED) != 0 {
+        push_field_key(mut out, mut first, "wanted")
+        let n_files: u64 = if t.meta is .Some(m) { m.files.len() } else { 0 }
+        out.push_byte('[')
+        for fi in 0..n_files {
+            if fi > 0 { out.push_byte(',') }
+            let w = if fi < t.file_wanted.len() { t.file_wanted[fi] } else { true }
+            out.push_byte(if w { '1' } else { '0' })
+        }
+        out.push_byte(']')
+    }
+    if (mask & TG_PRIORITIES) != 0 {
+        push_field_key(mut out, mut first, "priorities")
+        let n_files: u64 = if t.meta is .Some(m) { m.files.len() } else { 0 }
+        out.push_byte('[')
+        for fi in 0..n_files {
+            if fi > 0 { out.push_byte(',') }
+            let prio: i64 = if fi < t.file_priorities.len() { t.file_priorities[fi].to_i64() } else { 0 }
+            out.push_i64(prio)
+        }
+        out.push_byte(']')
+    }
+    if (mask & TG_TRACKERS) != 0 {
+        push_field_key(mut out, mut first, "trackers")
+        push_trackers_json_direct(t, mut out)
+    }
+    if (mask & TG_TRACKER_STATS) != 0 {
+        push_field_key(mut out, mut first, "trackerStats")
+        push_tracker_stats_json_direct(t, mut out)
+    }
+    if (mask & TG_PEERS) != 0 {
+        push_field_key(mut out, mut first, "peers")
+        push_peers_json_direct(t, now_s, mut out)
+    }
 
     out.push_byte('}')
+}
+
+priv fn push_files_json_direct(t: bitblood.engine.TorrentState, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    if t.meta is .Some(m) {
+        for fi in 0..m.files.len() {
+            if fi > 0 { out.push_byte(',') }
+            let f = m.files[fi]
+            let done_bytes: u64 = if t.finalized {
+                f.length
+            } else if t.picker is .Some(pk) {
+                compute_file_bytes_completed(f.offset, f.length, m.piece_length, pk.have)
+            } else {
+                0
+            }
+            out.push_str("{\"bytesCompleted\":")
+            out.push_u64(done_bytes)
+            out.push_str(",\"length\":")
+            out.push_u64(f.length)
+            out.push_str(",\"name\":\"")
+            push_json_escaped_inner(mut out, m.name)
+            if m.is_multi_file {
+                for pi in 0..f.path.len() {
+                    out.push_byte('/')
+                    push_json_escaped_inner(mut out, f.path[pi])
+                }
+            }
+            out.push_str("\"}")
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_file_stats_json_direct(t: bitblood.engine.TorrentState, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    if t.meta is .Some(m) {
+        for fi in 0..m.files.len() {
+            if fi > 0 { out.push_byte(',') }
+            let f = m.files[fi]
+            let done_bytes: u64 = if t.finalized {
+                f.length
+            } else if t.picker is .Some(pk) {
+                compute_file_bytes_completed(f.offset, f.length, m.piece_length, pk.have)
+            } else {
+                0
+            }
+            let wanted = if fi < t.file_wanted.len() { t.file_wanted[fi] } else { true }
+            let prio: i64 = if fi < t.file_priorities.len() { t.file_priorities[fi].to_i64() } else { 0 }
+            out.push_str("{\"bytesCompleted\":")
+            out.push_u64(done_bytes)
+            out.push_str(",\"wanted\":")
+            out.push_str(json_bool_str(wanted))
+            out.push_str(",\"priority\":")
+            out.push_i64(prio)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_url_host_json(mut out: std.bytes.Bytes, url: str) {
+    let bs: [u8] = url
+    let n = bs.len()
+    let start: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else if url.starts_with("udp://") {
+        6
+    } else {
+        0
+    }
+    let end = n
+    for i in start..n {
+        if bs[i] == '/' {
+            end = i
+            break
+        }
+    }
+    // Trim leading/trailing spaces and extract host (strip :port or [ipv6]:port).
+    while start < end && bs[start] == ' ' { start += 1 }
+    while end > start && bs[end - 1] == ' ' { end -= 1 }
+    if start < end && bs[start] == '[' {
+        let close = end
+        for i in (start + 1)..end {
+            if bs[i] == ']' {
+                close = i
+                break
+            }
+        }
+        start += 1
+        end = close
+    } else {
+        let colons: u64 = 0
+        let first_c: u64 = end
+        for i in start..end {
+            if bs[i] == ':' {
+                if colons == 0 { first_c = i }
+                colons += 1
+            }
+        }
+        if colons == 1 {
+            end = first_c
+        }
+    }
+    out.push_byte('"')
+    for i in start..end {
+        let b = bs[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb == '"' {
+            out.push_str("\\\"")
+        } else if lb == '\\' {
+            out.push_str("\\\\")
+        } else if lb >= 0x20u8 {
+            out.push_byte(lb)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_trackers_json_direct(t: bitblood.engine.TorrentState, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    if t.tracker_entries.len() > 0 {
+        for i in 0..t.tracker_entries.len() {
+            if i > 0 { out.push_byte(',') }
+            let te = t.tracker_entries[i]
+            out.push_str("{\"id\":")
+            out.push_u64(i)
+            out.push_str(",\"announce\":")
+            push_json_escaped(mut out, te.url)
+            out.push_str(",\"scrape\":")
+            push_scrape_url_json(mut out, te.url)
+            out.push_str(",\"sitename\":")
+            push_url_host_json(mut out, te.url)
+            out.push_str(",\"tier\":")
+            out.push_u64(te.tier)
+            out.push_byte('}')
+        }
+    } else {
+        for i in 0..t.trackers.len() {
+            if i > 0 { out.push_byte(',') }
+            let u = t.trackers[i]
+            out.push_str("{\"id\":")
+            out.push_u64(i)
+            out.push_str(",\"announce\":")
+            push_json_escaped(mut out, u)
+            out.push_str(",\"scrape\":")
+            push_scrape_url_json(mut out, u)
+            out.push_str(",\"sitename\":")
+            push_url_host_json(mut out, u)
+            out.push_str(",\"tier\":")
+            out.push_u64(i)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_tracker_stats_json_direct(t: bitblood.engine.TorrentState, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let ann_state: i64 = if t.status == bitblood.engine.STATUS_STOPPED { 0 } else { 1 }
+    if t.tracker_entries.len() > 0 {
+        for i in 0..t.tracker_entries.len() {
+            if i > 0 { out.push_byte(',') }
+            let te = t.tracker_entries[i]
+            let has_ann = te.last_announce_at > 0
+            let succeeded = has_ann && te.failures == 0u32 && te.last_error.is_empty()
+            let seeders_val: i64 = if succeeded { te.seeders.to_i64() } else { -1 }
+            let leechers_val: i64 = if succeeded { te.leechers.to_i64() } else { -1 }
+            out.push_str("{\"id\":")
+            out.push_u64(i)
+            out.push_str(",\"announce\":")
+            push_json_escaped(mut out, te.url)
+            out.push_str(",\"scrape\":")
+            push_scrape_url_json(mut out, te.url)
+            out.push_str(",\"sitename\":")
+            push_url_host_json(mut out, te.url)
+            out.push_str(",\"host\":")
+            push_url_host_json(mut out, te.url)
+            out.push_str(",\"tier\":")
+            out.push_u64(te.tier)
+            out.push_str(",\"announceState\":")
+            out.push_i64(ann_state)
+            out.push_str(",\"scrapeState\":0,\"hasAnnounced\":")
+            out.push_str(json_bool_str(has_ann))
+            out.push_str(",\"hasScraped\":false,\"lastAnnounceSucceeded\":")
+            out.push_str(json_bool_str(succeeded))
+            out.push_str(",\"lastAnnounceTime\":")
+            out.push_i64(te.last_announce_at)
+            out.push_str(",\"lastAnnouncePeerCount\":")
+            out.push_u64(te.last_peer_count.to_u64())
+            out.push_str(",\"lastAnnounceResult\":")
+            if !has_ann {
+                out.push_str("\"\"")
+            } else if !te.last_error.is_empty() {
+                push_json_escaped(mut out, te.last_error)
+            } else {
+                out.push_str("\"Success\"")
+            }
+            out.push_str(",\"nextAnnounceTime\":")
+            out.push_i64(te.next_announce_at)
+            out.push_str(",\"seederCount\":")
+            out.push_i64(seeders_val)
+            out.push_str(",\"leecherCount\":")
+            out.push_i64(leechers_val)
+            out.push_str(",\"downloadCount\":-1}")
+        }
+    } else {
+        for i in 0..t.trackers.len() {
+            if i > 0 { out.push_byte(',') }
+            let u = t.trackers[i]
+            out.push_str("{\"id\":")
+            out.push_u64(i)
+            out.push_str(",\"announce\":")
+            push_json_escaped(mut out, u)
+            out.push_str(",\"scrape\":")
+            push_scrape_url_json(mut out, u)
+            out.push_str(",\"sitename\":")
+            push_url_host_json(mut out, u)
+            out.push_str(",\"host\":")
+            push_url_host_json(mut out, u)
+            out.push_str(",\"tier\":")
+            out.push_u64(i)
+            out.push_str(",\"announceState\":")
+            out.push_i64(ann_state)
+            out.push_str(",\"scrapeState\":0,\"hasAnnounced\":false,\"hasScraped\":false,\"lastAnnounceSucceeded\":false,\"lastAnnounceTime\":0,\"lastAnnouncePeerCount\":0,\"lastAnnounceResult\":\"\",\"nextAnnounceTime\":0,\"seederCount\":-1,\"leecherCount\":-1,\"downloadCount\":-1}")
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_peers_json_direct(t: bitblood.engine.TorrentState, now_s: i64, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for pi in 0..t.peer_sessions.len() {
+        if pi > 0 { out.push_byte(',') }
+        let ps = t.peer_sessions[pi]
+        let rx_bps = ps.dl_window.rate_bps(now_s)
+        let tx_bps = ps.ul_window.rate_bps(now_s)
+        let rx_recent = ps.last_rx_block_s > 0 && now_s >= ps.last_rx_block_s && (now_s - ps.last_rx_block_s) <= 10
+        let tx_recent = ps.last_tx_block_s > 0 && now_s >= ps.last_tx_block_s && (now_s - ps.last_tx_block_s) <= 10
+        let is_dl = (!ps.peer_choking && ps.am_interested) || rx_recent || rx_bps > 0
+        let is_ul = (!ps.am_choking && ps.peer_interested) || tx_recent || tx_bps > 0
+        let addr_s = ps.addr.to_ip_string()
+        out.push_str("{\"address\":")
+        push_json_escaped(mut out, addr_s)
+        out.push_str(",\"port\":")
+        out.push_u64(ps.addr.port.to_u64())
+        out.push_str(",\"clientName\":\"\",\"clientIsChoked\":")
+        out.push_str(json_bool_str(ps.peer_choking))
+        out.push_str(",\"clientIsInterested\":")
+        out.push_str(json_bool_str(ps.am_interested))
+        out.push_str(",\"peerIsChoked\":")
+        out.push_str(json_bool_str(ps.am_choking))
+        out.push_str(",\"peerIsInterested\":")
+        out.push_str(json_bool_str(ps.peer_interested))
+        out.push_str(",\"isDownloadingFrom\":")
+        out.push_str(json_bool_str(is_dl))
+        out.push_str(",\"isUploadingTo\":")
+        out.push_str(json_bool_str(is_ul))
+        out.push_str(",\"isEncrypted\":")
+        out.push_str(json_bool_str(ps.is_encrypted))
+        out.push_str(",\"isIncoming\":")
+        out.push_str(json_bool_str(ps.is_inbound))
+        out.push_str(",\"isUTP\":false,\"progress\":0.0,\"rateToClient\":")
+        out.push_u64(rx_bps)
+        out.push_str(",\"rateToPeer\":")
+        out.push_u64(tx_bps)
+        out.push_str(",\"flagStr\":\"")
+        if is_dl {
+            out.push_byte('D')
+        } else if ps.am_interested {
+            out.push_byte('d')
+        }
+        if is_ul {
+            out.push_byte('U')
+        } else if ps.peer_interested {
+            out.push_byte('u')
+        }
+        if ps.is_inbound {
+            out.push_byte('I')
+        }
+        out.push_str("\"}")
+    }
+    out.push_byte(']')
 }
 
 priv fn want_field(fields_opt: Option<Vec<str>>, name: str) -> bool {

@@ -771,3 +771,149 @@ test "Transmission 4.1 JSON-RPC 2.0 / RPC v18 adapter, batches, errors, and lega
         assert v17.get_view("jsonrpc").is_none()
     }
 }
+
+test "qBittorrent /api/v2/sync/maindata incremental rid deltas and torrents_removed" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_qbit_delta_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dl_dir = tmp.join("dl")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: false,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let raw1 = bitblood_proto.metainfo.build_single_file_torrent(
+            "DeltaOne.bin",
+            Vec.filled(16384, 0x11u8),
+            16384,
+            .Some("http://tracker.delta.test/announce"),
+        )
+        let raw2 = bitblood_proto.metainfo.build_single_file_torrent(
+            "DeltaTwo.bin",
+            Vec.filled(16384, 0x22u8),
+            16384,
+            .Some("http://tracker.delta.test/announce"),
+        )
+        let a1 = eng.add_torrent_bytes(raw1, .None, false, [])?
+        let a2 = eng.add_torrent_bytes(raw2, .None, false, [])?
+        let h1 = a1.hash_string.clone()
+        let h2 = a2.hash_string.clone()
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+        let qstore = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move qstore)
+
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let qs = qstore.share()
+                defer std.sync.Shared.release_mutex(move qs)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, qs) } {
+                    try {
+                        http.serve_on(lsn, opts) { _ms =>
+                            let s = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if s { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
+
+            let form_opts = http.RequestOptions {
+                headers: [("Content-Type", "application/x-www-form-urlencoded")],
+            }
+
+            // 1. rid=0 -> full_update: true containing both torrents
+            let md0 = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=0")?.text()?,
+            )?
+            let rid1 = md0.get("rid")?.as_i64() ?? 0
+            assert rid1 == 1
+            assert md0.get("full_update")?.as_bool() == .Some(true)
+            assert md0.get("torrents")?.get(h1)?.get("name")?.as_str() == .Some("DeltaOne.bin")
+            assert md0.get("torrents")?.get(h2)?.get("name")?.as_str() == .Some("DeltaTwo.bin")
+
+            // 2. Idle delta poll -> O(1) minimal response (full_update: false, no torrents key)
+            let md_idle_raw = http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=${rid1}")?.text()?
+            assert md_idle_raw.len() < 64
+            let md_idle = std.json.decode<std.json.Value>(md_idle_raw)?
+            let rid_idle = md_idle.get("rid")?.as_i64() ?? 0
+            assert rid_idle > rid1
+            assert md_idle.get("full_update")?.as_bool() == .Some(false)
+            assert md_idle.get_view("torrents").is_none()
+            assert md_idle.get_view("torrents_removed").is_none()
+
+            // 3. Mutate ONLY torrent 1 (pause) -> delta includes ONLY h1, not h2!
+            let p_res = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/pause",
+                http.ClientBody.Text { data: "hashes=${h1}" },
+                form_opts,
+            )?
+            assert p_res.status == 200u16
+
+            let md_chg = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=${rid_idle}")?.text()?,
+            )?
+            let rid2 = md_chg.get("rid")?.as_i64() ?? 0
+            assert rid2 > rid_idle
+            assert md_chg.get("full_update")?.as_bool() == .Some(false)
+            assert md_chg.get("torrents")?.get(h1)?.get("state")?.as_str() == .Some("pausedDL")
+            assert md_chg.get("torrents")?.get_view(h2).is_none()
+
+            // 4. Delete torrent 2 -> delta includes torrents_removed: [h2]
+            let d_res = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/delete",
+                http.ClientBody.Text { data: "hashes=${h2}&deleteFiles=false" },
+                form_opts,
+            )?
+            assert d_res.status == 200u16
+
+            let md_del = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=${rid2}")?.text()?,
+            )?
+            let rid3 = md_del.get("rid")?.as_i64() ?? 0
+            assert rid3 > rid2
+            assert md_del.get("full_update")?.as_bool() == .Some(false)
+            assert md_del.get("torrents_removed")?.len() == 1
+            assert md_del.get("torrents_removed")?.at(0)?.as_str() == .Some(h2.clone())
+
+            // 5. Unfiltered direct /api/v2/torrents/info returns valid JSON with only h1 remaining
+            let info_all = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info")?.text()?,
+            )?
+            assert info_all.len() == 1
+            assert info_all.at(0)?.get("hash")?.as_str() == .Some(h1.clone())
+            assert (info_all.at(0)?.get("magnet_uri")?.as_str() ?? "").starts_with("magnet:?xt=urn:btih:")
+        }
+    }
+}

@@ -1659,3 +1659,120 @@ test "Web UI v2 HTML P1 feature assertions" {
     assert custom.contains("/my-bt/rpc")
     assert custom.contains("/my-bt/events")
 }
+
+test "events O(1) state_version ETag 304 and torrent-get direct serialization parity" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_etag_direct_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dl_dir = tmp.join("dl")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            rpc_authentication_required: false,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent(
+            "Direct.JSON.Test.bin",
+            Vec.filled(32768, 0x77u8),
+            16384,
+            .Some("http://tracker.direct.test:8080/announce"),
+        )
+        let added = eng.add_torrent_bytes(raw_t, .None, false, ["alpha"])?
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Direct torrent-get serialization check (full fields + UI fields).
+        let get_all_resp = bitblood.rpc.dispatch_rpc(
+            shared,
+            "torrent-get",
+            std.json.decode<std.json.Value>("{\"fields\":[\"id\",\"name\",\"hashString\",\"status\",\"totalSize\",\"percentDone\",\"files\",\"fileStats\",\"trackers\",\"trackerStats\",\"magnetLink\",\"peers\",\"labels\"]}")?,
+            .None,
+        )
+        let all_v = std.json.decode<std.json.Value>(get_all_resp)?
+        assert all_v.get("result")?.as_str() == .Some("success")
+        let t0 = all_v.get("arguments")?.get("torrents")?.at(0)?
+        assert t0.get("id")?.as_i64() == .Some(added.id)
+        assert t0.get("name")?.as_str() == .Some("Direct.JSON.Test.bin")
+        assert t0.get("hashString")?.as_str() == .Some(added.hash_string.clone())
+        assert t0.get("totalSize")?.as_u64() == .Some(32768)
+        assert t0.get("files")?.len() == 1
+        assert t0.get("fileStats")?.len() == 1
+        assert t0.get("trackers")?.len() == 1
+        assert t0.get("trackers")?.at(0)?.get("scrape")?.as_str() == .Some("http://tracker.direct.test:8080/scrape")
+        assert t0.get("trackerStats")?.at(0)?.get("host")?.as_str() == .Some("tracker.direct.test")
+        assert (t0.get("magnetLink")?.as_str() ?? "").starts_with("magnet:?xt=urn:btih:")
+
+        // Live /transmission/events O(1) state_version ETag check.
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.rpc.RpcApp(e) } {
+                    try {
+                        http.serve_on(lsn, opts) { _ms =>
+                            let s = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if s { http.TickAction.Stop } else { http.TickAction.Continue }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
+
+            let ev1 = http.Client.get("http://127.0.0.1:${port}/transmission/events", http.RequestOptions {})?
+            assert ev1.status == 200u16
+            let etag1 = ev1.header("ETag") ?? ""
+            assert etag1.starts_with("\"v")
+
+            // Exact If-None-Match -> instant 304 Not Modified without rebuilding snapshot.
+            let ev2 = http.Client.get(
+                "http://127.0.0.1:${port}/transmission/events",
+                http.RequestOptions { headers: [("If-None-Match", etag1.clone())] },
+            )?
+            assert ev2.status == 304u16
+
+            // Stopping the torrent bumps state_version -> ETag changes and returns 200 OK.
+            let _ = bitblood.rpc.dispatch_rpc(
+                shared,
+                "torrent-stop",
+                std.json.decode<std.json.Value>("{\"ids\":[${added.id}]}")?,
+                .None,
+            )
+            let ev3 = http.Client.get(
+                "http://127.0.0.1:${port}/transmission/events",
+                http.RequestOptions { headers: [("If-None-Match", etag1.clone())] },
+            )?
+            assert ev3.status == 200u16
+            let etag3 = ev3.header("ETag") ?? ""
+            assert etag3 != etag1
+            assert etag3.starts_with("\"v")
+            assert ev3.text()?.contains("\"status\":0")
+        }
+    }
+}

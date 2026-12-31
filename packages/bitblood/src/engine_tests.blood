@@ -1273,3 +1273,136 @@ CREATE TABLE torrents (
         assert events_again.len() == 0
     }
 }
+
+test "compact seeding reload via meta_summary_json, raw_info preservation, and lazy verify reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_compact_seed_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let done_dir = tmp.join("done")?
+        let inc_dir = tmp.join("inc")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+        let db_path = tmp.join("bitblood.db")?
+
+        let payload: Vec<u8> = Vec.filled(60000, 0x42u8)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent(
+            "SeedPack.bin",
+            payload,
+            16384,
+            .Some("http://tracker.compact.test/announce"),
+        )
+        let orig_meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+        let data_path = std.path.join(done_dir, "SeedPack.bin")
+        std.sys.Fs.write(data_path, payload)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: false,
+            watch_dir_enabled: false,
+        }
+        let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+        let added = eng1.add_torrent_bytes(raw_t, .None, false, ["seed-label"])?
+        let shared1 = std.sync.Shared.new_mutex(move eng1)
+        defer std.sync.Shared.release_mutex(move shared1)
+
+        // Verify to completion -> torrent finalizes and compacts in RAM!
+        bitblood.engine.verify_torrents_unlocked(shared1, .Some([added.id]))
+        std.sync.Shared.with_mutex(shared1) { mut eng =>
+            assert eng.torrents.len() == 1
+            let t = eng.torrents[0]
+            assert t.finalized
+            if t.meta is .Some(m) {
+                assert m.is_compacted()
+                assert m.raw_info.len() == 0
+                assert m.pieces.len() == 0
+                assert m.raw_info_size() == orig_meta.raw_info.len()
+            } else {
+                assert false
+            }
+            if t.picker is .Some(p) {
+                assert p.compact_seeding
+                assert p.wanted.len() == 0
+                assert p.piece_lengths.len() == 0
+                assert p.in_progress.len() == 0
+            } else {
+                assert false
+            }
+
+            // Trigger save_torrent() while compacted -> SQLite must NOT erase raw_info!
+            eng.torrents[0].labels = ["seed-label", "updated"]
+            eng.persist_by_index(0)
+            let loaded_raw = bitblood.engine.load_torrent_raw_info(eng.db_path, added.id)
+            assert loaded_raw == .Some(orig_meta.raw_info.clone())
+        }
+
+        // Reload in a brand-new EngineState -> must restore compacted via meta_summary_json fast path.
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        assert eng2.torrents[0].finalized
+        if eng2.torrents[0].meta is .Some(m2) {
+            assert m2.is_compacted()
+            assert m2.raw_info.len() == 0
+            assert m2.pieces.len() == 0
+            assert m2.piece_count() == 4
+            assert m2.total_length == 60000
+            assert m2.raw_info_size() == orig_meta.raw_info.len()
+        } else {
+            assert false
+        }
+        if eng2.torrents[0].picker is .Some(p2) {
+            assert p2.compact_seeding
+            assert p2.is_complete()
+        } else {
+            assert false
+        }
+
+        let shared2 = std.sync.Shared.new_mutex(move eng2)
+        defer std.sync.Shared.release_mutex(move shared2)
+
+        // Running verify on compacted seeding torrent lazily reloads raw_info from SQLite,
+        // verifies all pieces, stays finalized, and re-compacts in RAM!
+        bitblood.engine.verify_torrents_unlocked(shared2, .Some([added.id]))
+        std.sync.Shared.with_mutex(shared2) { eng =>
+            let t = eng.torrents[0]
+            assert t.finalized
+            if t.meta is .Some(m) {
+                assert m.is_compacted()
+            } else {
+                assert false
+            }
+            if t.picker is .Some(p) {
+                assert p.compact_seeding
+                assert p.have.have_count == 4
+            } else {
+                assert false
+            }
+        }
+
+        // Corrupt 1 byte on disk and re-verify -> lazily reloads raw_info, detects bad piece,
+        // un-finalizes, expands picker, and keeps pieces in RAM for re-download!
+        let bad_payload = payload.clone()
+        bad_payload[100] = 0xFFu8
+        std.sys.Fs.write(data_path, bad_payload)?
+        bitblood.engine.verify_torrents_unlocked(shared2, .Some([added.id]))
+        std.sync.Shared.with_mutex(shared2) { eng =>
+            let t = eng.torrents[0]
+            assert !t.finalized
+            if t.meta is .Some(m) {
+                assert !m.is_compacted()
+                assert m.pieces.len() == 4
+            } else {
+                assert false
+            }
+            if t.picker is .Some(p) {
+                assert !p.compact_seeding
+                assert p.have.have_count == 3
+                assert !p.have.has(0)
+            } else {
+                assert false
+            }
+        }
+    }
+}

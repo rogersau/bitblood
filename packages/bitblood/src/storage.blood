@@ -348,6 +348,64 @@ pub fn write_block_cached(
     }
 }
 
+/// Locate and open (via `FdCache`) the single non-padding file backing `[piece:offset..+length)`.
+/// Returns `Some((cache_idx, file_off))` when the span lies cleanly inside a single real file
+/// (enabling zero-copy `sendfile(2)` upload), or `None` for multi-file boundaries / padding files.
+pub fn resolve_single_file_for_sendfile(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    length: u32,
+) -> Option<(u64, u64)> needs { std.sys.Fs } fails { StorageError } {
+    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
+    let want_len = length.to_u64()
+    if want_len == 0 {
+        return .None
+    }
+    let global_end = global_start + want_len
+    if global_end > effective_data_span(meta) {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: want_len,
+            total: effective_data_span(meta),
+        }
+    }
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if global_start >= f.offset && global_end <= f_end {
+            if f.is_padding {
+                return .None
+            }
+            let idx = cache.ensure_open(meta, base_dir, i, use_part_suffix, false)?
+            return .Some((idx, global_start - f.offset))
+        }
+        if global_start < f_end {
+            // Spans across a file boundary -> caller uses read_block_cached_into fallback.
+            return .None
+        }
+    }
+    .None
+}
+
+/// Stream a plaintext BEP 3 Piece block directly from a cached FD via kernel `sendfile(2)`.
+pub fn FdCache.sendfile_piece_to(
+    cache: FdCache,
+    cache_idx: u64,
+    mut stream: bitblood.mse_stream.MseTcpStream,
+    hdr: [u8],
+    file_off: u64,
+    len: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net } fails { bitblood.mse_stream.MseStreamError } {
+    if cache_idx >= cache.entries.len() {
+        return false
+    }
+    stream.send_plaintext_header_and_file(hdr, cache.entries[cache_idx].fd, file_off, len)?
+}
+
 /// Read a block directly into `out` using a bounded `FdCache` (zero intermediate allocations).
 pub fn read_block_cached_into(
     mut cache: FdCache,

@@ -36,9 +36,11 @@ pub struct Metainfo {
     pub info_hash: [u8; 20],
     pub info_hash_hex: str,
     pub raw_info: Vec<u8>,
+    pub raw_info_len: u64 = 0,
     pub name: str,
     pub piece_length: u64,
     pub pieces: Vec<[u8; 20]>,
+    pub num_pieces: u64 = 0,
     pub total_length: u64,
     pub files: Vec<FileEntry>,
     pub is_multi_file: bool,
@@ -59,6 +61,9 @@ pub fn Metainfo.piece_count(m: Metainfo) -> u64 {
     if m.pieces.len() > 0 {
         return m.pieces.len()
     }
+    if m.num_pieces > 0 {
+        return m.num_pieces
+    }
     if m.piece_length == 0 {
         return 0
     }
@@ -73,16 +78,18 @@ pub fn Metainfo.piece_count(m: Metainfo) -> u64 {
 }
 
 pub fn Metainfo.piece_size(m: Metainfo, piece_index: u64) -> u64 {
-    if m.pieces.len() > 0 {
-        let count = m.pieces.len()
-        if piece_index >= count || m.total_length == 0 {
-            return 0
-        }
-        if piece_index + 1 < count {
-            return m.piece_length
-        } else {
-            let rem = m.total_length % m.piece_length
-            return if rem == 0 { m.piece_length } else { rem }
+    if m.format != TorrentFormat.V2 {
+        let count = m.piece_count()
+        if count > 0 {
+            if piece_index >= count || m.total_length == 0 {
+                return 0
+            }
+            if piece_index + 1 < count {
+                return m.piece_length
+            } else {
+                let rem = m.total_length % m.piece_length
+                return if rem == 0 { m.piece_length } else { rem }
+            }
         }
     }
     if m.piece_length == 0 {
@@ -100,6 +107,55 @@ pub fn Metainfo.piece_size(m: Metainfo, piece_index: u64) -> u64 {
         }
     }
     0
+}
+
+/// Byte length of the bencoded `info` dictionary, preserved even after `compact_for_seeding()`.
+pub fn Metainfo.raw_info_size(m: Metainfo) -> u64 {
+    if m.raw_info.len() > 0 {
+        m.raw_info.len()
+    } else {
+        m.raw_info_len
+    }
+}
+
+/// Drop `raw_info` and V1 `pieces` hash arrays from RAM for finalized seeding torrents whose
+/// `raw_info` BLOB is safely persisted in SQLite. Preserves `raw_info_len` and `num_pieces`.
+pub fn Metainfo.compact_for_seeding(mut m: Metainfo) {
+    let rlen = m.raw_info_size()
+    let pc = m.piece_count()
+    m.raw_info_len = rlen
+    m.num_pieces = pc
+    if m.raw_info.len() > 0 {
+        m.raw_info = []
+    }
+    if m.format != TorrentFormat.V2 && m.pieces.len() > 0 {
+        m.pieces = []
+    }
+}
+
+/// Returns `true` when `raw_info` or V1 `pieces` have been evicted for compact seeding.
+pub fn Metainfo.is_compacted(m: Metainfo) -> bool {
+    (m.raw_info.len() == 0 && m.raw_info_len > 0)
+        || (m.format != TorrentFormat.V2 && m.pieces.len() == 0 && m.num_pieces > 0)
+}
+
+/// Restore `raw_info` and V1 `pieces` hashes from a lazily-loaded `raw_info` BLOB.
+pub fn Metainfo.restore_from_raw_info(mut m: Metainfo, raw_info: [u8]) -> bool {
+    let parsed_opt: Option<Metainfo> = try {
+        .Some(parse_info_dict(raw_info, .Some(m.info_hash))?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(full) = parsed_opt else {
+        return false
+    }
+    m.raw_info_len = full.raw_info.len()
+    m.num_pieces = full.piece_count()
+    m.raw_info = move full.raw_info
+    if m.format != TorrentFormat.V2 {
+        m.pieces = move full.pieces
+    }
+    true
 }
 
 /// Sum of lengths of all non-padding files in `m`.
@@ -314,9 +370,11 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { MetainfoError } {
         info_hash: meta.info_hash,
         info_hash_hex: meta.info_hash_hex,
         raw_info: meta.raw_info,
+        raw_info_len: meta.raw_info_len,
         name: meta.name,
         piece_length: meta.piece_length,
         pieces: meta.pieces,
+        num_pieces: meta.num_pieces,
         total_length: meta.total_length,
         files: meta.files,
         is_multi_file: meta.is_multi_file,
@@ -349,6 +407,21 @@ pub fn parse_info_dict_v2(
 }
 
 pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metainfo fails { MetainfoError } {
+    parse_info_dict_inner(raw_info, expected_hash, false)?
+}
+
+/// Compact parser for finalized seeding torrents backed by SQLite: skips copying `raw_info`
+/// and skips allocating the `pieces: Vec<[u8; 20]>` hash array while still validating structure
+/// and recording `raw_info_len` and `num_pieces`.
+pub fn parse_info_dict_compact(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metainfo fails { MetainfoError } {
+    parse_info_dict_inner(raw_info, expected_hash, true)?
+}
+
+priv fn parse_info_dict_inner(
+    raw_info: [u8],
+    expected_hash: Option<[u8; 20]>,
+    compact: bool,
+) -> Metainfo fails { MetainfoError } {
     let info = try {
         bitblood_proto.bencode.decode(raw_info)?
     } catch {
@@ -433,6 +506,7 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
     }
 
     let pieces: Vec<[u8; 20]> = []
+    let v1_piece_count: u64 = 0
     let files: Vec<FileEntry> = []
     let total_length: u64 = 0
     let is_multi_file = false
@@ -451,14 +525,17 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
             fail MetainfoError.InvalidField { name: "pieces" }
         }
         let piece_count = pieces_bytes.len() / 20
-        pieces = Vec.with_capacity(piece_count)
-        for i in 0..piece_count {
-            let base = i * 20
-            let h: [u8; 20] = [0u8; 20]
-            for j in 0..20 {
-                h[j] = pieces_bytes[base + j]
+        v1_piece_count = piece_count
+        if !compact {
+            pieces = Vec.with_capacity(piece_count)
+            for i in 0..piece_count {
+                let base = i * 20
+                let h: [u8; 20] = [0u8; 20]
+                for j in 0..20 {
+                    h[j] = pieces_bytes[base + j]
+                }
+                pieces.push(h)
             }
-            pieces.push(h)
         }
 
         if info.dict_get("files") is .Some(files_val) {
@@ -527,7 +604,7 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
         // Verify piece count matches total_length (allowing 0-byte edge case).
         if total_length > 0 {
             let expected_pieces = (total_length + piece_length - 1) / piece_length
-            if expected_pieces != pieces.len() {
+            if expected_pieces != v1_piece_count {
                 fail MetainfoError.InvalidField { name: "pieces" }
             }
         }
@@ -561,13 +638,31 @@ pub fn parse_info_dict(raw_info: [u8], expected_hash: Option<[u8; 20]>) -> Metai
     let hex = hash_to_hex(hash)
     let hex_v2 = if hash_v2_opt is .Some(h2) { hash_v2_to_hex(h2) } else { "" }
 
+    let computed_num_pieces: u64 = if v1_piece_count > 0 {
+        v1_piece_count
+    } else if piece_length > 0 {
+        let c: u64 = 0
+        for fi in 0..files.len() {
+            if files[fi].length > 0 && !files[fi].is_padding {
+                c += (files[fi].length + piece_length - 1) / piece_length
+            }
+        }
+        c
+    } else {
+        0
+    }
+    let raw_len = raw_info.len()
+    let kept_raw: Vec<u8> = if compact { [] } else { raw_info.to_vec() }
+
     Metainfo {
         info_hash: hash,
         info_hash_hex: hex,
-        raw_info: raw_info.to_vec(),
+        raw_info: move kept_raw,
+        raw_info_len: raw_len,
         name: name,
         piece_length: piece_length,
         pieces: move pieces,
+        num_pieces: computed_num_pieces,
         total_length: total_length,
         files: move files,
         is_multi_file: is_multi_file,

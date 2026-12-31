@@ -341,3 +341,103 @@ test "picker O(1) cached byte and wanted counters stay exact across transitions"
     assert p.wanted_bytes_total() == 59152
     assert p.wanted_bytes_remaining() == 0
 }
+
+test "compact seeding picker and compacted metainfo preserve invariants" {
+    // 5 pieces: 4 x 16384 + 10000 = 75536 bytes.
+    let payload: Vec<u8> = Vec.filled(75536, 0x5Au8)
+    let raw_t = bitblood_proto.metainfo.build_single_file_torrent("compact.bin", payload, 16384, .None)
+    let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+    let orig_raw_info = meta.raw_info.clone()
+    let orig_raw_len = meta.raw_info_size()
+    let orig_pieces = meta.pieces.clone()
+    assert orig_raw_len > 0
+    assert meta.piece_count() == 5
+    assert meta.piece_size(0) == 16384
+    assert meta.piece_size(4) == 10000
+    assert !meta.is_compacted()
+
+    // Compacting drops raw_info and pieces from RAM while keeping piece geometry & raw_info_size exact.
+    meta.compact_for_seeding()
+    assert meta.is_compacted()
+    assert meta.raw_info.len() == 0
+    assert meta.pieces.len() == 0
+    assert meta.raw_info_size() == orig_raw_len
+    assert meta.piece_count() == 5
+    assert meta.piece_size(0) == 16384
+    assert meta.piece_size(4) == 10000
+
+    // parse_info_dict_compact builds compacted metadata directly without retaining raw_info or pieces.
+    let parsed_compact = bitblood_proto.metainfo.parse_info_dict_compact(orig_raw_info, .None)?
+    assert parsed_compact.is_compacted()
+    assert parsed_compact.raw_info.len() == 0
+    assert parsed_compact.pieces.len() == 0
+    assert parsed_compact.raw_info_size() == orig_raw_len
+    assert parsed_compact.piece_count() == 5
+    assert parsed_compact.piece_size(4) == 10000
+    assert parsed_compact.info_hash == meta.info_hash
+
+    // Restoring from raw_info recovers full pieces and raw_info identically.
+    assert meta.restore_from_raw_info(orig_raw_info)
+    assert !meta.is_compacted()
+    assert meta.raw_info == orig_raw_info
+    assert meta.pieces == orig_pieces
+
+    // Compact seeding PiecePicker skips per-piece Vec allocations.
+    let cp = bitblood_proto.picker.PiecePicker.new_compact_seeding(
+        75536,
+        16384,
+        bitblood_proto.bitfield.Bitfield.full(5),
+    )
+    assert cp.compact_seeding
+    assert cp.piece_lengths.len() == 0
+    assert cp.in_progress.len() == 0
+    assert cp.availability.len() == 0
+    assert cp.wanted.len() == 0
+    assert cp.priority.len() == 0
+    assert cp.is_complete()
+    assert cp.is_wanted_complete()
+    assert cp.verified_bytes() == 75536
+    assert cp.wanted_bytes_total() == 75536
+    assert cp.wanted_bytes_remaining() == 0
+    assert cp.is_piece_wanted(4)
+    assert cp.piece_priority(4) == bitblood_proto.picker.PRIORITY_NORMAL
+
+    // Applying default all-wanted normal file selection keeps compact seeding mode compact!
+    cp.apply_file_selection(meta, [true], [bitblood_proto.picker.PRIORITY_NORMAL])
+    assert cp.compact_seeding
+    assert cp.wanted.len() == 0
+
+    // Non-default file selection transparently expands per-piece state.
+    cp.apply_file_selection(meta, [false], [bitblood_proto.picker.PRIORITY_NORMAL])
+    assert !cp.compact_seeding
+    assert cp.wanted.len() == 5
+    assert !cp.is_piece_wanted(0)
+
+    // Normal picker advances pick_cursor across verified prefix, resets on hash failure,
+    // and frees per-piece Vecs on enter_seeding_mode().
+    let norm = bitblood_proto.picker.PiecePicker.new(75536, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    let full_peer = bitblood_proto.bitfield.Bitfield.full(5)
+    norm.on_peer_bitfield(full_peer)
+    norm.mark_verified(0u32)
+    norm.mark_verified(1u32)
+    let _ = norm.pick(full_peer)
+    assert norm.pick_cursor >= 2
+    norm.mark_hash_failed(0u32)
+    assert norm.pick_cursor == 0
+
+    for pi in 0..5 {
+        norm.mark_verified(pi.to_u32())
+    }
+    assert norm.is_complete()
+    norm.enter_seeding_mode()
+    assert norm.compact_seeding
+    assert norm.piece_lengths.len() == 0
+    assert norm.in_progress.len() == 0
+    assert norm.availability.len() == 0
+    assert norm.wanted.len() == 0
+    assert norm.priority.len() == 0
+    norm.ensure_expanded(meta)
+    assert !norm.compact_seeding
+    assert norm.wanted.len() == 5
+    assert norm.verified_bytes() == 75536
+}

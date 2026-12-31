@@ -99,6 +99,121 @@ fails { MseStreamError } {
     }
 }
 
+/// Zero-copy scatter-gather write of two slices (`a` then `b`, e.g., 13-byte Piece header +
+/// block payload) via `std.sys.Net.send_vectored2` on plaintext streams (eliminating intermediate
+/// concatenation buffers). Falls back cleanly to RC4 encryption on encrypted streams.
+pub fn MseTcpStream.write_vectored2_all(mut s: MseTcpStream, a: [u8], b: [u8])
+needs { std.sys.Net }
+fails { MseStreamError } {
+    let alen = a.len()
+    let blen = b.len()
+    if alen + blen == 0 {
+        return
+    }
+    if s.encrypted {
+        s.tx_enc_buf.clear()
+        if alen > 0 { s.tx_enc_buf.push_bytes(a) }
+        if blen > 0 { s.tx_enc_buf.push_bytes(b) }
+        let total = s.tx_enc_buf.len()
+        s.tx_enc_buf.with_vec { mut v =>
+            s.cipher.encrypt_in_place_vec(mut v, 0, total)
+        }
+        try {
+            std.sys.Net.send(s.fd, s.tx_enc_buf.view_of())?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        return
+    }
+    let off_a: u64 = 0
+    let off_b: u64 = 0
+    while off_a < alen || off_b < blen {
+        let sa = a[off_a..alen]
+        let sb = b[off_b..blen]
+        let n = try {
+            std.sys.Net.send_vectored2(s.fd, sa, sb)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        if n == 0 {
+            fail MseStreamError.Eof
+        }
+        let rem_a = alen - off_a
+        if n <= rem_a {
+            off_a += n
+        } else {
+            off_a = alen
+            off_b += (n - rem_a)
+        }
+    }
+}
+
+/// Zero-copy kernel `sendfile(2)` upload of a plaintext BEP 3 Piece frame:
+/// sends `hdr` (13-byte Piece header) and streams `len` bytes directly from `file_fd` at `file_off`
+/// into the TCP socket with zero userspace data copies. Returns `false` if encrypted or if the
+/// platform does not expose a native file descriptor (caller falls back to buffered upload).
+pub fn MseTcpStream.send_plaintext_header_and_file(
+    mut s: MseTcpStream,
+    hdr: [u8],
+    file_fd: std.os.Fd,
+    file_off: u64,
+    len: u64,
+) -> bool
+needs { std.sys.Fs, std.sys.Net }
+fails { MseStreamError } {
+    if s.encrypted || len == 0 {
+        return false
+    }
+    let .Some(nfd) = std.sys.Fs.native_fd(file_fd) else {
+        return false
+    }
+    try {
+        std.sys.Net.send(s.fd, hdr)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+    let sent: u64 = 0
+    while sent < len {
+        let sf_opt = try {
+            std.sys.Net.try_sendfile_os(s.fd, nfd, file_off + sent, len - sent)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        match sf_opt {
+            .Some(n) => {
+                if n == 0 {
+                    fail MseStreamError.Eof
+                }
+                sent += n
+            }
+            .None => {
+                // Platform declined sendfile mid-stream: finish remaining bytes via read_at + send
+                // so the framed TCP stream never desynchronizes.
+                let fallback = std.bytes.Bytes.with_capacity(len - sent)
+                while sent < len {
+                    fallback.clear()
+                    let rd = try {
+                        std.sys.Fs.read_at(file_fd, file_off + sent, len - sent, mut fallback)?
+                    } catch {
+                        err => fail MseStreamError.Io { err: err },
+                    }
+                    if rd == 0 {
+                        fail MseStreamError.Eof
+                    }
+                    try {
+                        std.sys.Net.send(s.fd, fallback.view_of())?
+                    } catch {
+                        err => fail MseStreamError.Io { err: err },
+                    }
+                    sent += rd
+                }
+                return true
+            }
+        }
+    }
+    true
+}
+
 /// Encrypt `buf` IN PLACE (if RC4 active) and transmit all bytes with zero copies and zero allocations.
 pub fn MseTcpStream.write_all_bytes_mut(mut s: MseTcpStream, mut buf: std.bytes.Bytes)
 needs { std.sys.Net }

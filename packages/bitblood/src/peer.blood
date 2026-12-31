@@ -10,7 +10,7 @@ pub const PEX_INTERVAL_SECS: i64 = 60
 pub const PEX_MAX_PEERS_PER_MSG: u64 = 50
 pub const SESSION_FD_CACHE_SIZE: u64 = 16
 pub const MAX_ALLOWED_FAST: u64 = 64
-pub const PIECE_WRITE_QUEUE_CAP: u64 = 16
+pub const PIECE_WRITE_QUEUE_CAP: u64 = 8
 pub const PIECE_WRITE_WORKERS: u64 = 2
 pub const INFLIGHT_SCAN_INTERVAL_NS: u64 = 250000000 // 250 ms between bulk timeout scans
 
@@ -48,6 +48,23 @@ pub fn run_piece_write_worker(
         }
         let .Some(job) = move job_opt else {
             break
+        }
+
+        // Skip stale/duplicate PieceWriteJobs for already-finalized or already-verified pieces!
+        let already_done = std.sync.Shared.with_mutex(engine) { eng =>
+            let .Some(idx) = eng.find_by_id(job.torrent_id) else {
+                return true
+            }
+            if eng.torrents[idx].finalized {
+                return true
+            }
+            if eng.torrents[idx].picker is .Some(p) {
+                return p.have.has(job.piece.to_u64())
+            }
+            false
+        }
+        if already_done {
+            continue
         }
 
         // Refresh cached Metainfo/dir only on first piece or meta_gen bump (0 clones on hot path!).
@@ -743,7 +760,8 @@ priv fn run_peer_session(
                 eng.torrents[idx].peer_sessions[si].is_encrypted = stream_is_encrypted
             }
             let msz: Option<u64> = if eng.torrents[idx].meta is .Some(m) {
-                .Some(m.raw_info.len())
+                let sz = m.raw_info_size()
+                if sz > 0 { .Some(sz) } else { .None }
             } else {
                 .None
             }
@@ -805,6 +823,7 @@ priv fn run_peer_session(
     let cached_done_dir = ""
     let cached_meta_gen: u64 = 0
     let cached_meta: Option<bitblood_proto.metainfo.Metainfo> = .None
+    let cached_raw_info: Option<Vec<u8>> = .None
 
     let poller_opt: Option<std.sys.Poller> = try {
         let p = std.sys.Poll.open()?
@@ -821,9 +840,9 @@ priv fn run_peer_session(
         try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
     }
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let tx_buf = std.bytes.Bytes.with_capacity(16384)
-    let upload_batch = std.bytes.Bytes.with_capacity(UPLOAD_BATCH_BLOCKS * 16400)
-    let upload_read_scratch = std.bytes.Bytes.with_capacity(262144)
+    let tx_buf = std.bytes.Bytes.with_capacity(4096)
+    let upload_batch = std.bytes.Bytes.new()
+    let upload_read_scratch = std.bytes.Bytes.new()
     let piece_batch: Vec<(u32, u32, u64, u64)> = Vec.with_capacity(64)
 
     defer {
@@ -993,7 +1012,9 @@ priv fn run_peer_session(
                             if bitblood.engine.find_peer_session_idx(eng.torrents[idx].peer_sessions, session_id) is .Some(si) {
                                 eng.torrents[idx].peer_sessions[si].peer_choking = true
                             }
-                            eng.torrents[idx].refresh_activity(now_s)
+                            if eng.torrents[idx].refresh_activity(now_s) {
+                                eng.mark_torrent_changed(idx)
+                            }
                         }
                     }
                     inflight.clear()
@@ -1006,7 +1027,9 @@ priv fn run_peer_session(
                             if bitblood.engine.find_peer_session_idx(eng.torrents[idx].peer_sessions, session_id) is .Some(si) {
                                 eng.torrents[idx].peer_sessions[si].peer_choking = false
                             }
-                            eng.torrents[idx].refresh_activity(now_s)
+                            if eng.torrents[idx].refresh_activity(now_s) {
+                                eng.mark_torrent_changed(idx)
+                            }
                         }
                     }
                 },
@@ -1021,7 +1044,9 @@ priv fn run_peer_session(
                                 }
                                 // Evaluate choker immediately so interested peers get unchoked when slots are free.
                                 eng.run_choker_for_torrent(idx, now_s)
-                                eng.torrents[idx].refresh_activity(now_s)
+                                if eng.torrents[idx].refresh_activity(now_s) {
+                                    eng.mark_torrent_changed(idx)
+                                }
                             }
                         }
                     }
@@ -1036,7 +1061,9 @@ priv fn run_peer_session(
                                     eng.torrents[idx].peer_sessions[si].peer_interested = false
                                 }
                                 eng.run_choker_for_torrent(idx, now_s)
-                                eng.torrents[idx].refresh_activity(now_s)
+                                if eng.torrents[idx].refresh_activity(now_s) {
+                                    eng.mark_torrent_changed(idx)
+                                }
                             }
                         }
                     }
@@ -1153,23 +1180,70 @@ priv fn run_peer_session(
                             match mmsg {
                                 bitblood_proto.wire.MetadataMsg.Request { piece } => {
                                     if remote_ut_metadata is .Some(rem_id) {
-                                        let reply_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(engine) { eng =>
-                                            let .Some(idx) = eng.find_by_id(torrent_id) else {
-                                                return .None
-                                            }
-                                            let .Some(meta) = eng.torrents[idx].meta else {
-                                                return .Some(bitblood_proto.wire.encode_metadata_reject(piece))
-                                            }
+                                        let reply_opt: Option<Vec<u8>> = if cached_raw_info is .Some(raw_bytes) {
                                             let start = piece * bitblood_proto.wire.METADATA_PIECE_SIZE
-                                            if start >= meta.raw_info.len() {
-                                                return .Some(bitblood_proto.wire.encode_metadata_reject(piece))
+                                            if start >= raw_bytes.len() {
+                                                .Some(bitblood_proto.wire.encode_metadata_reject(piece))
+                                            } else {
+                                                let end = std.num.min(start + bitblood_proto.wire.METADATA_PIECE_SIZE, raw_bytes.len())
+                                                .Some(bitblood_proto.wire.encode_metadata_data(
+                                                    piece,
+                                                    raw_bytes.len(),
+                                                    raw_bytes[start..end],
+                                                ))
                                             }
-                                            let end = std.num.min(start + bitblood_proto.wire.METADATA_PIECE_SIZE, meta.raw_info.len())
-                                            .Some(bitblood_proto.wire.encode_metadata_data(
-                                                piece,
-                                                meta.raw_info.len(),
-                                                meta.raw_info[start..end],
-                                            ))
+                                        } else {
+                                            let (in_ram_reply, lazy_db_path): (Option<Vec<u8>>, str) =
+                                                std.sync.Shared.with_mutex(engine) { eng =>
+                                                    let .Some(idx) = eng.find_by_id(torrent_id) else {
+                                                        return (Option.None, "")
+                                                    }
+                                                    let .Some(meta) = eng.torrents[idx].meta else {
+                                                        return (.Some(bitblood_proto.wire.encode_metadata_reject(piece)), "")
+                                                    }
+                                                    if meta.raw_info.len() > 0 {
+                                                        let start = piece * bitblood_proto.wire.METADATA_PIECE_SIZE
+                                                        if start >= meta.raw_info.len() {
+                                                            return (.Some(bitblood_proto.wire.encode_metadata_reject(piece)), "")
+                                                        }
+                                                        let end = std.num.min(start + bitblood_proto.wire.METADATA_PIECE_SIZE, meta.raw_info.len())
+                                                        return (
+                                                            .Some(bitblood_proto.wire.encode_metadata_data(
+                                                                piece,
+                                                                meta.raw_info.len(),
+                                                                meta.raw_info[start..end],
+                                                            )),
+                                                            "",
+                                                        )
+                                                    }
+                                                    if meta.raw_info_size() > 0 && !eng.db_path.is_empty() {
+                                                        return (Option.None, eng.db_path.clone())
+                                                    }
+                                                    (.Some(bitblood_proto.wire.encode_metadata_reject(piece)), "")
+                                                }
+                                            if in_ram_reply.is_some() {
+                                                move in_ram_reply
+                                            } else if !lazy_db_path.is_empty() {
+                                                if bitblood.engine.load_torrent_raw_info(lazy_db_path, torrent_id) is .Some(raw_loaded) {
+                                                    let start = piece * bitblood_proto.wire.METADATA_PIECE_SIZE
+                                                    let rp = if start >= raw_loaded.len() {
+                                                        bitblood_proto.wire.encode_metadata_reject(piece)
+                                                    } else {
+                                                        let end = std.num.min(start + bitblood_proto.wire.METADATA_PIECE_SIZE, raw_loaded.len())
+                                                        bitblood_proto.wire.encode_metadata_data(
+                                                            piece,
+                                                            raw_loaded.len(),
+                                                            raw_loaded[start..end],
+                                                        )
+                                                    }
+                                                    cached_raw_info = .Some(move raw_loaded)
+                                                    .Some(move rp)
+                                                } else {
+                                                    .Some(bitblood_proto.wire.encode_metadata_reject(piece))
+                                                }
+                                            } else {
+                                                .None
+                                            }
                                         }
                                         if reply_opt is .Some(rp) {
                                             tx_buf.clear()
@@ -1217,6 +1291,7 @@ priv fn run_peer_session(
                                                             eng.torrents[idx].meta_gen += 1
                                                             eng.torrents[idx].metadata_asm = .None
                                                             eng.torrents[idx].sync_picker_policy()
+                                                            eng.mark_torrent_changed(idx)
                                                             if eng.db_path.is_empty() {
                                                                 return .None
                                                             }
@@ -1403,7 +1478,9 @@ priv fn run_peer_session(
                     []
                 }
             eng.torrents[idx].picker = .Some(move picker)
-            eng.torrents[idx].refresh_activity(now_s)
+            if eng.torrents[idx].refresh_activity(now_s) {
+                eng.mark_torrent_changed(idx)
+            }
             (false, target_u, move drained_haves, move cancels, needed, move reqs)
         }
         if is_stopped_flag {
@@ -1459,7 +1536,9 @@ priv fn run_peer_session(
                     if bitblood.engine.find_peer_session_idx(eng.torrents[idx].peer_sessions, session_id) is .Some(si) {
                         eng.torrents[idx].peer_sessions[si].am_choking = new_am_choking
                     }
-                    eng.torrents[idx].refresh_activity(c_now_s)
+                    if eng.torrents[idx].refresh_activity(c_now_s) {
+                        eng.mark_torrent_changed(idx)
+                    }
                 }
             }
         }
@@ -1574,6 +1653,7 @@ priv fn run_peer_session(
                     cached_meta = .Some(move m)
                 }
                 if cached_meta is .Some(meta) {
+                    let is_plain = !stream.is_encrypted()
                     upload_batch.clear()
                     let sent_bytes: u64 = 0
                     let bi: u64 = 0
@@ -1600,8 +1680,51 @@ priv fn run_peer_session(
                             }
                         }
 
+                        if is_plain && run_end == bi + 1 {
+                            // Plaintext single block: true kernel zero-copy sendfile(2) when inside
+                            // a single real file (zero userspace read buffer & zero data copy!).
+                            let sf_span_opt: Option<(u64, u64)> = try {
+                                bitblood.storage.resolve_single_file_for_sendfile(
+                                    mut fd_cache,
+                                    meta,
+                                    cached_base,
+                                    cached_use_part,
+                                    first_req.piece,
+                                    first_req.offset,
+                                    first_req.length,
+                                )?
+                            } catch {
+                                _ => .None,
+                            }
+                            if sf_span_opt is .Some((cache_idx, file_off)) {
+                                // Flush any buffered fallback bytes first to preserve frame order.
+                                if upload_batch.len() > 0 {
+                                    try { stream.write_all_bytes_mut(mut upload_batch)? } catch { _ => return }
+                                    upload_batch.clear()
+                                }
+                                let hdr = build_piece_hdr_13(first_req.piece, first_req.offset, first_req.length)
+                                let sf_ok = try {
+                                    fd_cache.sendfile_piece_to(
+                                        cache_idx,
+                                        mut stream,
+                                        hdr,
+                                        file_off,
+                                        first_req.length.to_u64(),
+                                    )?
+                                } catch {
+                                    _ => return,
+                                }
+                                if sf_ok {
+                                    sent_bytes += first_req.length.to_u64()
+                                    bi = run_end
+                                    continue
+                                }
+                            }
+                        }
+
                         if run_end == bi + 1 {
-                            // Single block: write header + read directly into upload_batch (zero extra copy!).
+                            // Single block fallback (MSE encrypted or multi-file/padding boundary):
+                            // write header + read directly into upload_batch (zero extra copy!).
                             let before_hdr = upload_batch.len()
                             bitblood_proto.wire.encode_piece_header_into(
                                 first_req.piece,
@@ -1629,8 +1752,50 @@ priv fn run_peer_session(
                             } else {
                                 upload_batch.truncate(before_hdr)
                             }
+                        } else if is_plain {
+                            // Plaintext contiguous multi-block run: 1 single pread() syscall into
+                            // upload_read_scratch, then zero-copy scatter-gather writev(2)
+                            // (`send_vectored2`) pairing 13-byte stack header + slice directly
+                            // (eliminates the scratch -> upload_batch copy & 2 MiB buffer!).
+                            if upload_batch.len() > 0 {
+                                try { stream.write_all_bytes_mut(mut upload_batch)? } catch { _ => return }
+                                upload_batch.clear()
+                            }
+                            upload_read_scratch.clear()
+                            let ok_rd = try {
+                                bitblood.storage.read_block_cached_into(
+                                    mut fd_cache,
+                                    meta,
+                                    cached_base,
+                                    cached_use_part,
+                                    first_req.piece,
+                                    first_req.offset,
+                                    run_len.to_u32(),
+                                    mut upload_read_scratch,
+                                )?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if ok_rd && upload_read_scratch.len() == run_len {
+                                let scratch_view = upload_read_scratch.view_of()
+                                let off_in_run: u64 = 0
+                                for rj in bi..run_end {
+                                    let rr = batch_reqs[rj]
+                                    let rlen = rr.length.to_u64()
+                                    let hdr = build_piece_hdr_13(rr.piece, rr.offset, rr.length)
+                                    try {
+                                        stream.write_vectored2_all(hdr, scratch_view[off_in_run..(off_in_run + rlen)])?
+                                    } catch {
+                                        _ => return,
+                                    }
+                                    off_in_run += rlen
+                                    sent_bytes += rlen
+                                }
+                            }
                         } else {
-                            // Contiguous multi-block run: 1 single pread() syscall for the entire run!
+                            // Encrypted contiguous multi-block run: 1 pread() + coalesced upload_batch
+                            // so in-place RC4 + Net.send run in a single pass.
                             upload_read_scratch.clear()
                             let ok_rd = try {
                                 bitblood.storage.read_block_cached_into(
@@ -1667,12 +1832,14 @@ priv fn run_peer_session(
                         }
                         bi = run_end
                     }
-                    if sent_bytes > 0 {
+                    if upload_batch.len() > 0 {
                         try {
                             stream.write_all_bytes_mut(mut upload_batch)?
                         } catch {
                             _ => return,
                         }
+                    }
+                    if sent_bytes > 0 {
                         let tx_now_s = bitblood.engine.now_unix_secs()
                         std.sync.Shared.with_mutex(engine) { mut eng =>
                             eng.record_upload_sample(torrent_id, session_id, sent_bytes, tx_now_s)
@@ -1776,10 +1943,10 @@ priv fn flush_piece_batch(
         for bi in 0..batch.len() {
             let (piece, offset, abs_start, dlen) = batch[bi]
             let pidx = piece.to_u64()
-            if pidx >= picker.piece_lengths.len() || picker.have.has(pidx) {
+            if pidx >= picker.have.piece_count || picker.have.has(pidx) {
                 continue
             }
-            let plen = picker.piece_lengths[pidx]
+            let plen = picker.piece_len_at(pidx)
             let blk = rx_slice[abs_start..(abs_start + dlen)]
             let stored_ram = eng.torrents[idx].put_piece_block(piece, plen, offset, blk)
             if !stored_ram {
@@ -1941,11 +2108,15 @@ priv fn commit_verified_pieces(
                             eng.broadcast_have(torrent_id, piece)
                             any_new = true
                         }
-                    } else {
+                    } else if !already_have && !eng.torrents[idx].finalized {
                         picker.mark_hash_failed(piece)
                         eng.torrents[idx].drop_piece_buffer(piece)
                         eng.torrents[idx].corrupt_bytes += piece_sz
                     }
+                }
+                if any_new {
+                    eng.mark_torrent_changed(idx)
+                    eng.server_state_rev = eng.state_version
                 }
                 let done = picker.is_complete()
                     || (picker.wanted_piece_count() > 0 && picker.is_wanted_complete())
@@ -1955,7 +2126,9 @@ priv fn commit_verified_pieces(
                     fmeta = eng.torrents[idx].wanted_meta()
                 }
             }
-            eng.torrents[idx].refresh_activity(ver_now_s)
+            if eng.torrents[idx].refresh_activity(ver_now_s) {
+                eng.mark_torrent_changed(idx)
+            }
             (completed, move fmeta)
         }
 
@@ -2012,6 +2185,7 @@ priv fn commit_verified_pieces(
                         eng.torrents[idx].tracker_entries[ti].next_announce_at = 0
                     }
                     eng.record_completed_event(idx, done_now)
+                    eng.queue_dirty = true
                     let promoted_ids = eng.enforce_download_queue()
                     let promoted_rows: Vec<bitblood.state.SavedTorrent> = []
                     for pi in 0..promoted_ids.len() {
@@ -2019,11 +2193,15 @@ priv fn commit_verified_pieces(
                             promoted_rows.push(eng.torrents[pidx].to_saved())
                         }
                     }
+                    eng.mark_torrent_changed(idx)
+                    eng.server_state_rev = eng.state_version
+                    let saved_fin = eng.torrents[idx].to_saved()
+                    eng.torrents[idx].compact_if_seeding(!eng.db_path.is_empty())
                     if eng.db_path.is_empty() {
                         (Option.None, ("", []))
                     } else {
                         (
-                            .Some((eng.db_path.clone(), eng.torrents[idx].to_saved())),
+                            .Some((eng.db_path.clone(), move saved_fin)),
                             (eng.db_path.clone(), move promoted_rows),
                         )
                     }
@@ -2196,6 +2374,25 @@ priv fn remove_upload_req_deque(
             }
         }
     }
+}
+
+priv fn build_piece_hdr_13(piece: u32, offset: u32, block_len: u32) -> [u8; 13] {
+    let msg_len = 9u32 + block_len
+    [
+        ((msg_len >> 24u32) & 0xFFu32).to_u8(),
+        ((msg_len >> 16u32) & 0xFFu32).to_u8(),
+        ((msg_len >> 8u32) & 0xFFu32).to_u8(),
+        (msg_len & 0xFFu32).to_u8(),
+        7u8, // BEP 3 MSG_PIECE
+        ((piece >> 24u32) & 0xFFu32).to_u8(),
+        ((piece >> 16u32) & 0xFFu32).to_u8(),
+        ((piece >> 8u32) & 0xFFu32).to_u8(),
+        (piece & 0xFFu32).to_u8(),
+        ((offset >> 24u32) & 0xFFu32).to_u8(),
+        ((offset >> 16u32) & 0xFFu32).to_u8(),
+        ((offset >> 8u32) & 0xFFu32).to_u8(),
+        (offset & 0xFFu32).to_u8(),
+    ]
 }
 
 priv fn remove_peer_addr(mut list: Vec<bitblood_proto.wire.PeerAddr>, target: bitblood_proto.wire.PeerAddr) {

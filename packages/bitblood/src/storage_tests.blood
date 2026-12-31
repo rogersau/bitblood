@@ -680,3 +680,66 @@ test "parallel torrent creator and verifier match sequential byte-for-byte" {
         }
     }
 }
+
+test "zero-copy plaintext sendfile and vectored2 upload round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_sendfile_test_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+
+        let data: Vec<u8> = Vec.with_capacity(32768)
+        for i in 0..32768 {
+            data.push(((i * 17 + 3) & 0xFF).to_u8())
+        }
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("zc.bin", data, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+        std.sys.Fs.write(std.path.join(base, "zc.bin"), data)?
+
+        let cache = bitblood.storage.FdCache.new(4)
+        defer bitblood.storage.FdCache.close(move cache)
+        let resolved = bitblood.storage.resolve_single_file_for_sendfile(
+            mut cache,
+            meta,
+            base,
+            false,
+            1u32,
+            0u32,
+            16384u32,
+        )?
+        assert resolved.is_some()
+        let (cache_idx, file_off) = resolved ?? (0, 0)
+        assert file_off == 16384
+
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+        let cli_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let receiver = bitblood.mse_stream.MseTcpStream.new_plaintext(move cli_fd)
+        defer bitblood.mse_stream.MseTcpStream.close(move receiver)
+        let srv_fd = std.sys.Net.accept(lsn)?
+        let sender = bitblood.mse_stream.MseTcpStream.new_plaintext(move srv_fd)
+        defer bitblood.mse_stream.MseTcpStream.close(move sender)
+
+        // 1. Test zero-copy sendfile_piece_to (13-byte BEP 3 Piece header + 16384-byte piece 1).
+        let hdr = std.bytes.Bytes.with_capacity(13)
+        hdr.push_u32_be(16393u32)
+        hdr.push_byte(7u8)
+        hdr.push_u32_be(1u32)
+        hdr.push_u32_be(0u32)
+        let hdr_vec = hdr.into_vec()
+
+        let used_sf = cache.sendfile_piece_to(cache_idx, mut sender, hdr_vec, file_off, 16384)?
+        assert used_sf
+        let got_sf = receiver.read_exact(13 + 16384, 3000)?
+        assert got_sf[0..13] == hdr_vec[0..13]
+        assert got_sf[13..(13 + 16384)] == data[16384..32768]
+
+        // 2. Test write_vectored2_all (header + payload scatter-gather).
+        let hdr2: Vec<u8> = [0u8, 0u8, 0u8, 17u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let pay2: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        sender.write_vectored2_all(hdr2, pay2)?
+        let got_v2 = receiver.read_exact(hdr2.len() + pay2.len(), 3000)?
+        assert got_v2[0..hdr2.len()] == hdr2[0..hdr2.len()]
+        assert got_v2[hdr2.len()..(hdr2.len() + pay2.len())] == pay2[0..pay2.len()]
+    }
+}

@@ -56,6 +56,10 @@ pub struct PiecePicker {
     pub sequential: bool,
     pub first_last_priority: bool,
     pub all_wanted: bool = true,
+    pub total_length: u64 = 0,
+    pub piece_length: u64 = 0,
+    pub compact_seeding: bool = false,
+    pub pick_cursor: u64 = 0,
     pub verified_bytes_cache: u64 = 0,
     pub wanted_count_cache: u64 = 0,
     pub have_wanted_count_cache: u64 = 0,
@@ -90,14 +94,115 @@ pub fn PiecePicker.new(
         priority: Vec.filled(count, PRIORITY_NORMAL),
         sequential: false,
         first_last_priority: false,
+        total_length: total_length,
+        piece_length: piece_length,
+        compact_seeding: false,
     }
     picker.recompute_caches()
     picker
 }
 
+/// Construct a zero-overhead compact seeding `PiecePicker` for a 100% complete, all-wanted
+/// finalized torrent without ever allocating per-piece `availability`, `piece_lengths`,
+/// `wanted`, or `priority` vectors.
+pub fn PiecePicker.new_compact_seeding(
+    total_length: u64,
+    piece_length: u64,
+    move have: bitblood_proto.bitfield.Bitfield,
+) -> PiecePicker {
+    let count = have.piece_count
+    PiecePicker {
+        have: move have,
+        availability: [],
+        piece_lengths: [],
+        in_progress: Map.new(),
+        wanted: [],
+        priority: [],
+        sequential: false,
+        first_last_priority: false,
+        all_wanted: true,
+        total_length: total_length,
+        piece_length: piece_length,
+        compact_seeding: true,
+        verified_bytes_cache: total_length,
+        wanted_count_cache: count,
+        have_wanted_count_cache: count,
+        wanted_bytes_total_cache: total_length,
+        wanted_bytes_have_cache: total_length,
+    }
+}
+
+/// Compute byte length of piece `idx`, working in O(1) for both full and compact-seeding pickers.
+pub fn PiecePicker.piece_len_at(p: PiecePicker, idx: u64) -> u32 {
+    if idx < p.piece_lengths.len() {
+        return p.piece_lengths[idx]
+    }
+    let count = p.have.piece_count
+    if idx >= count || p.total_length == 0 || p.piece_length == 0 {
+        return 0u32
+    }
+    if idx + 1 < count {
+        p.piece_length.to_u32()
+    } else {
+        let rem = p.total_length % p.piece_length
+        (if rem == 0 { p.piece_length } else { rem }).to_u32()
+    }
+}
+
+/// Drop per-piece `availability`, `piece_lengths`, `wanted`, `priority`, and `in_progress`
+/// allocations once a torrent is 100% complete and all-wanted (seeding).
+pub fn PiecePicker.enter_seeding_mode(mut p: PiecePicker) {
+    if !p.have.is_complete() || !p.all_wanted {
+        return
+    }
+    if !p.compact_seeding {
+        p.availability = []
+        p.piece_lengths = []
+        p.wanted = []
+        p.priority = []
+        p.in_progress = Map.new()
+        p.compact_seeding = true
+    }
+}
+
+/// Expand a compact-seeding picker back into full downloading vectors when needed (e.g., hash
+/// failure, selective file change, or re-download).
+pub fn PiecePicker.ensure_expanded(mut p: PiecePicker, meta: bitblood_proto.metainfo.Metainfo) {
+    let count = p.have.piece_count
+    if !p.compact_seeding
+        && p.piece_lengths.len() == count
+        && p.availability.len() == count
+        && p.wanted.len() == count
+        && p.priority.len() == count
+    {
+        return
+    }
+    let pls: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        pls.push(meta.piece_size(i).to_u32())
+    }
+    p.piece_lengths = move pls
+    p.availability = Vec.filled(count, 0u32)
+    p.wanted = Vec.filled(count, true)
+    p.priority = Vec.filled(count, PRIORITY_NORMAL)
+    p.total_length = meta.total_length
+    p.piece_length = meta.piece_length
+    p.compact_seeding = false
+    p.recompute_caches()
+}
+
 /// Recompute O(1) byte/count caches after bulk mutations to `piece_lengths`, `have`, or `wanted`.
 pub fn PiecePicker.recompute_caches(mut p: PiecePicker) {
     let count = p.have.piece_count
+    if p.compact_seeding && p.have.is_complete() && p.wanted.len() == 0 {
+        p.all_wanted = true
+        p.verified_bytes_cache = p.total_length
+        p.wanted_count_cache = count
+        p.have_wanted_count_cache = count
+        p.wanted_bytes_total_cache = p.total_length
+        p.wanted_bytes_have_cache = p.total_length
+        return
+    }
     let all_w = true
     let ver_b: u64 = 0
     let w_cnt: u64 = 0
@@ -105,7 +210,7 @@ pub fn PiecePicker.recompute_caches(mut p: PiecePicker) {
     let wb_tot: u64 = 0
     let wb_have: u64 = 0
     for i in 0..count {
-        let plen: u64 = if i < p.piece_lengths.len() { p.piece_lengths[i].to_u64() } else { 0 }
+        let plen: u64 = p.piece_len_at(i).to_u64()
         let is_w = if i < p.wanted.len() { p.wanted[i] } else { true }
         let has_p = p.have.has(i)
         if has_p {
@@ -169,7 +274,7 @@ pub fn PiecePicker.set_piece_wanted(mut p: PiecePicker, piece: u64, is_wanted: b
     let prev = p.wanted[piece]
     if prev != is_wanted {
         p.wanted[piece] = is_wanted
-        let plen: u64 = if piece < p.piece_lengths.len() { p.piece_lengths[piece].to_u64() } else { 0 }
+        let plen: u64 = p.piece_len_at(piece).to_u64()
         let has_p = p.have.has(piece)
         if is_wanted {
             p.wanted_count_cache += 1
@@ -223,10 +328,51 @@ pub fn PiecePicker.apply_file_selection(
         return
     }
     if meta.files.len() == 0 {
+        if p.compact_seeding {
+            return
+        }
         p.wanted = Vec.filled(count, true)
         p.priority = Vec.filled(count, PRIORITY_NORMAL)
         p.recompute_caches()
         return
+    }
+
+    // Fast path: when all non-empty files are wanted with normal priority, preserve compact
+    // seeding mode (zero per-piece vector allocations!).
+    let all_files_default = true
+    for fi in 0..meta.files.len() {
+        let f = meta.files[fi]
+        if f.length == 0 {
+            continue
+        }
+        let is_w = if fi < file_wanted.len() { file_wanted[fi] } else { true }
+        let f_prio = clamp_priority(if fi < file_priorities.len() { file_priorities[fi] } else { PRIORITY_NORMAL })
+        if !is_w || f_prio != PRIORITY_NORMAL {
+            all_files_default = false
+            break
+        }
+    }
+    if all_files_default {
+        if p.compact_seeding {
+            p.recompute_caches()
+            return
+        }
+        if !p.all_wanted || p.wanted.len() != count {
+            p.wanted = Vec.filled(count, true)
+        } else {
+            for i in 0..p.wanted.len() { p.wanted[i] = true }
+        }
+        if p.priority.len() != count {
+            p.priority = Vec.filled(count, PRIORITY_NORMAL)
+        } else {
+            for i in 0..p.priority.len() { p.priority[i] = PRIORITY_NORMAL }
+        }
+        p.recompute_caches()
+        return
+    }
+
+    if p.compact_seeding {
+        p.ensure_expanded(meta)
     }
 
     let new_wanted = Vec.filled(count, false)
@@ -400,8 +546,9 @@ priv fn pick_with_bounds(
     let best_avail: u32 = std.u32.MAX
     let all_w = p.all_wanted
     let n = std.num.min(p.have.piece_count, peer.piece_count)
+    let start_i = if p.pick_cursor < n { p.pick_cursor } else { 0 }
 
-    for i in 0..n {
+    for i in start_i..n {
         if (!all_w && !p.is_piece_wanted(i)) || p.have.has(i) || !peer.has(i) {
             continue
         }
@@ -509,7 +656,7 @@ pub fn PiecePicker.pick_blocks(
         let .Some(piece_id) = pick_with_bounds(p, peer, first_w, last_w) else {
             break
         }
-        let prog = PieceProgress.new(p.piece_lengths[piece_id.to_u64()])
+        let prog = PieceProgress.new(p.piece_len_at(piece_id.to_u64()))
         for b_idx in 0..prog.blocks.len() {
             if out.len() >= max_blocks {
                 break
@@ -575,7 +722,7 @@ pub fn PiecePicker.on_block_received(mut p: PiecePicker, piece: u32, offset: u32
     let prog = if p.in_progress.remove(piece) is .Some(existing) {
         move existing
     } else {
-        PieceProgress.new(p.piece_lengths[idx])
+        PieceProgress.new(p.piece_len_at(idx))
     }
     if block_idx >= prog.blocks.len() {
         p.in_progress.insert(piece, move prog)
@@ -624,11 +771,14 @@ pub fn PiecePicker.release_block(mut p: PiecePicker, req: BlockReq) {
 pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
     let idx = piece.to_u64()
     if p.have.set(idx) {
-        let plen: u64 = if idx < p.piece_lengths.len() { p.piece_lengths[idx].to_u64() } else { 0 }
+        let plen: u64 = p.piece_len_at(idx).to_u64()
         p.verified_bytes_cache += plen
         if p.is_piece_wanted(idx) {
             p.have_wanted_count_cache += 1
             p.wanted_bytes_have_cache += plen
+        }
+        while p.pick_cursor < p.have.piece_count && p.have.has(p.pick_cursor) {
+            p.pick_cursor += 1
         }
     }
     let _ = p.in_progress.remove(piece)
@@ -638,7 +788,11 @@ pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
 pub fn PiecePicker.mark_hash_failed(mut p: PiecePicker, piece: u32) {
     let idx = piece.to_u64()
     if p.have.clear(idx) {
-        let plen: u64 = if idx < p.piece_lengths.len() { p.piece_lengths[idx].to_u64() } else { 0 }
+        p.compact_seeding = false
+        if idx < p.pick_cursor {
+            p.pick_cursor = idx
+        }
+        let plen: u64 = p.piece_len_at(idx).to_u64()
         if p.verified_bytes_cache >= plen { p.verified_bytes_cache -= plen } else { p.verified_bytes_cache = 0 }
         if p.is_piece_wanted(idx) {
             if p.have_wanted_count_cache > 0 { p.have_wanted_count_cache -= 1 }

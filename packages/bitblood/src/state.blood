@@ -34,6 +34,7 @@ pub struct SavedTorrent {
     pub seed_idle_limit: u64 = 30,
     pub seed_idle_mode: i64 = 0,
     pub last_activity_ms: i64 = 0,
+    pub meta_summary_json: str = "",
 }
 
 /// Cumulative daemon session statistics persisted across restarts for Transmission `session-stats`.
@@ -81,10 +82,12 @@ pub fn StateStore.close(move store: StateStore) needs { std.sys.Fs } {
 }
 
 pub fn StateStore.init_schema(mut store: StateStore) needs { std.sys.Fs } fails { StateError } {
-    // Enable WAL + NORMAL sync best-effort for low-latency crash-safe writes (eliminates
-    // per-commit rollback journal double-fsync stalls on torrent-add & finalization).
+    // Enable WAL + NORMAL sync and cap SQLite page cache to 512 KiB so streaming 450+ torrents
+    // never bloats glibc heap arenas with 16+ MiB of cached `raw_info` overflow pages.
     let _ = try store.db.exec("PRAGMA journal_mode = WAL")
     let _ = try store.db.exec("PRAGMA synchronous = NORMAL")
+    let _ = try store.db.exec("PRAGMA cache_size = -512")
+    let _ = try store.db.exec("PRAGMA mmap_size = 0")
 
     let torrents_sql = """
 CREATE TABLE IF NOT EXISTS torrents (
@@ -114,7 +117,8 @@ CREATE TABLE IF NOT EXISTS torrents (
     seed_ratio_mode INTEGER NOT NULL DEFAULT 0,
     seed_idle_limit INTEGER NOT NULL DEFAULT 30,
     seed_idle_mode INTEGER NOT NULL DEFAULT 0,
-    last_activity_ms INTEGER NOT NULL DEFAULT 0
+    last_activity_ms INTEGER NOT NULL DEFAULT 0,
+    meta_summary_json TEXT NOT NULL DEFAULT ''
 )
 """
     try {
@@ -167,6 +171,7 @@ priv fn migrate_torrents_columns(mut store: StateStore) needs { std.sys.Fs } fai
         ("seed_idle_limit", "INTEGER NOT NULL DEFAULT 30"),
         ("seed_idle_mode", "INTEGER NOT NULL DEFAULT 0"),
         ("last_activity_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("meta_summary_json", "TEXT NOT NULL DEFAULT ''"),
     ]
     for i in 0..migrations.len() {
         let (col, col_def) = migrations[i]
@@ -277,7 +282,7 @@ UPDATE torrents SET
     name = ?1,
     status = ?2,
     download_dir = ?3,
-    raw_info = ?4,
+    raw_info = CASE WHEN length(?4) > 0 THEN ?4 ELSE raw_info END,
     trackers_json = ?5,
     labels_json = ?6,
     bitfield = ?7,
@@ -406,15 +411,72 @@ pub fn StateStore.delete_torrent(mut store: StateStore, id: i64) needs { std.sys
     }
 }
 
+/// Save a lightweight `meta_summary_json` sidecar column (or clear) for fast zero-BLOB startup.
+pub fn StateStore.save_meta_summary(
+    mut store: StateStore,
+    id: i64,
+    summary_json: str,
+) needs { std.sys.Fs } fails { StateError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(summary_json),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    try {
+        let _ = store.db.exec_params("UPDATE torrents SET meta_summary_json = ?1 WHERE id = ?2", params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// Load only the `raw_info` BLOB for a single torrent ID (for lazy `ut_metadata` upload,
+/// `torrent-verify`, and low-peak-RAM startup streaming).
+pub fn StateStore.load_raw_info(mut store: StateStore, id: i64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StateError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rs = try {
+        store.db.query_params("SELECT raw_info FROM torrents WHERE id = ?1", params)?
+    } catch {
+        err => fail StateError.Db { msg: bsqlite.error_text(err) },
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    let raw = cell_blob(rs, 0, 0)
+    if raw.len() == 0 {
+        .None
+    } else {
+        .Some(move raw)
+    }
+}
+
+/// Load all persisted torrent rows WITHOUT materializing `raw_info` BLOBs into memory at once.
+/// Includes `meta_summary_json` so finalized seeding torrents restore with ZERO `raw_info` reads!
+pub fn StateStore.load_all_metadata_only(mut store: StateStore) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
+    let sql = """
+SELECT id, info_hash, name, status, download_dir, X'', trackers_json, labels_json,
+       bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
+       is_private, error_string, finalized,
+       file_wanted_json, file_priorities_json, sequential_download, first_last_priority,
+       seed_ratio_limit_x100, seed_ratio_mode, seed_idle_limit, seed_idle_mode, last_activity_ms,
+       meta_summary_json
+FROM torrents ORDER BY id ASC
+"""
+    load_rows_from_sql(mut store, sql)?
+}
+
 pub fn StateStore.load_all(mut store: StateStore) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
     let sql = """
 SELECT id, info_hash, name, status, download_dir, raw_info, trackers_json, labels_json,
        bitfield, total_size, uploaded, downloaded, added_at, done_at, queue_position,
        is_private, error_string, finalized,
        file_wanted_json, file_priorities_json, sequential_download, first_last_priority,
-       seed_ratio_limit_x100, seed_ratio_mode, seed_idle_limit, seed_idle_mode, last_activity_ms
+       seed_ratio_limit_x100, seed_ratio_mode, seed_idle_limit, seed_idle_mode, last_activity_ms,
+       meta_summary_json
 FROM torrents ORDER BY id ASC
 """
+    load_rows_from_sql(mut store, sql)?
+}
+
+priv fn load_rows_from_sql(mut store: StateStore, sql: str) -> Vec<SavedTorrent> needs { std.sys.Fs } fails { StateError } {
     let rs = try {
         store.db.query(sql)?
     } catch {
@@ -449,6 +511,7 @@ FROM torrents ORDER BY id ASC
         let seed_idle_limit = i64_to_u64_clamped(cell_i64(rs, i, 24))
         let seed_idle_mode = cell_i64(rs, i, 25)
         let last_activity_ms = cell_i64(rs, i, 26)
+        let meta_summary_json = cell_str(rs, i, 27)
 
         let trackers: Vec<str> = try {
             std.json.decode<Vec<str>>(trackers_raw)?
@@ -494,6 +557,7 @@ FROM torrents ORDER BY id ASC
             seed_idle_limit: seed_idle_limit,
             seed_idle_mode: seed_idle_mode,
             last_activity_ms: last_activity_ms,
+            meta_summary_json: meta_summary_json,
         })
     }
     out
