@@ -10,6 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
 [![Tests](https://img.shields.io/badge/Tests-132%2F132%20Passing-16a34a?style=flat-square)](#development)
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.68%20MiB-7c3aed?style=flat-square)](#benchmarks)
+[![Docker Image](https://img.shields.io/badge/Docker%20Image-14.8%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
 
 [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Compatibility](#compatibility) · [Features](#features) · [Configuration](#configuration)
 
