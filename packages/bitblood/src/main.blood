@@ -356,7 +356,7 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
         trackers: cargs.trackers.clone(),
         web_seeds: cargs.webseeds.clone(),
         comment: cargs.comment.clone(),
-        created_by: "BitBlood/0.1.0",
+        created_by: "BitBlood/0.1.1",
         creation_date: .Some(bitblood.engine.now_unix_secs()),
         private: cargs.is_private,
         format: fmt,
@@ -390,7 +390,7 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
 
 priv fn print_help() needs { std.sys.Stdio } {
     let help = """
-bitblood 0.1.0 — First-party Blood BitTorrent daemon (Transmission RPC & qBittorrent API compatible)
+bitblood 0.1.1 — First-party Blood BitTorrent daemon (Transmission RPC & qBittorrent API compatible)
 
 Usage:
   bitblood [daemon] [OPTIONS]

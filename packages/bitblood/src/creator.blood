@@ -22,7 +22,7 @@ pub struct CreateTorrentOptions {
     pub trackers: Vec<str> = [],
     pub web_seeds: Vec<str> = [],
     pub comment: str = "",
-    pub created_by: str = "BitBlood/0.1.0",
+    pub created_by: str = "BitBlood/0.1.1",
     pub creation_date: Option<i64> = .None,
     pub private: bool = false,
     pub format: bitblood_proto.metainfo.TorrentFormat = bitblood_proto.metainfo.TorrentFormat.V1,

@@ -229,7 +229,7 @@ priv fn dispatch_rpc_common_route(
 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
     let rid = req.route_id()
     if rid == ROUTE_HEALTH {
-        return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.0\"}")
+        return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.1\"}")
             .with_header("Content-Type", "application/json")
     }
     if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
@@ -1657,7 +1657,7 @@ priv fn handle_session_get(
     out.push_str("\"rpc-version\":17,")
     out.push_str("\"rpc-version-minimum\":14,")
     out.push_str("\"rpc-version-semver\":\"5.3.0\",")
-    out.push_str("\"version\":\"4.0.6 (BitBlood 0.1.0)\",")
+    out.push_str("\"version\":\"4.0.6 (BitBlood 0.1.1)\",")
     out.push_str("\"units\":{\"speed-units\":[\"kB/s\",\"MB/s\",\"GB/s\",\"TB/s\"],\"speed-bytes\":1000,\"size-units\":[\"kB\",\"MB\",\"GB\",\"TB\"],\"size-bytes\":1000,\"memory-units\":[\"KiB\",\"MiB\",\"GiB\",\"TiB\"],\"memory-bytes\":1024}")
     out.push_str("}")
     wrap_rpc_ok(out.to_str() ?? "{}", tag_opt)
@@ -4358,7 +4358,7 @@ priv fn handle_api_torrent_create(
         trackers: move trackers,
         web_seeds: move web_seeds,
         comment: comment,
-        created_by: "BitBlood/0.1.0",
+        created_by: "BitBlood/0.1.1",
         creation_date: .Some(bitblood.engine.now_unix_secs()),
         private: is_private,
         format: fmt,

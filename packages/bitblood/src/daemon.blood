@@ -309,7 +309,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     }
     defer std.sys.Net.close_quiet(move peer_listener)
 
-    std.sys.Stdio.eprintln("bitblood 0.1.0 listening: RPC http://${cfg.rpc_bind_address}:${cfg.rpc_port}/transmission/rpc | Web UI http://${cfg.rpc_bind_address}:${cfg.rpc_port}/ | Peer TCP/UDP :${cfg.peer_port} | Restored ${restored} torrent(s)")
+    std.sys.Stdio.eprintln("bitblood 0.1.1 listening: RPC http://${cfg.rpc_bind_address}:${cfg.rpc_port}/transmission/rpc | Web UI http://${cfg.rpc_bind_address}:${cfg.rpc_port}/ | Peer TCP/UDP :${cfg.peer_port} | Restored ${restored} torrent(s)")
 
     let shared_eng = std.sync.Shared.new_mutex(move eng)
     defer std.sync.Shared.release_mutex(move shared_eng)

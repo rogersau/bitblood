@@ -245,7 +245,7 @@ fails { BlocklistError } {
 
     let opts = http.RequestOptions {
         headers: [
-            ("User-Agent", "BitBlood/0.1.0"),
+            ("User-Agent", "BitBlood/0.1.1"),
             ("Accept", "text/plain, */*"),
         ],
         timeout: .Some(http.ClientTimeout {

@@ -4,7 +4,7 @@
 
 **Native BitTorrent daemon & WireGuard VPN sidecar written in pure [Blood](https://blood-lang.org).**
 
-[**bitblood.maybalco.com**](https://bitblood.maybalco.com) · [Watch Launch Film](https://bitblood.maybalco.com/#launch-video) · [Download v0.1.0](https://github.com/rogersau/bitblood/releases/latest)
+[**bitblood.maybalco.com**](https://bitblood.maybalco.com) · [Watch Launch Film](https://bitblood.maybalco.com/#launch-video) · [Download v0.1.1](https://github.com/rogersau/bitblood/releases/latest)
 
 [![Release](https://img.shields.io/github/v/release/rogersau/bitblood?style=flat-square&color=dc2626)](https://github.com/rogersau/bitblood/releases/latest)
 [![Tests](https://img.shields.io/badge/Tests-152%2F152%20Passing-16a34a?style=flat-square)](#development)

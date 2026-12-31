@@ -696,7 +696,7 @@ fails { RssError } {
 
     let opts = http.RequestOptions {
         headers: [
-            ("User-Agent", "BitBlood/0.1.0"),
+            ("User-Agent", "BitBlood/0.1.1"),
             ("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"),
         ],
         timeout: .Some(http.ClientTimeout {

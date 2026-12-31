@@ -4,7 +4,7 @@ pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 30000
 pub const MAX_HOOK_TIMEOUT_MS: u64 = 3600000
 pub const MAX_HOOK_OUTPUT_BYTES: u64 = 4096
 pub const MAX_WEBHOOK_RESPONSE_BYTES: u64 = 65536
-pub const TR_APP_VERSION_VALUE: str = "4.0.6 (BitBlood 0.1.0)"
+pub const TR_APP_VERSION_VALUE: str = "4.0.6 (BitBlood 0.1.1)"
 
 /// Event payload emitted when a torrent finishes downloading and verifying.
 @derive(Eq, Show)
@@ -277,7 +277,7 @@ needs { http.Client } {
     let opts = http.RequestOptions {
         headers: [
             ("Content-Type", "application/json"),
-            ("User-Agent", "BitBlood/0.1.0"),
+            ("User-Agent", "BitBlood/0.1.1"),
         ],
         timeout: .Some(http.ClientTimeout {
             connect_ms: eff_ms,

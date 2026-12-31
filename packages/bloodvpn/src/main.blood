@@ -143,7 +143,7 @@ priv fn cmd_check_config(cfg: bloodvpn.config.VpnConfig) -> u8 needs { std.sys.F
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let msg = "BloodVPN 0.1.0 — Pure-Blood WireGuard VPN Sidecar, Kill-Switch & SOCKS5/HTTP Proxy\n\n"
+    let msg = "BloodVPN 0.1.1 — Pure-Blood WireGuard VPN Sidecar, Kill-Switch & SOCKS5/HTTP Proxy\n\n"
     msg.push("USAGE:\n")
     msg.push("  bloodvpn [OPTIONS]\n")
     msg.push("  bloodvpn --exec /usr/local/bin/bitblood -- --config-dir /config   (all-in-one supervisor)\n")
