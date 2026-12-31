@@ -299,3 +299,45 @@ test "picker priority tiers, sequential mode, and first/last piece boost" {
     p_sel_fl.mark_verified(2u32)
     assert p_sel_fl.is_wanted_complete()
 }
+
+test "picker O(1) cached byte and wanted counters stay exact across transitions" {
+    // 5 pieces: 4 x 16384 + last piece 10000 = 75536 bytes.
+    let p = bitblood_proto.picker.PiecePicker.new(75536, 16384, bitblood_proto.bitfield.Bitfield.new(5))
+    assert p.wanted_piece_count() == 5
+    assert p.have_wanted_count() == 0
+    assert p.verified_bytes() == 0
+    assert p.wanted_bytes_total() == 75536
+    assert p.wanted_bytes_remaining() == 75536
+    assert !p.is_wanted_complete()
+
+    // Mark last (short) piece verified.
+    p.mark_verified(4u32)
+    assert p.verified_bytes() == 10000
+    assert p.have_wanted_count() == 1
+    assert p.wanted_bytes_remaining() == 65536
+
+    // Unwant piece 0 (unverified) and piece 4 (verified).
+    p.set_piece_wanted(0, false)
+    p.set_piece_wanted(4, false)
+    assert p.wanted_piece_count() == 3
+    assert p.have_wanted_count() == 0
+    assert p.wanted_bytes_total() == 49152
+    assert p.wanted_bytes_remaining() == 49152
+    assert p.verified_bytes() == 10000
+
+    // Verify pieces 1, 2, 3 -> wanted complete!
+    p.mark_verified(1u32)
+    p.mark_verified(2u32)
+    p.mark_verified(3u32)
+    assert p.is_wanted_complete()
+    assert p.wanted_bytes_remaining() == 0
+    assert p.verified_bytes() == 59152
+
+    // Re-want piece 4 (already verified) -> still wanted complete!
+    p.set_piece_wanted(4, true)
+    assert p.is_wanted_complete()
+    assert p.wanted_piece_count() == 4
+    assert p.have_wanted_count() == 4
+    assert p.wanted_bytes_total() == 59152
+    assert p.wanted_bytes_remaining() == 0
+}

@@ -265,3 +265,29 @@ test "BEP 8 rejects wrong info_hash, policy violations, and oversized padding" {
     assert (try bitblood_proto.mse.build_pubkey_message(pub_a, huge_pad))
         == .Err(bitblood_proto.mse.MseError.PadTooLarge { len: 513 })
 }
+
+test "rc4 in-place 4x-unrolled parity across odd and large lengths" {
+    let key = std.bytes.of_str("bitblood-rc4-fast-parity-key-0123456789")
+    let lens: Vec<u64> = [0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65, 1024, 16384, 16389]
+    for li in 0..lens.len() {
+        let n = lens[li]
+        let src: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            src.push(((i * 37 + li * 13 + 7) & 0xFF).to_u8())
+        }
+        let st_ref = bitblood_proto.mse.Rc4State.new_mse(key)
+        let ref_out = st_ref.apply(src)
+
+        let st_vec = bitblood_proto.mse.Rc4State.new_mse(key)
+        let vec_buf = src.clone()
+        st_vec.apply_in_place_vec(mut vec_buf, 0, n)
+        assert vec_buf == ref_out
+        assert st_vec == st_ref
+
+        let st_bytes = bitblood_proto.mse.Rc4State.new_mse(key)
+        let out_bytes = std.bytes.Bytes.new()
+        st_bytes.apply_into_bytes(src, mut out_bytes)
+        assert out_bytes.into_vec() == ref_out
+        assert st_bytes == st_ref
+    }
+}

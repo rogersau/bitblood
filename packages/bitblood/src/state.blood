@@ -81,6 +81,11 @@ pub fn StateStore.close(move store: StateStore) needs { std.sys.Fs } {
 }
 
 pub fn StateStore.init_schema(mut store: StateStore) needs { std.sys.Fs } fails { StateError } {
+    // Enable WAL + NORMAL sync best-effort for low-latency crash-safe writes (eliminates
+    // per-commit rollback journal double-fsync stalls on torrent-add & finalization).
+    let _ = try store.db.exec("PRAGMA journal_mode = WAL")
+    let _ = try store.db.exec("PRAGMA synchronous = NORMAL")
+
     let torrents_sql = """
 CREATE TABLE IF NOT EXISTS torrents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

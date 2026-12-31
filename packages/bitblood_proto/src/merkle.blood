@@ -141,17 +141,25 @@ pub fn merkle_root_padded(leaves: [[u8; 32]], target_leaves_pow2: u64) -> [u8; 3
 
 priv fn fold_merkle_level(move initial: Vec<[u8; 32]>) -> [u8; 32] {
     let cur = move initial
-    if cur.len() == 0 {
+    let len = cur.len()
+    if len == 0 {
         return ZERO_HASH
     }
-    while cur.len() > 1 {
-        let next: Vec<[u8; 32]> = Vec.with_capacity(cur.len() / 2)
-        let i: u64 = 0
-        while i + 1 < cur.len() {
-            next.push(hash_pair(cur[i], cur[i + 1]))
-            i += 2
+    let buf: [u8; 64] = [0u8; 64]
+    while len > 1 {
+        let half = len / 2
+        let dst: u64 = 0
+        while dst < half {
+            let left = cur[dst * 2]
+            let right = cur[dst * 2 + 1]
+            for k in 0..32 {
+                buf[k] = left[k]
+                buf[32 + k] = right[k]
+            }
+            cur[dst] = std.crypto.sha256(buf)
+            dst += 1
         }
-        cur = move next
+        len = half
     }
     cur[0]
 }

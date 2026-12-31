@@ -391,6 +391,7 @@ priv fn handle_torrent_reannounce_v17(
                 eng.torrents[i].tracker_entries[ti].next_announce_at = 0
             }
         }
+        eng.coord_wake_seq += 1
     }
     if tag_opt is .Some(tag) {
         "{\"arguments\":{},\"result\":\"success\",\"tag\":${tag}}"

@@ -317,6 +317,158 @@ pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
     }
 }
 
+pub fn encode_piece_header_into(piece: u32, offset: u32, data_len: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(9u32 + data_len)
+    out.push_byte(7u8)
+    out.push_u32_be(piece)
+    out.push_u32_be(offset)
+}
+
+pub fn encode_request_into(piece: u32, offset: u32, length: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(13u32)
+    out.push_byte(6u8)
+    out.push_u32_be(piece)
+    out.push_u32_be(offset)
+    out.push_u32_be(length)
+}
+
+pub fn encode_cancel_into(piece: u32, offset: u32, length: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(13u32)
+    out.push_byte(8u8)
+    out.push_u32_be(piece)
+    out.push_u32_be(offset)
+    out.push_u32_be(length)
+}
+
+pub fn encode_have_into(piece: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(5u32)
+    out.push_byte(4u8)
+    out.push_u32_be(piece)
+}
+
+/// Zero-copy decoded wire frame header referencing payload byte offsets within the input slice.
+@derive(Copy, Eq, Show)
+pub enum FrameHeader {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have { piece: u32 },
+    Bitfield { data_start: u64, data_len: u64 },
+    Request { piece: u32, offset: u32, length: u32 },
+    Piece { piece: u32, offset: u32, data_start: u64, data_len: u64 },
+    Cancel { piece: u32, offset: u32, length: u32 },
+    Port { port: u16 },
+    Extended { ext_id: u8, data_start: u64, data_len: u64 },
+    Fast { msg: FastMessage },
+}
+
+/// Zero-copy BEP 3/5/6/10 frame parser. Avoids heap allocation and copying of 16 KiB `Piece` payloads.
+/// Returns `.None` if `buf` does not yet hold the complete frame; otherwise `.Some((header, consumed))`.
+pub fn try_decode_frame_zc(buf: [u8]) -> Option<(FrameHeader, u64)> fails { WireError } {
+    if buf.len() < 4 {
+        return .None
+    }
+    let frame_len = read_u32_be(buf, 0)
+    if frame_len > MAX_FRAME_LEN {
+        fail WireError.FrameTooLarge { len: frame_len }
+    }
+    let total = 4 + frame_len.to_u64()
+    if buf.len() < total {
+        return .None
+    }
+    if frame_len == 0u32 {
+        return .Some((FrameHeader.KeepAlive, 4))
+    }
+    let id = buf[4]
+    let plen = total - 5
+    let hdr = match id {
+        7u8 => {
+            if plen < 8 { fail WireError.InvalidPayload }
+            FrameHeader.Piece {
+                piece: read_u32_be(buf, 5),
+                offset: read_u32_be(buf, 9),
+                data_start: 13,
+                data_len: plen - 8,
+            }
+        },
+        6u8 => {
+            if plen != 12 { fail WireError.InvalidPayload }
+            FrameHeader.Request {
+                piece: read_u32_be(buf, 5),
+                offset: read_u32_be(buf, 9),
+                length: read_u32_be(buf, 13),
+            }
+        },
+        4u8 => {
+            if plen != 4 { fail WireError.InvalidPayload }
+            FrameHeader.Have { piece: read_u32_be(buf, 5) }
+        },
+        8u8 => {
+            if plen != 12 { fail WireError.InvalidPayload }
+            FrameHeader.Cancel {
+                piece: read_u32_be(buf, 5),
+                offset: read_u32_be(buf, 9),
+                length: read_u32_be(buf, 13),
+            }
+        },
+        0u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.Choke
+        },
+        1u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.Unchoke
+        },
+        2u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.Interested
+        },
+        3u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.NotInterested
+        },
+        5u8 => FrameHeader.Bitfield { data_start: 5, data_len: plen },
+        9u8 => {
+            if plen != 2 { fail WireError.InvalidPayload }
+            FrameHeader.Port { port: read_u16_be(buf, 5) }
+        },
+        20u8 => {
+            if plen < 1 { fail WireError.InvalidPayload }
+            FrameHeader.Extended { ext_id: buf[5], data_start: 6, data_len: plen - 1 }
+        },
+        13u8 => {
+            if plen != 4 { fail WireError.InvalidPayload }
+            FrameHeader.Fast { msg: FastMessage.SuggestPiece { piece: read_u32_be(buf, 5) } }
+        },
+        14u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.Fast { msg: FastMessage.HaveAll }
+        },
+        15u8 => {
+            if plen != 0 { fail WireError.InvalidPayload }
+            FrameHeader.Fast { msg: FastMessage.HaveNone }
+        },
+        16u8 => {
+            if plen != 12 { fail WireError.InvalidPayload }
+            FrameHeader.Fast {
+                msg: FastMessage.RejectRequest {
+                    index: read_u32_be(buf, 5),
+                    begin: read_u32_be(buf, 9),
+                    length: read_u32_be(buf, 13),
+                },
+            }
+        },
+        17u8 => {
+            if plen != 4 { fail WireError.InvalidPayload }
+            FrameHeader.Fast { msg: FastMessage.AllowedFast { piece: read_u32_be(buf, 5) } }
+        },
+        _ => fail WireError.InvalidMessageId { id: id },
+    }
+    .Some((hdr, total))
+}
+
 /// Attempt to decode one complete length-prefixed frame from `buf`.
 /// Returns `.None` if `buf` does not yet hold the full frame; otherwise `.Some((msg, bytes_consumed))`.
 pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError } {
@@ -592,7 +744,7 @@ pub fn encode_ext_handshake(
     }
     root.push(bitblood_proto.bencode.DictEntry {
         key: std.bytes.of_str("reqq"),
-        value: bitblood_proto.bencode.Value.from_int(250),
+        value: bitblood_proto.bencode.Value.from_int(512),
     })
     root.push(bitblood_proto.bencode.DictEntry {
         key: std.bytes.of_str("v"),

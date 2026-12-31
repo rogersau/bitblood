@@ -33,16 +33,20 @@ pub fn MseStreamError.describe(err: MseStreamError) -> str {
 /// when negotiated or passes bytes straight through in plaintext mode.
 pub linear struct MseTcpStream {
     priv fd: std.os.Fd,
-    priv cipher: Option<bitblood_proto.mse.MseCipher>,
+    priv encrypted: bool,
+    priv cipher: bitblood_proto.mse.MseCipher,
     priv read_buf: std.bytes.Bytes,
+    priv tx_enc_buf: std.bytes.Bytes,
 }
 
 /// Construct a plaintext pass-through `MseTcpStream`.
 pub fn MseTcpStream.new_plaintext(move fd: std.os.Fd) -> MseTcpStream {
     MseTcpStream {
         fd: move fd,
-        cipher: .None,
+        encrypted: false,
+        cipher: bitblood_proto.mse.MseCipher.plaintext(),
         read_buf: std.bytes.Bytes.new(),
+        tx_enc_buf: std.bytes.Bytes.new(),
     }
 }
 
@@ -51,20 +55,19 @@ pub fn MseTcpStream.new_encrypted(
     move fd: std.os.Fd,
     cipher: bitblood_proto.mse.MseCipher,
 ) -> MseTcpStream {
+    let enc = cipher.is_encrypted()
     MseTcpStream {
         fd: move fd,
-        cipher: .Some(cipher),
+        encrypted: enc,
+        cipher: cipher,
         read_buf: std.bytes.Bytes.new(),
+        tx_enc_buf: std.bytes.Bytes.new(),
     }
 }
 
 /// Return `true` when post-handshake traffic on this stream is RC4-encrypted.
 pub fn MseTcpStream.is_encrypted(s: MseTcpStream) -> bool {
-    if s.cipher is .Some(c) {
-        c.is_encrypted()
-    } else {
-        false
-    }
+    s.encrypted
 }
 
 /// Borrow the underlying socket descriptor for external polling.
@@ -73,29 +76,109 @@ pub fn MseTcpStream.fd_borrow(s: MseTcpStream) -> std.os.BorrowedFd {
 }
 
 /// Encrypt (if active) and transmit all bytes in `data` over the underlying TCP socket.
+/// Zero-copy in plaintext mode; reuses an internal buffer in RC4 mode.
 pub fn MseTcpStream.write_all(mut s: MseTcpStream, data: [u8])
 needs { std.sys.Net }
 fails { MseStreamError } {
     if data.len() == 0 {
         return
     }
-    let to_send: Vec<u8> = if s.cipher is .Some(c) {
-        let mut_c = c
-        if mut_c.is_encrypted() {
-            let enc = mut_c.encrypt_bytes(data)
-            s.cipher = .Some(mut_c)
-            move enc
-        } else {
-            data.to_vec()
+    if !s.encrypted {
+        try {
+            std.sys.Net.send(s.fd, data)?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
         }
-    } else {
-        data.to_vec()
+        return
     }
+    s.cipher.encrypt_into_bytes(data, mut s.tx_enc_buf)
     try {
-        std.sys.Net.send(s.fd, to_send)?
+        std.sys.Net.send(s.fd, s.tx_enc_buf.view_of())?
     } catch {
         err => fail MseStreamError.Io { err: err },
     }
+}
+
+/// Encrypt `buf` IN PLACE (if RC4 active) and transmit all bytes with zero copies and zero allocations.
+pub fn MseTcpStream.write_all_bytes_mut(mut s: MseTcpStream, mut buf: std.bytes.Bytes)
+needs { std.sys.Net }
+fails { MseStreamError } {
+    let n = buf.len()
+    if n == 0 {
+        return
+    }
+    if s.encrypted {
+        buf.with_vec { mut v =>
+            s.cipher.encrypt_in_place_vec(mut v, 0, n)
+        }
+    }
+    try {
+        std.sys.Net.send(s.fd, buf.view_of())?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+}
+
+/// Zero-copy receive directly into `dst` using a caller-owned persistent `Poller`.
+/// Decryption (when RC4 active) happens in-place inside `dst` with zero extra allocations.
+/// Returns number of bytes appended (0 = clean EOF). Fails with `Timeout` if no bytes arrive.
+pub fn MseTcpStream.read_into_polled(
+    mut s: MseTcpStream,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ms: u64,
+    mut poller: std.sys.Poller,
+    mut poll_events: Vec<std.sys.PollEvent>,
+) -> u64
+needs { std.sys.Net, std.sys.Poll }
+fails { MseStreamError } {
+    if max_bytes == 0 {
+        return 0
+    }
+
+    // 1. Drain any handshake-leftover already-decrypted buffered bytes first.
+    if s.read_buf.len() > 0 {
+        let take = std.num.min(max_bytes, s.read_buf.len())
+        dst.push_bytes(s.read_buf.view_of()[0..take])
+        s.read_buf.consume(take)
+        return take
+    }
+
+    // 2. Fast path: skip epoll_wait when kernel already reports readable bytes buffered.
+    let avail: u64 = try {
+        std.sys.Net.readable(s.fd)?
+    } catch {
+        _ => 0,
+    }
+    if avail == 0 {
+        poll_events.clear()
+        let clamped_ms = std.num.min(timeout_ms, 3600000)
+        let ready_n = try {
+            std.sys.Poll.wait(mut poller, mut poll_events, .Some(clamped_ms * 1000000))?
+        } catch {
+            err => fail MseStreamError.Io { err: err },
+        }
+        if ready_n == 0 {
+            fail MseStreamError.Timeout
+        }
+    }
+
+    // 3. Receive directly into caller's buffer and decrypt in-place when RC4 is active.
+    let before_len = dst.len()
+    let n = try {
+        std.sys.Net.recv_upto(s.fd, mut dst, max_bytes)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+    if n == 0 {
+        return 0
+    }
+    if s.encrypted {
+        dst.with_vec { mut v =>
+            s.cipher.decrypt_in_place_vec(mut v, before_len, before_len + n)
+        }
+    }
+    n
 }
 
 /// Read up to `max_bytes` decrypted bytes from the stream within `timeout_ms` milliseconds.
@@ -122,18 +205,25 @@ fails { MseStreamError } {
 
     // 2. Wait for the socket to become readable up to `timeout_ms`.
     if timeout_ms > 0 {
-        let ready = try {
-            bitblood.tracker.wait_readable(s.fd, timeout_ms)?
+        let avail: u64 = try {
+            std.sys.Net.readable(s.fd)?
         } catch {
-            err => fail MseStreamError.Io { err: err },
+            _ => 0,
         }
-        if !ready {
-            fail MseStreamError.Timeout
+        if avail == 0 {
+            let ready = try {
+                bitblood.tracker.wait_readable(s.fd, timeout_ms)?
+            } catch {
+                err => fail MseStreamError.Io { err: err },
+            }
+            if !ready {
+                fail MseStreamError.Timeout
+            }
         }
     }
 
-    // 3. Receive raw bytes and decrypt transparently when RC4 is active.
-    let raw = std.bytes.Bytes.with_capacity(std.num.min(max_bytes, 65536))
+    // 3. Receive raw bytes and decrypt in-place when RC4 is active.
+    let raw = std.bytes.Bytes.with_capacity(std.num.min(max_bytes, 262144))
     let n = try {
         std.sys.Net.recv_upto(s.fd, mut raw, max_bytes)?
     } catch {
@@ -142,15 +232,11 @@ fails { MseStreamError } {
     if n == 0 {
         return []
     }
-    if s.cipher is .Some(c) {
-        let mut_c = c
-        if mut_c.is_encrypted() {
-            let dec = mut_c.decrypt_bytes(raw.view_of())
-            s.cipher = .Some(mut_c)
-            return dec
-        }
+    let out = raw.into_vec()
+    if s.encrypted {
+        s.cipher.decrypt_in_place_vec(mut out, 0, out.len())
     }
-    raw.into_vec()
+    out
 }
 
 /// Read exactly `want` decrypted bytes within `timeout_ms` milliseconds.
@@ -230,11 +316,20 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { MseStreamError } {
     let res = try initiator_handshake_inner(fd, info_hash, policy, initial_payload, timeout_ms)
     match res {
-        .Ok((cipher_opt, leftover)) => MseTcpStream {
-            fd: move fd,
-            cipher: cipher_opt,
-            read_buf: move leftover,
-        },
+        .Ok((cipher_opt, leftover)) => {
+            let (is_enc, cval) = if cipher_opt is .Some(c) {
+                (c.is_encrypted(), c)
+            } else {
+                (false, bitblood_proto.mse.MseCipher.plaintext())
+            }
+            MseTcpStream {
+                fd: move fd,
+                encrypted: is_enc,
+                cipher: cval,
+                read_buf: move leftover,
+                tx_enc_buf: std.bytes.Bytes.new(),
+            }
+        }
         .Err(err) => {
             std.sys.Net.close_quiet(move fd)
             fail err
@@ -313,10 +408,17 @@ fails { MseStreamError } {
     let res = try responder_handshake_inner(fd, known_info_hashes, policy, timeout_ms)
     match res {
         .Ok((cipher_opt, matched_ih, initial_payload, leftover)) => {
+            let (is_enc, cval) = if cipher_opt is .Some(c) {
+                (c.is_encrypted(), c)
+            } else {
+                (false, bitblood_proto.mse.MseCipher.plaintext())
+            }
             let stream = MseTcpStream {
                 fd: move fd,
-                cipher: cipher_opt,
+                encrypted: is_enc,
+                cipher: cval,
                 read_buf: move leftover,
+                tx_enc_buf: std.bytes.Bytes.new(),
             }
             (move stream, matched_ih, move initial_payload)
         }

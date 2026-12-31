@@ -55,6 +55,12 @@ pub struct PiecePicker {
     pub priority: Vec<i8>,
     pub sequential: bool,
     pub first_last_priority: bool,
+    pub all_wanted: bool = true,
+    pub verified_bytes_cache: u64 = 0,
+    pub wanted_count_cache: u64 = 0,
+    pub have_wanted_count_cache: u64 = 0,
+    pub wanted_bytes_total_cache: u64 = 0,
+    pub wanted_bytes_have_cache: u64 = 0,
 }
 
 pub fn PiecePicker.new(
@@ -75,7 +81,7 @@ pub fn PiecePicker.new(
         }
         piece_lengths.push(sz.to_u32())
     }
-    PiecePicker {
+    let picker = PiecePicker {
         have: move have,
         availability: Vec.filled(count, 0u32),
         piece_lengths: move piece_lengths,
@@ -85,6 +91,43 @@ pub fn PiecePicker.new(
         sequential: false,
         first_last_priority: false,
     }
+    picker.recompute_caches()
+    picker
+}
+
+/// Recompute O(1) byte/count caches after bulk mutations to `piece_lengths`, `have`, or `wanted`.
+pub fn PiecePicker.recompute_caches(mut p: PiecePicker) {
+    let count = p.have.piece_count
+    let all_w = true
+    let ver_b: u64 = 0
+    let w_cnt: u64 = 0
+    let hw_cnt: u64 = 0
+    let wb_tot: u64 = 0
+    let wb_have: u64 = 0
+    for i in 0..count {
+        let plen: u64 = if i < p.piece_lengths.len() { p.piece_lengths[i].to_u64() } else { 0 }
+        let is_w = if i < p.wanted.len() { p.wanted[i] } else { true }
+        let has_p = p.have.has(i)
+        if has_p {
+            ver_b += plen
+        }
+        if is_w {
+            w_cnt += 1
+            wb_tot += plen
+            if has_p {
+                hw_cnt += 1
+                wb_have += plen
+            }
+        } else {
+            all_w = false
+        }
+    }
+    p.all_wanted = all_w
+    p.verified_bytes_cache = ver_b
+    p.wanted_count_cache = w_cnt
+    p.have_wanted_count_cache = hw_cnt
+    p.wanted_bytes_total_cache = wb_tot
+    p.wanted_bytes_have_cache = wb_have
 }
 
 pub fn clamp_priority(prio: i8) -> i8 {
@@ -123,7 +166,29 @@ pub fn PiecePicker.set_piece_wanted(mut p: PiecePicker, piece: u64, is_wanted: b
     while p.wanted.len() < p.have.piece_count {
         p.wanted.push(true)
     }
-    p.wanted[piece] = is_wanted
+    let prev = p.wanted[piece]
+    if prev != is_wanted {
+        p.wanted[piece] = is_wanted
+        let plen: u64 = if piece < p.piece_lengths.len() { p.piece_lengths[piece].to_u64() } else { 0 }
+        let has_p = p.have.has(piece)
+        if is_wanted {
+            p.wanted_count_cache += 1
+            p.wanted_bytes_total_cache += plen
+            if has_p {
+                p.have_wanted_count_cache += 1
+                p.wanted_bytes_have_cache += plen
+            }
+            p.all_wanted = p.wanted_count_cache == p.have.piece_count
+        } else {
+            if p.wanted_count_cache > 0 { p.wanted_count_cache -= 1 }
+            if p.wanted_bytes_total_cache >= plen { p.wanted_bytes_total_cache -= plen } else { p.wanted_bytes_total_cache = 0 }
+            if has_p {
+                if p.have_wanted_count_cache > 0 { p.have_wanted_count_cache -= 1 }
+                if p.wanted_bytes_have_cache >= plen { p.wanted_bytes_have_cache -= plen } else { p.wanted_bytes_have_cache = 0 }
+            }
+            p.all_wanted = false
+        }
+    }
     if !is_wanted {
         let pid = piece.to_u32()
         if p.in_progress.get_view(pid) is .Some(prog) {
@@ -160,6 +225,7 @@ pub fn PiecePicker.apply_file_selection(
     if meta.files.len() == 0 {
         p.wanted = Vec.filled(count, true)
         p.priority = Vec.filled(count, PRIORITY_NORMAL)
+        p.recompute_caches()
         return
     }
 
@@ -191,6 +257,7 @@ pub fn PiecePicker.apply_file_selection(
 
     p.wanted = move new_wanted
     p.priority = move new_prio
+    p.recompute_caches()
 
     // Prune empty in_progress entries for pieces that are no longer wanted.
     let keys: Vec<u32> = p.in_progress.keys_view().to_vec()
@@ -236,55 +303,36 @@ pub fn PiecePicker.is_complete(p: PiecePicker) -> bool {
 }
 
 pub fn PiecePicker.wanted_piece_count(p: PiecePicker) -> u64 {
-    let count: u64 = 0
-    for i in 0..p.have.piece_count {
-        if p.is_piece_wanted(i) {
-            count += 1
-        }
-    }
-    count
+    p.wanted_count_cache
 }
 
 pub fn PiecePicker.have_wanted_count(p: PiecePicker) -> u64 {
-    let count: u64 = 0
-    for i in 0..p.have.piece_count {
-        if p.is_piece_wanted(i) && p.have.has(i) {
-            count += 1
-        }
-    }
-    count
+    p.have_wanted_count_cache
 }
 
 pub fn PiecePicker.is_wanted_complete(p: PiecePicker) -> bool {
-    for i in 0..p.have.piece_count {
-        if p.is_piece_wanted(i) && !p.have.has(i) {
-            return false
-        }
-    }
-    true
+    p.have_wanted_count_cache >= p.wanted_count_cache
 }
 
 pub fn PiecePicker.wanted_bytes_total(p: PiecePicker) -> u64 {
-    let total: u64 = 0
-    for i in 0..p.piece_lengths.len() {
-        if p.is_piece_wanted(i) {
-            total += p.piece_lengths[i].to_u64()
-        }
-    }
-    total
+    p.wanted_bytes_total_cache
 }
 
 pub fn PiecePicker.wanted_bytes_remaining(p: PiecePicker) -> u64 {
-    let rem: u64 = 0
-    for i in 0..p.piece_lengths.len() {
-        if p.is_piece_wanted(i) && !p.have.has(i) {
-            rem += p.piece_lengths[i].to_u64()
-        }
+    if p.wanted_bytes_total_cache >= p.wanted_bytes_have_cache {
+        p.wanted_bytes_total_cache - p.wanted_bytes_have_cache
+    } else {
+        0
     }
-    rem
 }
 
 pub fn PiecePicker.has_any_wanted_needed(p: PiecePicker, peer: bitblood_proto.bitfield.Bitfield) -> bool {
+    if p.have_wanted_count_cache >= p.wanted_count_cache {
+        return false
+    }
+    if p.all_wanted && p.have.piece_count == peer.piece_count {
+        return bitblood_proto.bitfield.Bitfield.has_any_needed(peer, p.have)
+    }
     let n = std.num.min(p.have.piece_count, peer.piece_count)
     for i in 0..n {
         if p.is_piece_wanted(i) && !p.have.has(i) && peer.has(i) {
@@ -295,13 +343,7 @@ pub fn PiecePicker.has_any_wanted_needed(p: PiecePicker, peer: bitblood_proto.bi
 }
 
 pub fn PiecePicker.verified_bytes(p: PiecePicker) -> u64 {
-    let total: u64 = 0
-    for i in 0..p.piece_lengths.len() {
-        if p.have.has(i) {
-            total += p.piece_lengths[i].to_u64()
-        }
-    }
-    total
+    p.verified_bytes_cache
 }
 
 priv fn first_and_last_wanted(p: PiecePicker) -> (Option<u64>, Option<u64>) {
@@ -343,13 +385,24 @@ pub fn PiecePicker.pick(p: PiecePicker, peer: bitblood_proto.bitfield.Bitfield) 
     if p.is_wanted_complete() {
         return .None
     }
-    let (first_w, last_w) = first_and_last_wanted(p)
+    let (first_w, last_w): (Option<u64>, Option<u64>) = if p.first_last_priority { first_and_last_wanted(p) } else { (Option<u64>.None, Option<u64>.None) }
+    pick_with_bounds(p, peer, first_w, last_w)
+}
+
+priv fn pick_with_bounds(
+    p: PiecePicker,
+    peer: bitblood_proto.bitfield.Bitfield,
+    first_w: Option<u64>,
+    last_w: Option<u64>,
+) -> Option<u32> {
     let chosen: Option<u32> = .None
     let best_score: i32 = -1000i32
     let best_avail: u32 = std.u32.MAX
+    let all_w = p.all_wanted
+    let n = std.num.min(p.have.piece_count, peer.piece_count)
 
-    for i in 0..p.have.piece_count {
-        if !p.is_piece_wanted(i) || p.have.has(i) || !peer.has(i) {
+    for i in 0..n {
+        if (!all_w && !p.is_piece_wanted(i)) || p.have.has(i) || !peer.has(i) {
             continue
         }
         let pid = i.to_u32()
@@ -374,6 +427,10 @@ pub fn PiecePicker.pick(p: PiecePicker, peer: bitblood_proto.bitfield.Bitfield) 
             best_score = score
             best_avail = avail
             chosen = .Some(pid)
+            // Fast early exit in sequential mode when we found a max-possible score piece.
+            if p.sequential && !p.first_last_priority && score >= 2i32 {
+                break
+            }
         }
     }
     chosen
@@ -393,7 +450,7 @@ pub fn PiecePicker.pick_blocks(
         return out
     }
 
-    let (first_w, last_w) = first_and_last_wanted(p)
+    let (first_w, last_w): (Option<u64>, Option<u64>) = if p.first_last_priority { first_and_last_wanted(p) } else { (Option<u64>.None, Option<u64>.None) }
 
     // 1. Pull unrequested blocks from already in-progress wanted pieces (highest priority first).
     let active_keys: Vec<u32> = p.in_progress.keys_view().to_vec()
@@ -447,9 +504,9 @@ pub fn PiecePicker.pick_blocks(
         }
     }
 
-    // 2. Start new pieces via `pick()` (wanted + priority + first/last + sequential/rarest-first).
+    // 2. Start new pieces via `pick_with_bounds` (wanted + priority + first/last + sequential/rarest-first).
     while out.len() < max_blocks {
-        let .Some(piece_id) = p.pick(peer) else {
+        let .Some(piece_id) = pick_with_bounds(p, peer, first_w, last_w) else {
             break
         }
         let prog = PieceProgress.new(p.piece_lengths[piece_id.to_u64()])
@@ -565,12 +622,28 @@ pub fn PiecePicker.release_block(mut p: PiecePicker, req: BlockReq) {
 
 /// Mark a piece SHA-1 verified.
 pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
-    let _ = p.have.set(piece.to_u64())
+    let idx = piece.to_u64()
+    if p.have.set(idx) {
+        let plen: u64 = if idx < p.piece_lengths.len() { p.piece_lengths[idx].to_u64() } else { 0 }
+        p.verified_bytes_cache += plen
+        if p.is_piece_wanted(idx) {
+            p.have_wanted_count_cache += 1
+            p.wanted_bytes_have_cache += plen
+        }
+    }
     let _ = p.in_progress.remove(piece)
 }
 
 /// Reset a piece after SHA-1 verification failure so it will be re-downloaded.
 pub fn PiecePicker.mark_hash_failed(mut p: PiecePicker, piece: u32) {
-    let _ = p.have.clear(piece.to_u64())
+    let idx = piece.to_u64()
+    if p.have.clear(idx) {
+        let plen: u64 = if idx < p.piece_lengths.len() { p.piece_lengths[idx].to_u64() } else { 0 }
+        if p.verified_bytes_cache >= plen { p.verified_bytes_cache -= plen } else { p.verified_bytes_cache = 0 }
+        if p.is_piece_wanted(idx) {
+            if p.have_wanted_count_cache > 0 { p.have_wanted_count_cache -= 1 }
+            if p.wanted_bytes_have_cache >= plen { p.wanted_bytes_have_cache -= plen } else { p.wanted_bytes_have_cache = 0 }
+        }
+    }
     let _ = p.in_progress.remove(piece)
 }

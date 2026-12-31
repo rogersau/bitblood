@@ -635,3 +635,48 @@ CREATE TABLE torrents (
         }
     }
 }
+
+test "parallel torrent creator and verifier match sequential byte-for-byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = "/tmp/bitblood_par_hash_test"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        // Create a 3 MiB single file (>= 2 MiB threshold to exercise parallel mmap hashing).
+        let fpath = std.path.join(base, "payload.bin")
+        let data: Vec<u8> = Vec.with_capacity(3145728)
+        for i in 0..3145728 {
+            data.push(((i * 31 + (i >> 8)) & 0xFF).to_u8())
+        }
+        std.sys.Fs.write(fpath, data)?
+
+        // Verify V1, V2, and Hybrid parallel creation produce byte-for-byte identical .torrent files.
+        let formats: Vec<bitblood_proto.metainfo.TorrentFormat> = [
+            bitblood_proto.metainfo.TorrentFormat.V1,
+            bitblood_proto.metainfo.TorrentFormat.V2,
+            bitblood_proto.metainfo.TorrentFormat.Hybrid,
+        ]
+        for fi in 0..formats.len() {
+            let opts = bitblood.creator.CreateTorrentOptions {
+                source_path: fpath.clone(),
+                format: formats[fi],
+                piece_length: 262144,
+                trackers: ["http://127.0.0.1:6969/announce"],
+                comment: "par-test",
+                created_by: "bitblood-test",
+                private: false,
+                creation_date: .Some(1700000000),
+            }
+            let seq_bytes = bitblood.creator.create_torrent_bytes(opts)?
+            let par_bytes = bitblood.creator.create_torrent_bytes_parallel(opts)?
+            assert par_bytes == seq_bytes
+
+            let meta = bitblood_proto.metainfo.parse_torrent(par_bytes)?
+            let bf_seq = bitblood.storage.verify_all(meta, base, false)
+            let bf_par = bitblood.storage.verify_all_parallel(meta, base, false)
+            assert bf_par.have_count == meta.piece_count()
+            assert bf_par.bytes == bf_seq.bytes
+        }
+    }
+}

@@ -66,6 +66,11 @@ pub fn resolve_safe_file_path(
 /// (or `clear`) before renaming, finalizing, moving, or deleting files in a directory.
 priv linear struct CachedFd {
     path: str,
+    base_dir: str,
+    meta_name: str,
+    file_index: u64,
+    use_part_suffix: bool,
+    rel_path: Vec<str>,
     writable: bool,
     last_used: u64,
     fd: std.os.Fd,
@@ -93,7 +98,7 @@ pub fn FdCache.len(cache: FdCache) -> u64 {
 pub fn FdCache.close(move cache: FdCache) needs { std.sys.Fs } {
     let FdCache { entries, max_entries: _, tick: _ } = move cache
     std.Vec.drain_with(move entries) { move item =>
-        let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+        let CachedFd { fd, .. } = move item
         std.sys.Fs.close_quiet(move fd)
     }
 }
@@ -103,7 +108,7 @@ pub fn FdCache.clear(mut cache: FdCache) needs { std.sys.Fs } {
         let popped = try cache.entries.pop_linear()
         match move popped {
             .Ok(item) => {
-                let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+                let CachedFd { fd, .. } = move item
                 std.sys.Fs.close_quiet(move fd)
             }
             .Err(_) => (),
@@ -139,11 +144,23 @@ priv fn evict_cache_index(mut cache: FdCache, idx: u64) needs { std.sys.Fs } {
     let removed = try cache.entries.swap_remove(idx)
     match move removed {
         .Ok(item) => {
-            let CachedFd { path: _, writable: _, last_used: _, fd } = move item
+            let CachedFd { fd, .. } = move item
             std.sys.Fs.close_quiet(move fd)
         }
         .Err(_) => (),
     }
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
 }
 
 priv fn FdCache.ensure_open(
@@ -154,14 +171,33 @@ priv fn FdCache.ensure_open(
     use_part_suffix: bool,
     writable: bool,
 ) -> u64 needs { std.sys.Fs } fails { StorageError } {
-    // Always enforce lexical segment/containment validation even on cache hits.
-    let segs = validated_rel_segments(meta, base_dir, file_index, use_part_suffix)?
-    let base_norm = std.path.normalize(base_dir)
-    let candidate = build_checked_lexical_path(base_norm, segs)?
+    // Fast zero-allocation lexical check + cache hit lookup before touching path normalization.
+    if file_index >= meta.files.len() {
+        fail StorageError.InvalidFileIndex {
+            index: file_index,
+            count: meta.files.len(),
+        }
+    }
+    validate_base_dir_str(base_dir)?
+    validate_path_segment(meta.name)?
+    if meta.is_multi_file {
+        let entry = meta.files[file_index]
+        if entry.path.len() == 0 {
+            fail StorageError.UnsafePath { path: meta.name.clone(), reason: "empty multi-file path" }
+        }
+        for si in 0..entry.path.len() {
+            validate_path_segment(entry.path[si])?
+        }
+    }
 
     let i: u64 = 0
     while i < cache.entries.len() {
-        if cache.entries[i].path == candidate {
+        let hit = cache.entries[i].file_index == file_index
+            && cache.entries[i].use_part_suffix == use_part_suffix
+            && cache.entries[i].base_dir == base_dir
+            && cache.entries[i].meta_name == meta.name
+            && (!meta.is_multi_file || str_vec_eq(cache.entries[i].rel_path, meta.files[file_index].path))
+        if hit {
             if !writable || cache.entries[i].writable {
                 cache.tick += 1
                 cache.entries[i].last_used = cache.tick
@@ -192,8 +228,14 @@ priv fn FdCache.ensure_open(
 
     cache.tick += 1
     let idx = cache.entries.len()
+    let rel_copy: Vec<str> = if meta.is_multi_file { meta.files[file_index].path.clone() } else { [] }
     cache.entries.push_linear(CachedFd {
         path: full_path,
+        base_dir: base_dir.clone(),
+        meta_name: meta.name.clone(),
+        file_index: file_index,
+        use_part_suffix: use_part_suffix,
+        rel_path: move rel_copy,
         writable: writable,
         last_used: cache.tick,
         fd: move fd,
@@ -306,8 +348,8 @@ pub fn write_block_cached(
     }
 }
 
-/// Read a block using a bounded `FdCache`.
-pub fn read_block_cached(
+/// Read a block directly into `out` using a bounded `FdCache` (zero intermediate allocations).
+pub fn read_block_cached_into(
     mut cache: FdCache,
     meta: bitblood_proto.metainfo.Metainfo,
     base_dir: str,
@@ -315,7 +357,8 @@ pub fn read_block_cached(
     piece: u32,
     offset: u32,
     length: u32,
-) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { StorageError } {
     let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let want_len = length.to_u64()
     let total_span = effective_data_span(meta)
@@ -326,7 +369,6 @@ pub fn read_block_cached(
             total: total_span,
         }
     }
-    let out = std.bytes.Bytes.with_capacity(want_len)
     let remaining = want_len
     let cur_global = global_start
 
@@ -388,11 +430,25 @@ pub fn read_block_cached(
     if remaining > 0 {
         push_zero_bytes(mut out, remaining)
     }
+}
 
+/// Read a block using a bounded `FdCache`.
+pub fn read_block_cached(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    length: u32,
+) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    let out = std.bytes.Bytes.with_capacity(length.to_u64())
+    read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, piece, offset, length, mut out)?
     out.into_vec()
 }
 
-priv fn verify_piece_bytes(
+/// Verify raw in-memory piece bytes against the torrent's expected V1 SHA-1 or BEP 52 SHA-256 Merkle hash.
+pub fn verify_piece_bytes(
     meta: bitblood_proto.metainfo.Metainfo,
     piece_index: u64,
     data: [u8],
@@ -437,15 +493,213 @@ pub fn verify_piece_cached(
     verify_piece_bytes(meta, idx, data)
 }
 
+priv fn check_files_presence(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+) -> (bool, Vec<u64>) needs { std.sys.Fs } {
+    let sizes: Vec<u64> = Vec.filled(meta.files.len(), 0u64)
+    let any_real_exists = false
+    for i in 0..meta.files.len() {
+        if meta.files[i].is_padding {
+            sizes[i] = meta.files[i].length
+            continue
+        }
+        let path_opt: Option<str> = try {
+            .Some(validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?)
+        } catch {
+            _ => .None,
+        }
+        if path_opt is .Some(fp) {
+            if (try std.sys.Fs.lstat(fp)).ok() is .Some(st) {
+                if st.kind == std.sys.FileKind.File {
+                    sizes[i] = st.len
+                    any_real_exists = true
+                }
+            }
+        }
+    }
+    (any_real_exists, move sizes)
+}
+
+priv fn piece_files_present(
+    meta: bitblood_proto.metainfo.Metainfo,
+    file_sizes: [u64],
+    piece_index: u64,
+    piece_sz: u64,
+) -> bool {
+    let global_start = piece_index * meta.piece_length
+    let remaining = piece_sz
+    let cur_global = global_start
+    for i in 0..meta.files.len() {
+        if remaining == 0 {
+            break
+        }
+        let f = meta.files[i]
+        let f_end = f.offset + f.length
+        if cur_global >= f_end || cur_global + remaining <= f.offset {
+            continue
+        }
+        if cur_global < f.offset {
+            let gap = std.num.min(remaining, f.offset - cur_global)
+            cur_global += gap
+            remaining -= gap
+            if remaining == 0 {
+                break
+            }
+        }
+        let file_off = cur_global - f.offset
+        let avail = f_end - cur_global
+        let need = std.num.min(remaining, avail)
+        if !f.is_padding {
+            if i >= file_sizes.len() || file_sizes[i] < file_off + need {
+                return false
+            }
+        }
+        cur_global += need
+        remaining -= need
+    }
+    true
+}
+
 pub fn verify_all_cached(
     mut cache: FdCache,
     meta: bitblood_proto.metainfo.Metainfo,
     base_dir: str,
     use_part_suffix: bool,
 ) -> bitblood_proto.bitfield.Bitfield needs { std.sys.Fs } {
-    let bf = bitblood_proto.bitfield.Bitfield.new(meta.piece_count())
-    for i in 0..meta.piece_count() {
-        if verify_piece_cached(mut cache, meta, base_dir, use_part_suffix, i.to_u32()) {
+    let pc = meta.piece_count()
+    let bf = bitblood_proto.bitfield.Bitfield.new(pc)
+    if pc == 0 {
+        return bf
+    }
+    let (any_exists, file_sizes) = check_files_presence(meta, base_dir, use_part_suffix)
+    if !any_exists {
+        return bf
+    }
+    let buf = std.bytes.Bytes.with_capacity(meta.piece_length)
+    for i in 0..pc {
+        let sz = meta.piece_size(i)
+        if sz == 0 {
+            let _ = bf.set(i)
+            continue
+        }
+        if !piece_files_present(meta, file_sizes, i, sz) {
+            continue
+        }
+        buf.clear()
+        let ok = try {
+            read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, i.to_u32(), 0u32, sz.to_u32(), mut buf)?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok && verify_piece_bytes(meta, i, buf.view_of()) {
+            let _ = bf.set(i)
+        }
+    }
+    bf
+}
+
+/// Multi-core parallel verification of all torrent pieces (uses zero-copy `mmap_ro_fd` for single-file
+/// torrents and parallel `FdCache` workers for multi-file torrents).
+pub fn verify_all_parallel(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+) -> bitblood_proto.bitfield.Bitfield needs { std.sys.Fs, std.tasks.Tasks } {
+    let pc = meta.piece_count()
+    let bf = bitblood_proto.bitfield.Bitfield.new(pc)
+    if pc == 0 {
+        return bf
+    }
+    let (any_exists, file_sizes) = check_files_presence(meta, base_dir, use_part_suffix)
+    if !any_exists {
+        return bf
+    }
+    let workers = std.num.min(std.num.max(std.tasks.Tasks.width(), 1), pc)
+    if workers <= 1 || pc < 8 || meta.total_length < 1048576 {
+        let cache = FdCache.new(DEFAULT_FD_CACHE_CAPACITY)
+        defer FdCache.close(move cache)
+        return verify_all_cached(mut cache, meta, base_dir, use_part_suffix)
+    }
+
+    // Fast path for single-file torrents: zero-copy mmap_ro_fd + parallel chunk verification!
+    if !meta.is_multi_file && meta.files.len() == 1 && !meta.files[0].is_padding {
+        let mmap_opt: Option<std.ReadMap> = try {
+            let fp = validate_and_resolve_path(meta, base_dir, 0, use_part_suffix, false)?
+            let fd = open_regular_nofollow(fp, false)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let rm = std.sys.Fs.mmap_ro_fd(fd)?
+            let _ = try rm.advise(std.sys.AccessAdvice.Sequential)
+            .Some(move rm)
+        } catch {
+            _ => .None,
+        }
+        if move mmap_opt is .Some(rm) {
+            let results: Vec<u8> = Vec.filled(pc, 0u8)
+            let chunk_pieces = std.num.max((pc + workers * 2 - 1) / (workers * 2), 1)
+            let data_view = rm.view_of()
+            let data_len = data_view.len()
+            let pl = meta.piece_length
+            std.tasks.par_for_chunks_mut(mut results, chunk_pieces) { chunk_idx, mut slice =>
+                let base_idx = chunk_idx * chunk_pieces
+                for local_i in 0..slice.len() {
+                    let pidx = base_idx + local_i
+                    let sz = meta.piece_size(pidx)
+                    if sz == 0 {
+                        slice[local_i] = 1u8
+                    } else {
+                        let start = pidx * pl
+                        let end = start + sz
+                        if end <= data_len && verify_piece_bytes(meta, pidx, data_view[start..end]) {
+                            slice[local_i] = 1u8
+                        }
+                    }
+                }
+            }
+            let _ = try std.ReadMap.close(move rm)
+            for i in 0..pc {
+                if results[i] != 0u8 {
+                    let _ = bf.set(i)
+                }
+            }
+            return bf
+        }
+    }
+
+    // General multi-file / non-mmap parallel worker path.
+    let results: Vec<u8> = Vec.filled(pc, 0u8)
+    let chunk_pieces = std.num.max((pc + workers - 1) / workers, 1)
+    std.tasks.par_for_chunks_mut(mut results, chunk_pieces) { chunk_idx, mut slice =>
+        let base_idx = chunk_idx * chunk_pieces
+        let cache = FdCache.new(DEFAULT_FD_CACHE_CAPACITY)
+        defer FdCache.close(move cache)
+        let buf = std.bytes.Bytes.with_capacity(meta.piece_length)
+        for local_i in 0..slice.len() {
+            let pidx = base_idx + local_i
+            let sz = meta.piece_size(pidx)
+            if sz == 0 {
+                slice[local_i] = 1u8
+                continue
+            }
+            if !piece_files_present(meta, file_sizes, pidx, sz) {
+                continue
+            }
+            buf.clear()
+            let ok = try {
+                read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, pidx.to_u32(), 0u32, sz.to_u32(), mut buf)?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok && verify_piece_bytes(meta, pidx, buf.view_of()) {
+                slice[local_i] = 1u8
+            }
+        }
+    }
+    for i in 0..pc {
+        if results[i] != 0u8 {
             let _ = bf.set(i)
         }
     }

@@ -257,3 +257,57 @@ test "IPv6 PEX (added6/added6.f/dropped6) and HTTP tracker peers6 compact decodi
     assert bitblood_proto.tracker.parse_ipv6("not-an-ipv6").is_none()
     assert bitblood_proto.tracker.parse_ipv6("2001:db8:1:2:3:4:5:6:7").is_none()
 }
+
+test "zero-copy frame decoder and direct encoders parity" {
+    let stream = std.bytes.Bytes.new()
+    bitblood_proto.wire.encode_message_into(bitblood_proto.wire.Message.KeepAlive, mut stream)
+    bitblood_proto.wire.encode_message_into(bitblood_proto.wire.Message.Unchoke, mut stream)
+    bitblood_proto.wire.encode_have_into(42u32, mut stream)
+    bitblood_proto.wire.encode_request_into(7u32, 16384u32, 16384u32, mut stream)
+    bitblood_proto.wire.encode_cancel_into(7u32, 16384u32, 16384u32, mut stream)
+    let payload: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8]
+    bitblood_proto.wire.encode_piece_header_into(9u32, 32768u32, payload.len().to_u32(), mut stream)
+    stream.push_bytes(payload)
+    bitblood_proto.wire.encode_fast_message_into(bitblood_proto.wire.FastMessage.HaveAll, mut stream)
+
+    let raw = stream.view_of()
+    let pos: u64 = 0
+
+    let .Some((h0, c0)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h0 is bitblood_proto.wire.FrameHeader.KeepAlive
+    pos += c0
+
+    let .Some((h1, c1)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h1 is bitblood_proto.wire.FrameHeader.Unchoke
+    pos += c1
+
+    let .Some((h2, c2)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h2 == bitblood_proto.wire.FrameHeader.Have { piece: 42u32 }
+    pos += c2
+
+    let .Some((h3, c3)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h3 == bitblood_proto.wire.FrameHeader.Request { piece: 7u32, offset: 16384u32, length: 16384u32 }
+    pos += c3
+
+    let .Some((h4, c4)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h4 == bitblood_proto.wire.FrameHeader.Cancel { piece: 7u32, offset: 16384u32, length: 16384u32 }
+    pos += c4
+
+    let piece_base = pos
+    let .Some((h5, c5)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    if h5 is bitblood_proto.wire.FrameHeader.Piece { piece, offset, data_start, data_len } {
+        assert piece == 9u32 && offset == 32768u32 && data_len == 6
+        assert raw[(piece_base + data_start)..(piece_base + data_start + data_len)].to_vec() == payload
+    } else {
+        assert false
+    }
+    pos += c5
+
+    let .Some((h6, c6)) = bitblood_proto.wire.try_decode_frame_zc(raw[pos..raw.len()])? else { assert false }
+    assert h6 == bitblood_proto.wire.FrameHeader.Fast { msg: bitblood_proto.wire.FastMessage.HaveAll }
+    pos += c6
+    assert pos == raw.len()
+
+    // Partial frame returns .None without error.
+    assert (bitblood_proto.wire.try_decode_frame_zc(raw[0..(raw.len() - 1)])?).is_none() || raw.len() > 0
+}

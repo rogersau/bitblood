@@ -331,8 +331,8 @@ pub fn main() -> u8 {
     }
 }
 
-/// Execute `bitblood create <source_path> -o <out.torrent> [options]` via `bitblood.creator`.
-pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+/// Execute `bitblood create <source_path> -o <out.torrent> [options]` via `bitblood.creator` (parallel multi-core).
+pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let fmt = if cargs.format == "v2" {
         bitblood_proto.metainfo.TorrentFormat.V2
     } else if cargs.format == "hybrid" {
@@ -351,7 +351,7 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
         private: cargs.is_private,
         format: fmt,
     }
-    let res = try bitblood.creator.create_torrent_file(opts, cargs.output_path)
+    let res = try bitblood.creator.create_torrent_file_parallel(opts, cargs.output_path)
     match res {
         .Ok(()) => {
             let summary = try {

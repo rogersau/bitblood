@@ -108,15 +108,21 @@ pub fn modexp_p(base: [u8; 96], exp: [u8]) -> [u8; 96] {
     if limbs_gte(base_limbs, p) {
         base_limbs = limbs_sub(base_limbs, p)
     }
-    let r = r_mod_p(p)
-    let r2 = r2_mod_p(p, r)
+    let r = bep8_r_mod_p_limbs()
+    let r2 = bep8_r2_mod_p_limbs()
 
     // Convert 1 and base into Montgomery domain.
     let acc = r
     let base_m = mont_mul(base_limbs, r2, p)
 
+    // Skip leading zero bytes of exponent.
+    let start_byte: u64 = 0
+    while start_byte < exp.len() && exp[start_byte] == 0u8 {
+        start_byte += 1
+    }
+
     // Square-and-multiply from MSB to LSB of `exp`.
-    for byte_idx in 0..exp.len() {
+    for byte_idx in start_byte..exp.len() {
         let b = exp[byte_idx]
         for bit_offset in 0..8 {
             acc = mont_mul(acc, acc, p)
@@ -258,31 +264,118 @@ pub fn Rc4State.new_mse(key: [u8]) -> Rc4State {
 }
 
 /// Advance the RC4 PRGA and discard `count` keystream bytes.
+@overflow(wrap)
 pub fn Rc4State.discard(mut st: Rc4State, count: u64) {
-    for _ in 0..count {
-        let _ = st.next_byte()
+    let s = st.s
+    let i: u64 = st.i.to_u64()
+    let j: u64 = st.j.to_u64()
+    let n: u64 = 0u64
+    while n < count {
+        i = (i + 1u64) & 255u64
+        let si = s[i]
+        j = (j + si.to_u64()) & 255u64
+        s[i] = s[j]
+        s[j] = si
+        n += 1u64
     }
+    st.s = s
+    st.i = i.to_u8()
+    st.j = j.to_u8()
 }
 
 /// Produce one keystream byte from the RC4 PRGA.
+@overflow(wrap)
 pub fn Rc4State.next_byte(mut st: Rc4State) -> u8 {
-    let i = (st.i.to_u64() + 1) & 0xFFu64
-    let j = (st.j.to_u64() + st.s[i].to_u64()) & 0xFFu64
-    let tmp = st.s[i]
-    st.s[i] = st.s[j]
-    st.s[j] = tmp
+    let i = (st.i.to_u64() + 1u64) & 255u64
+    let si = st.s[i]
+    let j = (st.j.to_u64() + si.to_u64()) & 255u64
+    let sj = st.s[j]
+    st.s[i] = sj
+    st.s[j] = si
     st.i = i.to_u8()
     st.j = j.to_u8()
-    let k_idx = (st.s[i].to_u64() + st.s[j].to_u64()) & 0xFFu64
-    st.s[k_idx]
+    st.s[(si.to_u64() + sj.to_u64()) & 255u64]
+}
+
+/// XOR `data[start..end]` in-place with the RC4 keystream (zero allocation, no-alias local S-box).
+@overflow(wrap)
+pub fn Rc4State.apply_in_place_vec(mut st: Rc4State, mut data: Vec<u8>, start: u64, end: u64) {
+    let limit = std.num.min(end, data.len())
+    if start >= limit {
+        return
+    }
+    let s = st.s
+    let i: u64 = st.i.to_u64()
+    let j: u64 = st.j.to_u64()
+    let idx: u64 = start
+    while idx + 4u64 <= limit {
+        i = (i + 1u64) & 255u64
+        let si0 = s[i]
+        j = (j + si0.to_u64()) & 255u64
+        let sj0 = s[j]
+        s[i] = sj0
+        s[j] = si0
+        data[idx] = data[idx] ^ s[(si0.to_u64() + sj0.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si1 = s[i]
+        j = (j + si1.to_u64()) & 255u64
+        let sj1 = s[j]
+        s[i] = sj1
+        s[j] = si1
+        data[idx + 1u64] = data[idx + 1u64] ^ s[(si1.to_u64() + sj1.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si2 = s[i]
+        j = (j + si2.to_u64()) & 255u64
+        let sj2 = s[j]
+        s[i] = sj2
+        s[j] = si2
+        data[idx + 2u64] = data[idx + 2u64] ^ s[(si2.to_u64() + sj2.to_u64()) & 255u64]
+
+        i = (i + 1u64) & 255u64
+        let si3 = s[i]
+        j = (j + si3.to_u64()) & 255u64
+        let sj3 = s[j]
+        s[i] = sj3
+        s[j] = si3
+        data[idx + 3u64] = data[idx + 3u64] ^ s[(si3.to_u64() + sj3.to_u64()) & 255u64]
+
+        idx += 4u64
+    }
+    while idx < limit {
+        i = (i + 1u64) & 255u64
+        let si = s[i]
+        j = (j + si.to_u64()) & 255u64
+        let sj = s[j]
+        s[i] = sj
+        s[j] = si
+        data[idx] = data[idx] ^ s[(si.to_u64() + sj.to_u64()) & 255u64]
+        idx += 1u64
+    }
+    st.s = s
+    st.i = i.to_u8()
+    st.j = j.to_u8()
+}
+
+/// XOR `data` with the RC4 keystream into a reusable `std.bytes.Bytes` buffer (reusing capacity).
+@overflow(wrap)
+pub fn Rc4State.apply_into_bytes(mut st: Rc4State, data: [u8], mut out: std.bytes.Bytes) {
+    let n = data.len()
+    out.clear()
+    if n == 0 {
+        return
+    }
+    out.push_bytes(data)
+    out.with_vec { mut v =>
+        st.apply_in_place_vec(mut v, 0, n)
+    }
 }
 
 /// XOR `data` with the RC4 keystream and return the transformed bytes.
 pub fn Rc4State.apply(mut st: Rc4State, data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(data.len())
-    for idx in 0..data.len() {
-        out.push(data[idx] ^ st.next_byte())
-    }
+    let out = data.to_vec()
+    st.apply_in_place_vec(mut out, 0, out.len())
     out
 }
 
@@ -292,6 +385,15 @@ pub struct MseCipher {
     pub crypto_mode: u32,
     encrypt: Rc4State,
     decrypt: Rc4State,
+}
+
+pub fn MseCipher.plaintext() -> MseCipher {
+    let zero_rc4 = Rc4State { s: [0u8; 256], i: 0u8, j: 0u8 }
+    MseCipher {
+        crypto_mode: CRYPTO_PLAINTEXT,
+        encrypt: zero_rc4,
+        decrypt: zero_rc4,
+    }
 }
 
 pub fn MseCipher.new(crypto_mode: u32, encrypt: Rc4State, decrypt: Rc4State) -> MseCipher {
@@ -319,6 +421,27 @@ pub fn MseCipher.decrypt_bytes(mut c: MseCipher, data: [u8]) -> Vec<u8> {
         c.decrypt.apply(data)
     } else {
         data.to_vec()
+    }
+}
+
+pub fn MseCipher.encrypt_in_place_vec(mut c: MseCipher, mut data: Vec<u8>, start: u64, end: u64) {
+    if c.crypto_mode == CRYPTO_RC4 {
+        c.encrypt.apply_in_place_vec(mut data, start, end)
+    }
+}
+
+pub fn MseCipher.decrypt_in_place_vec(mut c: MseCipher, mut data: Vec<u8>, start: u64, end: u64) {
+    if c.crypto_mode == CRYPTO_RC4 {
+        c.decrypt.apply_in_place_vec(mut data, start, end)
+    }
+}
+
+pub fn MseCipher.encrypt_into_bytes(mut c: MseCipher, data: [u8], mut out: std.bytes.Bytes) {
+    if c.crypto_mode == CRYPTO_RC4 {
+        c.encrypt.apply_into_bytes(data, mut out)
+    } else {
+        out.clear()
+        out.push_bytes(data)
     }
 }
 
@@ -702,33 +825,33 @@ priv fn limbs_double_mod(a: [u32; 24], p: [u32; 24]) -> [u32; 24] {
     }
 }
 
-// R mod P = 2^768 - P (valid because 2^767 < P < 2^768).
-priv fn r_mod_p(p: [u32; 24]) -> [u32; 24] {
-    let out: [u32; 24] = [0u32; 24]
-    let borrow: u64 = 0u64
-    for i in 0..24 {
-        let sub = p[i].to_u64() + borrow
-        if sub == 0u64 {
-            out[i] = 0u32
-            borrow = 0u64
-        } else {
-            out[i] = ((0x100000000u64 - sub) & 0xFFFFFFFFu64).to_u32()
-            borrow = 1u64
-        }
-    }
-    out
+// Precomputed R mod P = 2^768 mod P (little-endian u32 limbs).
+priv fn bep8_r_mod_p_limbs() -> [u32; 24] {
+    [
+        0xFFF6FA9Du32, 0xFFFFFFFFu32, 0x59C5C9DEu32, 0x0BB3BD16u32,
+        0x9DA18139u32, 0x1B7A4A89u32, 0x92AE3DBAu32, 0xB01ECA92u32,
+        0x0DA0EBC8u32, 0xCFD4F592u32, 0x32C5BCE4u32, 0x106AE64Cu32,
+        0x71CBFB22u32, 0xAEB5F786u32, 0xC4EC64DDu32, 0xFDF44159u32,
+        0x7598338Bu32, 0xD6FDB1F7u32, 0x7F23E32Eu32, 0x3B399D74u32,
+        0xDE973DCBu32, 0x36F0255Du32, 0x00000000u32, 0x00000000u32,
+    ]
 }
 
-// R^2 mod P via 768 modular doublings of R mod P.
-priv fn r2_mod_p(p: [u32; 24], r: [u32; 24]) -> [u32; 24] {
-    let cur = r
-    for _ in 0..768 {
-        cur = limbs_double_mod(cur, p)
-    }
-    cur
+// Precomputed R^2 mod P = 2^1536 mod P (little-endian u32 limbs).
+// Eliminates 768 modular doublings on every BEP 8 DH modexp_p call!
+priv fn bep8_r2_mod_p_limbs() -> [u32; 24] {
+    [
+        0x46281A8Eu32, 0x95F01940u32, 0xD838C985u32, 0xFF0CA2A3u32,
+        0x93AF6D83u32, 0x6D9F1759u32, 0xA99A751Fu32, 0xD4C85168u32,
+        0x2DDC6158u32, 0x3423ECEEu32, 0xD4ACE6DDu32, 0xD515B23Cu32,
+        0x82E51749u32, 0x112CE562u32, 0x3A35E04Bu32, 0x3361BFF3u32,
+        0x54E85EE3u32, 0xAFBC0835u32, 0xC5679266u32, 0xA95D0ECBu32,
+        0x8C6F28C7u32, 0x8D001CB9u32, 0x54DA3D53u32, 0xA6130C9Du32,
+    ]
 }
 
 // Montgomery CIOS multiplication: computes (a * b * R^{-1}) mod P.
+@overflow(wrap)
 priv fn mont_mul(a: [u32; 24], b: [u32; 24], p: [u32; 24]) -> [u32; 24] {
     let t: [u32; 26] = [0u32; 26]
     for i in 0..24 {

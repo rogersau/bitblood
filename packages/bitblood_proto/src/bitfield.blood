@@ -24,11 +24,18 @@ pub fn Bitfield.new(piece_count: u64) -> Bitfield {
 }
 
 pub fn Bitfield.full(piece_count: u64) -> Bitfield {
-    let bf = Bitfield.new(piece_count)
-    for i in 0..piece_count {
-        let _ = bf.set(i)
+    let byte_len = (piece_count + 7) / 8
+    let bytes = Vec.filled(byte_len, 0xFFu8)
+    let rem = piece_count % 8
+    if rem != 0 && byte_len > 0 {
+        let mask: u8 = 0xFFu8 ^ ((1u8 << (8 - rem).to_u8()) - 1u8)
+        bytes[byte_len - 1] = mask
     }
-    bf
+    Bitfield {
+        bytes: move bytes,
+        piece_count: piece_count,
+        have_count: piece_count,
+    }
 }
 
 pub fn Bitfield.from_bytes(raw: [u8], piece_count: u64) -> Bitfield fails { BitfieldError } {
