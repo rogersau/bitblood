@@ -6,6 +6,7 @@ pub enum PortForwardMode {
     Off,
     Static,
     NatPmp,
+    Pia,
 }
 
 pub enum TorrentSyncKind {
@@ -16,6 +17,11 @@ pub enum TorrentSyncKind {
 
 pub struct VpnConfig {
     pub proxy_only: bool = false,
+    pub vpn_provider: str = "custom",
+    pub pia_user: str = "",
+    pub pia_pass: str = "",
+    pub pia_region: str = "aus",
+    pub pia_pf_cache_path: str = "/config/pia_pf.json",
     pub wg_conf_path: str = "",
     pub wg_iface: str = "wg0",
     pub wg_private_key: str = "",
@@ -130,6 +136,43 @@ pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
     if std.sys.Env.var("BLOODVPN_PROXY_ONLY") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.proxy_only = b }
     }
+    if std.sys.Env.var("VPN_PROVIDER") is .Some(v) {
+        let p = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
+        if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
+            cfg.vpn_provider = "pia"
+        }
+    } else if std.sys.Env.var("VPN_SERVICE_PROVIDER") is .Some(v) {
+        let p = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
+        if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
+            cfg.vpn_provider = "pia"
+        }
+    }
+    if std.sys.Env.var("PIA_USER") is .Some(v) {
+        cfg.pia_user = v.trim()
+    } else if std.sys.Env.var("OPENVPN_USER") is .Some(v) {
+        cfg.pia_user = v.trim()
+    }
+    if std.sys.Env.var("PIA_PASS") is .Some(v) {
+        cfg.pia_pass = v.trim()
+    } else if std.sys.Env.var("PIA_PASSWORD") is .Some(v) {
+        cfg.pia_pass = v.trim()
+    } else if std.sys.Env.var("OPENVPN_PASSWORD") is .Some(v) {
+        cfg.pia_pass = v.trim()
+    }
+    if std.sys.Env.var("PIA_REGION") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_region = t }
+    } else if std.sys.Env.var("SERVER_REGIONS") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_region = t }
+    }
+    if std.sys.Env.var("PIA_PF_CACHE_FILE") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_pf_cache_path = t }
+    }
+    if !cfg.pia_user.is_empty() && !cfg.pia_pass.is_empty() && cfg.wg_conf_path.is_empty() && cfg.wg_private_key.is_empty() {
+        cfg.vpn_provider = "pia"
+    }
     if std.sys.Env.var("WIREGUARD_CONF") is .Some(v) {
         cfg.wg_conf_path = v.trim()
     } else if std.sys.Env.var("BLOODVPN_WG_CONF") is .Some(v) {
@@ -173,13 +216,17 @@ pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
 
     if std.sys.Env.var("VPN_PORT_FORWARDING") is .Some(v) {
         let lower = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
-        if lower == "natpmp" || lower == "on" || lower == "true" || lower == "1" {
+        if lower == "pia" || (cfg.vpn_provider == "pia" && (lower == "on" || lower == "true" || lower == "1")) {
+            cfg.port_forward_mode = PortForwardMode.Pia
+        } else if lower == "natpmp" || lower == "on" || lower == "true" || lower == "1" {
             cfg.port_forward_mode = PortForwardMode.NatPmp
         } else if lower == "static" {
             cfg.port_forward_mode = PortForwardMode.Static
         } else {
             cfg.port_forward_mode = PortForwardMode.Off
         }
+    } else if cfg.vpn_provider == "pia" {
+        cfg.port_forward_mode = PortForwardMode.Pia
     } else if cfg.vpn_input_ports.len() > 0 {
         cfg.port_forward_mode = PortForwardMode.Static
     }

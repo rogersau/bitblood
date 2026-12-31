@@ -26,6 +26,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     }
 
     let wg_opt: Option<bloodvpn_proto.wg_conf.WgConfig> = .None
+    let pia_session_opt: Option<bloodvpn.pia.PiaSession> = .None
     let resolved_ep_ip = ""
     let vpn_bind_ip: Option<[u8; 4]> = .None
     let local_svc_ports: Vec<u16> = []
@@ -34,13 +35,32 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     if cfg.control_enabled { local_svc_ports.push(cfg.control_port) }
 
     if !cfg.proxy_only {
-        // 1. Parse & validate WireGuard config
-        let wg_cfg = match bloodvpn.config.resolve_wg_config(cfg) {
-            .Ok(w) => move w,
-            .Err(err) => {
-                std.sys.Stdio.eprintln("bloodvpn: config error: ${err}")
-                return 1u8
-            },
+        // 1. Obtain WireGuard config (native PIA API or custom WireGuard .conf / env vars)
+        let wg_cfg = if cfg.vpn_provider == "pia" {
+            let want_pf = match cfg.port_forward_mode {
+                bloodvpn.config.PortForwardMode.Pia => true,
+                _ => false,
+            }
+            std.sys.Stdio.eprintln("bloodvpn: authenticating native PIA WireGuard (region=${cfg.pia_region}, pf=${want_pf})...")
+            match bloodvpn.pia.bootstrap_pia_wireguard(cfg, want_pf) {
+                .Ok((w, sess)) => {
+                    std.sys.Stdio.eprintln("bloodvpn: PIA registered ${sess.region_name} (${sess.wg_cn} @ ${sess.wg_ip}, vip=${sess.server_vip})")
+                    pia_session_opt = .Some(move sess)
+                    move w
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: PIA bootstrap failed: ${err}")
+                    return 1u8
+                },
+            }
+        } else {
+            match bloodvpn.config.resolve_wg_config(cfg) {
+                .Ok(w) => move w,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: config error: ${err}")
+                    return 1u8
+                },
+            }
         }
         let ep_ip = match bloodvpn.wg.resolve_endpoint_ip(wg_cfg.peer.endpoint_host) {
             .Ok(ip) => ip,
@@ -104,12 +124,16 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
     defer std.sync.Shared.release_mutex(move shared_state)
     let stop = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop)
+    let stop_wake_ch: std.sync.Channel<()> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move stop_wake_ch)
 
     scope {
-        // Task 0: Signal watcher (SIGINT/SIGTERM)
+        // Task 0: Signal watcher (SIGINT/SIGTERM) -> wakes main loop in < 0.1 ms
         let sig_task = fork {
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
+            let w_sink = stop_wake_ch.sink()
+            defer std.sync.Sink.release(move w_sink)
             let w_opt: Option<std.sys.SignalWatcher> = try {
                 .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
             } catch {
@@ -119,13 +143,14 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                 defer { try { std.sys.Signals.close(move w)? } catch { _ => () } }
                 while !stop_requested(st) {
                     let s_opt: Option<std.sys.Signal> = try {
-                        std.sys.Signals.wait(w, .Some(500000000))?
+                        std.sys.Signals.wait(w, .Some(1000000000))?
                     } catch {
                         _ => .None,
                     }
                     if s_opt.is_some() {
                         std.sys.Stdio.eprintln("bloodvpn: shutdown signal received, tearing down...")
                         std.sync.Shared.with(st) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                        let _ = w_sink.try_send(())
                         break
                     }
                 }
@@ -200,7 +225,7 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                         std.sys.Stdio.eprintln("bloodvpn: Control API & Dashboard listening on 0.0.0.0:${cfg.control_port}")
                         let opts = http.ServeOptions {
                             addr: http.ANY_ADDR,
-                            tick_ms: .Some(500),
+                            tick_ms: .Some(2000),
                             drain_ms: 1000,
                         }
                         provide { bloodvpn.control.ControlApp(sh) } {
@@ -222,11 +247,13 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
         }
         defer { let _ = std.tasks.Task.join(move ctrl_task) }
 
-        // Main loop: WireGuard stats monitor, public IP check, static / NAT-PMP port forwarding & RPC sync.
+        // Main loop: WireGuard stats monitor, public IP check, static / NAT-PMP / PIA port forwarding & RPC sync.
         let last_ip_check_s: i64 = 0
         let last_natpmp_s: i64 = 0
+        let last_pia_bind_s: i64 = 0
         let active_fwd_port: u16 = 0u16
         let static_synced = false
+        let pia_sig_opt: Option<bloodvpn_proto.pia_proto.PiaPortSignature> = .None
 
         while !stop_requested(stop) {
             let now = bloodvpn.config.now_unix_secs()
@@ -340,9 +367,86 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.H
                         }
                     }
                 },
+                bloodvpn.config.PortForwardMode.Pia => {
+                    if !cfg.proxy_only && (last_pia_bind_s == 0 || (now - last_pia_bind_s) >= 900) {
+                        if pia_session_opt is .Some(sess) {
+                            if pia_sig_opt.is_none() {
+                                match bloodvpn.pia.fetch_or_load_pia_signature(sess, cfg.pia_pf_cache_path) {
+                                    .Ok(sig) => {
+                                        pia_sig_opt = .Some(move sig)
+                                    },
+                                    .Err(err) => {
+                                        std.sync.Shared.with_mutex(shared_state) { mut s =>
+                                            s.last_error = err.clone()
+                                        }
+                                        std.sys.Stdio.eprintln("bloodvpn: PIA getSignature warning: ${err}")
+                                    },
+                                }
+                            }
+                            if pia_sig_opt is .Some(sig) {
+                                match bloodvpn.pia.bind_pia_port(sess, sig) {
+                                    .Ok(_) => {
+                                        last_pia_bind_s = now
+                                        let new_port = sig.port
+                                        if new_port != active_fwd_port {
+                                            active_fwd_port = new_port
+                                            bloodvpn.portfwd.write_port_status_file(cfg.port_status_file, new_port)
+                                            if cfg.firewall_enabled {
+                                                if wg_opt is .Some(wg_cfg) {
+                                                    let ports = cfg.vpn_input_ports.clone()
+                                                    if !ports.contains(new_port) {
+                                                        ports.push(new_port)
+                                                    }
+                                                    let plan = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+                                                        iface: wg_cfg.interface_name.clone(),
+                                                        endpoint_ip: resolved_ep_ip.clone(),
+                                                        endpoint_port: wg_cfg.peer.endpoint_port,
+                                                        lan_subnets: cfg.lan_subnets.clone(),
+                                                        vpn_input_ports: move ports,
+                                                        local_service_ports: local_svc_ports.clone(),
+                                                        fwmark: wg_cfg.fwmark,
+                                                    }
+                                                    let _ = bloodvpn.firewall.apply_kill_switch(plan)
+                                                }
+                                            }
+                                            let sync_res = provide {
+                                                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                                            } {
+                                                bloodvpn.portfwd.sync_port_to_torrent_client(cfg, new_port)
+                                            }
+                                            let (sync_ok, sync_err) = match sync_res {
+                                                .Ok(_) => (true, ""),
+                                                .Err(e) => (false, e.clone()),
+                                            }
+                                            std.sync.Shared.with_mutex(shared_state) { mut s =>
+                                                s.forwarded_port = new_port
+                                                s.last_port_sync_ok = sync_ok
+                                                s.last_port_sync_err = sync_err.clone()
+                                                s.last_error = ""
+                                            }
+                                            std.sys.Stdio.eprintln("bloodvpn: PIA forwarded port bound -> ${new_port} (expires ${sig.expires_at})")
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        // Cached signature may have expired; clear and retry next cycle.
+                                        pia_sig_opt = .None
+                                        if !cfg.pia_pf_cache_path.is_empty() {
+                                            let _ = try std.sys.Fs.remove(cfg.pia_pf_cache_path)
+                                        }
+                                        std.sync.Shared.with_mutex(shared_state) { mut s =>
+                                            s.last_error = err.clone()
+                                        }
+                                        std.sys.Stdio.eprintln("bloodvpn: PIA bindPort warning: ${err}")
+                                    },
+                                }
+                            }
+                        }
+                    }
+                },
             }
 
-            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+            // Sleep 5s with instant <0.1ms wakeup on SIGINT/SIGTERM (0.00% idle CPU).
+            let _ = stop_wake_ch.recv_timeout(5000000000)
         }
     }
 

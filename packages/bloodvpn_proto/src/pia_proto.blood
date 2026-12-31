@@ -1,0 +1,351 @@
+namespace bloodvpn_proto.pia_proto
+
+// Pure zero-I/O Private Internet Access (PIA) WireGuard & Port-Forwarding protocol parser (`caps: []`).
+// Implements PIA's official manual-connections API schemas:
+//   - https://serverlist.piaservers.net/vpninfo/servers/v6
+//   - POST https://www.privateinternetaccess.com/api/client/v2/token
+//   - GET  https://<wg_cn>:1337/addKey?pt=<token>&pubkey=<pubkey>
+//   - GET  https://<wg_cn>:19999/getSignature?token=<token>
+//   - GET  https://<wg_cn>:19999/bindPort?payload=<payload>&signature=<signature>
+
+pub enum PiaProtoError {
+    MalformedJson { context: str },
+    RegionNotFound { wanted: str },
+    NoWireGuardServer { wanted: str },
+    ApiStatusError { endpoint: str, status: str },
+    InvalidPayload { detail: str },
+}
+
+pub fn PiaProtoError.message(err: PiaProtoError) -> str {
+    match err {
+        PiaProtoError.MalformedJson { context } => "malformed PIA JSON in ${context}",
+        PiaProtoError.RegionNotFound { wanted } => "PIA region '${wanted}' not found (or has no port forwarding)",
+        PiaProtoError.NoWireGuardServer { wanted } => "PIA region '${wanted}' has no WireGuard server",
+        PiaProtoError.ApiStatusError { endpoint, status } => "PIA ${endpoint} returned status '${status}'",
+        PiaProtoError.InvalidPayload { detail } => "invalid PIA port-forward payload: ${detail}",
+    }
+}
+
+pub struct PiaServer {
+    pub region_id: str,
+    pub region_name: str,
+    pub port_forward: bool,
+    pub wg_ip: str,
+    pub wg_cn: str,
+}
+
+pub struct PiaAddKeyResult {
+    pub server_key: str,
+    pub server_port: u16,
+    pub peer_ip: str,
+    pub server_vip: str,
+    pub dns_servers: Vec<str>,
+}
+
+pub struct PiaPortSignature {
+    pub payload_b64: str,
+    pub signature_b64: str,
+    pub port: u16,
+    pub expires_at: str,
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    let child_opt: Option<std.json.Value> = try { .Some(v.get(key)?.clone()) } catch { _ => .None }
+    if child_opt is .Some(child) {
+        if child.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    let child_opt: Option<std.json.Value> = try { .Some(v.get(key)?.clone()) } catch { _ => .None }
+    if child_opt is .Some(child) {
+        if child.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn json_i64(v: std.json.Value, key: str, default_val: i64) -> i64 {
+    let child_opt: Option<std.json.Value> = try { .Some(v.get(key)?.clone()) } catch { _ => .None }
+    if child_opt is .Some(child) {
+        if child.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    default_val
+}
+
+/// RFC 3986 percent-encoding for PIA query parameters (`pt`, `pubkey`, `payload`, `signature`).
+pub fn url_encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.text.with_capacity(s.len() * 2)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x61u8 && b <= 0x7Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2Du8
+            || b == 0x2Eu8
+            || b == 0x5Fu8
+            || b == 0x7Eu8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out
+}
+
+/// Strip trailing cryptographic signature lines after line 1 of PIA's `/vpninfo/servers/v6` payload.
+pub fn extract_serverlist_json(raw: str) -> str {
+    let lines = raw.split("\n")
+    if lines.len() > 0 {
+        return lines[0].trim().clone()
+    }
+    raw.trim().clone()
+}
+
+/// Select a PIA WireGuard server from `/vpninfo/servers/v6` JSON by region `id` (e.g. `"aus"`,
+/// `"aus_melbourne"`, `"au-woolloomooloo"`) or case-insensitive substring of `name` (e.g. `"sydney"`).
+pub fn parse_pia_serverlist_region(
+    raw_serverlist: str,
+    wanted_region: str,
+    require_pf: bool,
+) -> PiaServer fails { PiaProtoError } {
+    let json_line = extract_serverlist_json(raw_serverlist)
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(json_line)?
+    } catch {
+        _ => fail PiaProtoError.MalformedJson { context: "serverlist" },
+    }
+    let regions_val: std.json.Value = try {
+        root.get("regions")?.clone()
+    } catch {
+        _ => fail PiaProtoError.MalformedJson { context: "serverlist.regions" },
+    }
+    let want_lc = bloodvpn_proto.wg_conf.ascii_lower(wanted_region.trim())
+
+    let best_idx: Option<u64> = .None
+    let n = regions_val.len()
+    for pass in 0..2 {
+        for i in 0..n {
+            let r_opt: Option<std.json.Value> = try { .Some(regions_val.at(i)?.clone()) } catch { _ => .None }
+            let .Some(r) = r_opt else { continue }
+            let rid = json_str(r, "id")
+            let rname = json_str(r, "name")
+            let pf = json_bool(r, "port_forward")
+            if require_pf && !pf {
+                continue
+            }
+            let rid_lc = bloodvpn_proto.wg_conf.ascii_lower(rid)
+            let rname_lc = bloodvpn_proto.wg_conf.ascii_lower(rname)
+            let matched = if pass == 0 {
+                rid_lc == want_lc
+            } else {
+                rname_lc == want_lc || rname_lc.contains(want_lc) || rid_lc.contains(want_lc)
+            }
+            if matched {
+                best_idx = .Some(i)
+                break
+            }
+        }
+        if best_idx.is_some() { break }
+    }
+
+    let .Some(idx) = best_idx else {
+        fail PiaProtoError.RegionNotFound { wanted: wanted_region.clone() }
+    }
+    let reg: std.json.Value = try {
+        regions_val.at(idx)?.clone()
+    } catch {
+        _ => fail PiaProtoError.RegionNotFound { wanted: wanted_region.clone() },
+    }
+    let rid = json_str(reg, "id")
+    let rname = json_str(reg, "name")
+    let pf = json_bool(reg, "port_forward")
+
+    let wg_arr_opt: Option<std.json.Value> = try {
+        .Some(reg.get("servers")?.get("wg")?.clone())
+    } catch {
+        _ => .None,
+    }
+    let .Some(wg_arr) = wg_arr_opt else {
+        fail PiaProtoError.NoWireGuardServer { wanted: rid }
+    }
+    if wg_arr.len() == 0 {
+        fail PiaProtoError.NoWireGuardServer { wanted: rid }
+    }
+    let first_wg: std.json.Value = try {
+        wg_arr.at(0)?.clone()
+    } catch {
+        _ => fail PiaProtoError.NoWireGuardServer { wanted: rid },
+    }
+    let wg_ip = json_str(first_wg, "ip")
+    let wg_cn = json_str(first_wg, "cn")
+    if wg_ip.is_empty() || wg_cn.is_empty() {
+        fail PiaProtoError.NoWireGuardServer { wanted: rid }
+    }
+
+    PiaServer {
+        region_id: rid,
+        region_name: rname,
+        port_forward: pf,
+        wg_ip,
+        wg_cn,
+    }
+}
+
+/// Parse `POST /api/client/v2/token` response (`{"token":"..."}`).
+pub fn parse_pia_token_response(body: str) -> str fails { PiaProtoError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        _ => fail PiaProtoError.MalformedJson { context: "token" },
+    }
+    let tok = json_str(root, "token")
+    if tok.is_empty() {
+        fail PiaProtoError.ApiStatusError { endpoint: "token", status: "missing token" }
+    }
+    tok
+}
+
+/// Parse `GET https://<wg_cn>:1337/addKey` JSON response.
+pub fn parse_pia_addkey_response(body: str) -> PiaAddKeyResult fails { PiaProtoError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        _ => fail PiaProtoError.MalformedJson { context: "addKey" },
+    }
+    let status = json_str(root, "status")
+    if status != "OK" {
+        fail PiaProtoError.ApiStatusError { endpoint: "addKey", status }
+    }
+    let server_key = json_str(root, "server_key")
+    let server_port_i = json_i64(root, "server_port", 1337)
+    let peer_ip = json_str(root, "peer_ip")
+    let server_vip = json_str(root, "server_vip")
+    if server_key.is_empty() || peer_ip.is_empty() || server_vip.is_empty() || server_port_i <= 0 || server_port_i > 65535 {
+        fail PiaProtoError.MalformedJson { context: "addKey fields" }
+    }
+
+    let dns: Vec<str> = []
+    let d_arr_opt: Option<std.json.Value> = try { .Some(root.get("dns_servers")?.clone()) } catch { _ => .None }
+    if d_arr_opt is .Some(d_arr) {
+        for i in 0..d_arr.len() {
+            let item_opt: Option<std.json.Value> = try { .Some(d_arr.at(i)?.clone()) } catch { _ => .None }
+            if item_opt is .Some(item) {
+                if item.as_str() is .Some(d) {
+                    if !d.is_empty() { dns.push(d.clone()) }
+                }
+            }
+        }
+    }
+
+    PiaAddKeyResult {
+        server_key,
+        server_port: server_port_i.to_u16(),
+        peer_ip,
+        server_vip,
+        dns_servers: move dns,
+    }
+}
+
+/// Parse `GET https://<wg_cn>:19999/getSignature` JSON response and decode its Base64 `payload` JSON
+/// to extract the granted `port` and `expires_at` timestamp.
+pub fn parse_pia_signature_response(body: str) -> PiaPortSignature fails { PiaProtoError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        _ => fail PiaProtoError.MalformedJson { context: "getSignature" },
+    }
+    let status = json_str(root, "status")
+    if status != "OK" {
+        fail PiaProtoError.ApiStatusError { endpoint: "getSignature", status }
+    }
+    let payload_b64 = json_str(root, "payload")
+    let signature_b64 = json_str(root, "signature")
+    if payload_b64.is_empty() || signature_b64.is_empty() {
+        fail PiaProtoError.InvalidPayload { detail: "empty payload or signature" }
+    }
+
+    let pbytes = std.bytes.of_str(payload_b64)
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(pbytes.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        _ => fail PiaProtoError.InvalidPayload { detail: "base64 decode failed" },
+    }
+    let payload_str = std.text.from_utf8_lossy(decoded.view_of())
+    let pjson: std.json.Value = try {
+        std.json.decode<std.json.Value>(payload_str)?
+    } catch {
+        _ => fail PiaProtoError.InvalidPayload { detail: "inner JSON decode failed" },
+    }
+    let port_i = json_i64(pjson, "port", 0)
+    let expires_at = json_str(pjson, "expires_at")
+    if port_i <= 0 || port_i > 65535 {
+        fail PiaProtoError.InvalidPayload { detail: "invalid port ${port_i}" }
+    }
+
+    PiaPortSignature {
+        payload_b64,
+        signature_b64,
+        port: port_i.to_u16(),
+        expires_at,
+    }
+}
+
+/// Check `GET https://<wg_cn>:19999/bindPort` JSON response (`{"status":"OK",...}`).
+pub fn parse_pia_bindport_ok(body: str) -> Result<(), str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        _ => return .Err("malformed PIA bindPort JSON"),
+    }
+    let status = json_str(root, "status")
+    if status == "OK" {
+        return .Ok(())
+    }
+    let msg = json_str(root, "message")
+    .Err("PIA bindPort status=${status} (${msg})")
+}
+
+/// Build a `WgConfig` from a PIA `addKey` response + ephemeral X25519 private key.
+pub fn build_pia_wg_config(
+    iface: str,
+    private_key_b64: str,
+    wg_ip: str,
+    addkey: PiaAddKeyResult,
+    mtu: u16,
+    keepalive: u16,
+    fwmark: u32,
+) -> bloodvpn_proto.wg_conf.WgConfig {
+    let addr_cidr = if addkey.peer_ip.contains("/") {
+        addkey.peer_ip.clone()
+    } else {
+        "${addkey.peer_ip}/32"
+    }
+    bloodvpn_proto.wg_conf.WgConfig {
+        interface_name: iface.clone(),
+        private_key: private_key_b64.clone(),
+        addresses: [addr_cidr],
+        dns: addkey.dns_servers.clone(),
+        mtu,
+        listen_port: .None,
+        fwmark,
+        peer: bloodvpn_proto.wg_conf.WgPeer {
+            public_key: addkey.server_key.clone(),
+            preshared_key: .None,
+            endpoint_host: wg_ip.clone(),
+            endpoint_port: addkey.server_port,
+            allowed_ips: ["0.0.0.0/0"],
+            persistent_keepalive: keepalive,
+        },
+    }
+}

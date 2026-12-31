@@ -162,3 +162,44 @@ test "NAT-PMP RFC 6886 codec round-trips TCP/UDP mappings and public address" {
     let tr_body = bloodvpn_proto.port_sync.build_transmission_set_port_body(54321u16)
     assert tr_body.contains("\"peer-port\":54321")
 }
+
+test "PIA WireGuard serverlist, token, addKey, getSignature & bindPort protocol parsers" {
+    let sl = "{\"regions\":[{\"id\":\"us_east\",\"name\":\"US East\",\"port_forward\":false,\"servers\":{\"wg\":[{\"ip\":\"198.51.100.1\",\"cn\":\"us-east-1\"}]}},{\"id\":\"aus\",\"name\":\"AU Sydney\",\"port_forward\":true,\"servers\":{\"wg\":[{\"ip\":\"220.158.199.166\",\"cn\":\"Server-11509-9a\"}]}}]}\nsignature_line_ignored\n"
+
+    // Exact id match + friendly substring match ("sydney")
+    let s1 = bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "aus", true)?
+    assert s1.region_id == "aus" && s1.wg_ip == "220.158.199.166" && s1.wg_cn == "Server-11509-9a" && s1.port_forward
+    let s2 = bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "sydney", true)?
+    assert s2.region_id == "aus"
+
+    // US East has port_forward=false -> rejected when require_pf=true!
+    let us_pf_ok = try {
+        let _ = bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "us_east", true)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !us_pf_ok
+
+    let tok = bloodvpn_proto.pia_proto.parse_pia_token_response("{\"token\":\"pia_tok_abc+123=\"}")?
+    assert tok == "pia_tok_abc+123="
+    assert bloodvpn_proto.pia_proto.url_encode_query("a+b=c/d") == "a%2Bb%3Dc%2Fd"
+
+    let peer_pub = std.enc.base64_str(std.crypto.x25519_public([0x22u8; 32]), std.enc.Base64.Standard)
+    let ak_json = "{\"status\":\"OK\",\"server_key\":\"${peer_pub}\",\"server_port\":1337,\"peer_ip\":\"10.42.0.5\",\"server_vip\":\"10.42.0.1\",\"dns_servers\":[\"10.0.0.243\"]}"
+    let ak = bloodvpn_proto.pia_proto.parse_pia_addkey_response(ak_json)?
+    assert ak.server_port == 1337u16 && ak.peer_ip == "10.42.0.5" && ak.server_vip == "10.42.0.1" && ak.dns_servers.len() == 1
+
+    let inner_payload = "{\"token\":\"x\",\"port\":48123,\"expires_at\":\"2027-03-01T00:00:00Z\"}"
+    let inner_b64 = std.enc.base64_str(std.bytes.of_str(inner_payload).view_of(), std.enc.Base64.Standard)
+    let sig_json = "{\"status\":\"OK\",\"payload\":\"${inner_b64}\",\"signature\":\"c2ln\"}"
+    let sig = bloodvpn_proto.pia_proto.parse_pia_signature_response(sig_json)?
+    assert sig.port == 48123u16 && sig.expires_at == "2027-03-01T00:00:00Z"
+
+    assert bloodvpn_proto.pia_proto.parse_pia_bindport_ok("{\"status\":\"OK\",\"message\":\"port is now bound\"}") is .Ok(_)
+    assert bloodvpn_proto.pia_proto.parse_pia_bindport_ok("{\"status\":\"ERROR\",\"message\":\"expired\"}") is .Err(_)
+
+    let priv_b64 = std.enc.base64_str([0x33u8; 32], std.enc.Base64.Standard)
+    let wg_cfg = bloodvpn_proto.pia_proto.build_pia_wg_config("wg0", priv_b64, s1.wg_ip, ak, 1280u16, 25u16, 51820u32)
+    assert wg_cfg.addresses[0] == "10.42.0.5/32" && wg_cfg.peer.endpoint_port == 1337u16
+}
