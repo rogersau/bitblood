@@ -1,7 +1,6 @@
-/// BitBlood Launch Film v2 — Pure-Blood 1080p30 "Show, Don't Tell" Cinema Trailer.
+/// BitBlood Launch Film v3 — Pure-Blood 1080p30 Cinema Trailer + Google Lyria 4 Studio Score.
 /// Stage coordinates: 960 x 540 points (1920 x 1080 px @ 2x), 120 BPM (48 beats = 24.0 s).
-/// Features real-time 256 MiB transfer race, animated BloodVPN tunnel packets, live Web UI reveal,
-/// InkWater crimson fluid shockwaves, OpticalBeam lasers, and Hans Zimmer BRAAAM + Boom + Reese score.
+/// Exact Lyria 4 sync: 4.000s (Beat 8) = explosive bass drop; 20.000s (Beat 40) = finale impact & 4s decay.
 namespace bloodshot.bitblood_launch
 
 priv const VOID: ui.Color = ui.Color.srgb(7u8, 8u8, 12u8, 1.0)
@@ -11,12 +10,13 @@ priv const BORDER: ui.Color = ui.Color.srgb(52u8, 60u8, 84u8, 0.72)
 priv const CRIMSON: ui.Color = ui.Color.srgb(244u8, 63u8, 94u8, 1.0)
 priv const CRIMSON_DEEP: ui.Color = ui.Color.srgb(190u8, 18u8, 60u8, 1.0)
 priv const CRIMSON_SOFT: ui.Color = ui.Color.srgb(255u8, 148u8, 168u8, 1.0)
-priv const CRIMSON_BG: ui.Color = ui.Color.srgb(76u8, 14u8, 30u8, 0.82)
+priv const CRIMSON_BG: ui.Color = ui.Color.srgb(76u8, 14u8, 30u8, 0.84)
 priv const WHITE: ui.Color = ui.Color.srgb(248u8, 250u8, 255u8, 1.0)
 priv const MUTED: ui.Color = ui.Color.srgb(172u8, 184u8, 208u8, 1.0)
 priv const SLATE: ui.Color = ui.Color.srgb(142u8, 154u8, 178u8, 1.0)
 priv const BLUE: ui.Color = ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
 priv const EMERALD: ui.Color = ui.Color.srgb(52u8, 211u8, 153u8, 1.0)
+priv const AMBER: ui.Color = ui.Color.srgb(251u8, 191u8, 36u8, 1.0)
 
 priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
 
@@ -132,11 +132,11 @@ impl bloodshot.Painter for LaunchRig {
         let now_s = bloodshot.secs(t)
         let g = clock()
 
-        let b8 = g.beat_ns(8)
-        let b16 = g.beat_ns(16)
-        let b28 = g.beat_ns(28)
-        let b36 = g.beat_ns(36)
-        let b44 = g.beat_ns(44)
+        let b8 = g.beat_ns(8)    // 4.0s  — EXACT LYRIA 4 BASS DROP!
+        let b16 = g.beat_ns(16)  // 8.0s  — REAL-TIME 256 MiB RACE
+        let b27 = g.beat_ns(27)  // 13.5s — BLOODVPN LASER PIPELINE
+        let b34 = g.beat_ns(34)  // 17.0s — REAL EMBEDDED WEB UI
+        let b40 = g.beat_ns(40)  // 20.0s — EXACT LYRIA 4 FINAL CLIMAX IMPACT!
 
         v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
@@ -147,108 +147,109 @@ impl bloodshot.Painter for LaunchRig {
                 vignette: 0.30,
             })
 
-            // Liquid crimson-obsidian fluid canvas with shockwaves synced to every drop
+            // Liquid crimson-obsidian fluid canvas synced to Lyria 4 drop & impacts
             let field = bloodshot.gpu.InkWater.new()
                 .with_ground(VOID)
                 .with_drop(480.0, 270.0)
                 .emerged(0.88)
                 .boosted(2.05, 1.60)
                 .stirred(0.70)
-                .with_pulse(0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, g.beat_s(8).to_f32(), now_s, 1.30))
+                .with_pulse(0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 4.0, now_s, 1.35))
                 .with_pulse(1, bloodshot.gpu.InkPulse.fired(860.0, 190.0, 8.54, now_s, 1.15))
-                .with_pulse(2, bloodshot.gpu.InkPulse.fired(480.0, 440.0, g.beat_s(22).to_f32(), now_s, 1.15))
-                .with_pulse(3, bloodshot.gpu.InkPulse.fired(480.0, 270.0, g.beat_s(28).to_f32(), now_s, 1.10))
-                .with_pulse(4, bloodshot.gpu.InkPulse.fired(780.0, 270.0, g.beat_s(32).to_f32(), now_s, 1.05))
-                .with_pulse(5, bloodshot.gpu.InkPulse.fired(480.0, 270.0, g.beat_s(44).to_f32(), now_s, 1.38))
+                .with_pulse(2, bloodshot.gpu.InkPulse.fired(480.0, 440.0, 10.5, now_s, 1.15))
+                .with_pulse(3, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 13.5, now_s, 1.10))
+                .with_pulse(4, bloodshot.gpu.InkPulse.fired(780.0, 270.0, 15.0, now_s, 1.05))
+                .with_pulse(5, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 20.0, now_s, 1.40))
             stage.ink_water(stage.canvas, field, now_s)
 
             // =========================================================================
-            // ACT I (0.0s - 4.0s, beats 0..8): VISUAL WEIGHT -> LASER INCINERATION
+            // ACT I (0.0s - 4.0s): THE RAM FAMINE (SAM ALTMAN COLD OPEN)
             // =========================================================================
             if t < b8 {
-                let u_in = ease_out_expo(bloodshot.ramp(t, g.beat_ns(0), bloodshot.ms(450)))
-                draw_centered(mut v, mut stage, "a1_k", "YOUR CURRENT TORRENT CLIENT", 82.0, 13.0, ui.FACE_MONO, 0.22, fade_alpha(MUTED, u_in))
+                let u_k = ease_out_expo(bloodshot.ramp(t, g.beat_ns(0), bloodshot.ms(320)))
+                let u_h = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(250), bloodshot.ms(380)))
+                let u_bar = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(950), bloodshot.ms(1400)))
+                let u_punch = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(2450), bloodshot.ms(360)))
+                let u_cut = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(3150), bloodshot.ms(800)))
 
-                // Visual scale bar comparing 164 MB bloated block vs tiny 15 MB target
-                let u1 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(1), bloodshot.ms(280)))
-                let u2 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(3), bloodshot.ms(280)))
-                let u3 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(5), bloodshot.ms(280)))
+                draw_centered(mut v, mut stage, "a1_k", "GLOBAL MEMORY ALERT  //  2026", 64.0, 12.5, ui.FACE_MONO, 0.22, fade_alpha(AMBER, u_k))
 
-                if u1 > 0.01 {
-                    let y = 168.0 + (1.0 - u1) * 16.0
-                    draw_box_card(mut v, "a1_1", ui.Rect.new(64.0, y, 256.0, 158.0), fade_alpha(CARD, u1), fade_alpha(BORDER, u1), 14.0)
-                    let st = bloodshot.TypeStyle.new(48.0, ui.FACE_BOLD, fade_alpha(WHITE, u1)).tracking(-0.02)
-                    stage.type_line(mut v, "a1_v1", "164 MB", bloodshot.StyledTextSpec { x: 192.0 - st.width("164 MB") * 0.5, y: y + 32.0, style: st })
-                    let sl = bloodshot.TypeStyle.new(12.0, ui.FACE_MONO, fade_alpha(MUTED, u1)).tracking(0.12)
-                    stage.type_line(mut v, "a1_l1", "DOCKER BLOAT", bloodshot.StyledTextSpec { x: 192.0 - sl.width("DOCKER BLOAT") * 0.5, y: y + 108.0, style: sl })
-                }
-                if u2 > 0.01 {
-                    let y = 168.0 + (1.0 - u2) * 16.0
-                    draw_box_card(mut v, "a1_2", ui.Rect.new(352.0, y, 256.0, 158.0), fade_alpha(CARD, u2), fade_alpha(BORDER, u2), 14.0)
-                    let st = bloodshot.TypeStyle.new(48.0, ui.FACE_BOLD, fade_alpha(WHITE, u2)).tracking(-0.02)
-                    stage.type_line(mut v, "a1_v2", "52 MiB", bloodshot.StyledTextSpec { x: 480.0 - st.width("52 MiB") * 0.5, y: y + 32.0, style: st })
-                    let sl = bloodshot.TypeStyle.new(12.0, ui.FACE_MONO, fade_alpha(MUTED, u2)).tracking(0.12)
-                    stage.type_line(mut v, "a1_l2", "RAM HOGGING", bloodshot.StyledTextSpec { x: 480.0 - sl.width("RAM HOGGING") * 0.5, y: y + 108.0, style: sl })
-                }
-                if u3 > 0.01 {
-                    let y = 168.0 + (1.0 - u3) * 16.0
-                    draw_box_card(mut v, "a1_3", ui.Rect.new(640.0, y, 256.0, 158.0), fade_alpha(CARD, u3), fade_alpha(BORDER, u3), 14.0)
-                    let st = bloodshot.TypeStyle.new(48.0, ui.FACE_BOLD, fade_alpha(SLATE, u3)).tracking(-0.02)
-                    stage.type_line(mut v, "a1_v3", "44.7 s", bloodshot.StyledTextSpec { x: 768.0 - st.width("44.7 s") * 0.5, y: y + 32.0, style: st })
-                    let sl = bloodshot.TypeStyle.new(12.0, ui.FACE_MONO, fade_alpha(MUTED, u3)).tracking(0.12)
-                    stage.type_line(mut v, "a1_l3", "FOR 256 MiB", bloodshot.StyledTextSpec { x: 768.0 - sl.width("FOR 256 MiB") * 0.5, y: y + 108.0, style: sl })
+                // Deadpan headline punch
+                let hy = 104.0 + (1.0 - u_h) * 14.0
+                draw_centered(mut v, mut stage, "a1_h1", "SAM ALTMAN BOUGHT", hy, 46.0, ui.FACE_BOLD, 0.015, fade_alpha(WHITE, u_h))
+                draw_centered(mut v, mut stage, "a1_h2", "ALL THE RAM.", hy + 54.0, 46.0, ui.FACE_BOLD, 0.015, fade_alpha(CRIMSON_SOFT, u_h))
+
+                // Live animated RAM starvation gauge filling to 99.997% ("STARGATE CLUSTER")
+                let gx: f32 = 108.0
+                let gw: f32 = 744.0
+                let gy: f32 = 246.0
+                let fill_frac: f32 = 0.24 + 0.745 * u_bar
+                let pct_used = (fill_frac * 100.0).to_i64()
+                let free_mb = if u_bar > 0.96 { "2.0 MiB FREE" } else { "${(64000.0 * (1.0 - fill_frac)).to_i64()} MiB FREE" }
+
+                let gl = bloodshot.TypeStyle.new(12.5, ui.FACE_MONO, MUTED).tracking(0.10)
+                stage.type_line(mut v, "a1_gl", "ALLOCATED TO STARGATE  (${pct_used}%)", bloodshot.StyledTextSpec { x: gx, y: gy - 22.0, style: gl })
+                let gr = bloodshot.TypeStyle.new(13.0, ui.FACE_TABULAR_MONO, if u_bar > 0.92 { CRIMSON_SOFT } else { AMBER })
+                stage.type_line(mut v, "a1_gr", free_mb, bloodshot.StyledTextSpec { x: gx + gw - gr.width("48000 MiB FREE"), y: gy - 22.0, style: gr })
+
+                draw_box_card(mut v, "a1_gbg", ui.Rect.new(gx, gy, gw, 44.0), CARD, BORDER, 10.0)
+                let _ = bloodshot.draw_panel(mut v, "a1_gfill", ui.Rect.new(gx + 3.0, gy + 3.0, (gw - 6.0) * fill_frac, 38.0), bloodshot.PanelSpec { radius: 8.0, fill: CRIMSON_DEEP })
+                // Tiny emerald sliver of remaining 2 MiB on the right edge!
+                let _ = bloodshot.draw_panel(mut v, "a1_gsafe", ui.Rect.new(gx + gw - 14.0, gy + 3.0, 11.0, 38.0), bloodshot.PanelSpec { radius: 5.0, fill: EMERALD })
+
+                if u_punch > 0.01 {
+                    let py = 336.0 + (1.0 - u_punch) * 14.0
+                    draw_centered(mut v, mut stage, "a1_p1", "YOU HAVE 2 MiB LEFT.", py, 32.0, ui.FACE_BOLD, 0.02, fade_alpha(WHITE, u_punch))
+                    draw_centered(mut v, mut stage, "a1_p2", "USE IT WISELY.", py + 48.0, 18.0, ui.FACE_MONO, 0.26, fade_alpha(CRIMSON_SOFT, u_punch))
                 }
 
-                // Beat 6..8: White-hot crimson laser slices straight through the bloat
-                let u_cut = ease_out_expo(bloodshot.ramp(t, g.beat_ns(6), bloodshot.ms(850)))
+                // Laser sweep building straight into the 4.000s Lyria 4 drop!
                 if u_cut > 0.01 {
-                    draw_laser(mut stage, 44.0, 246.0, 872.0, 52.0, u_cut, 1.9, CRIMSON, now_s, 1.0)
-                    draw_centered(mut v, mut stage, "a1_burn", "BURN IT DOWN.", 392.0, 24.0, ui.FACE_BOLD, 0.24, fade_alpha(CRIMSON_SOFT, u_cut))
+                    draw_laser(mut stage, 44.0, 268.0, 872.0, 56.0, u_cut, 2.0, CRIMSON, now_s, 1.0)
                 }
             }
 
             // =========================================================================
-            // ACT II (4.0s - 8.0s, beats 8..16): IGNITION — "BITBLOOD"
+            // ACT II (4.0s - 8.0s): IGNITION — LANDS ON THE EXACT 4.000s LYRIA 4 DROP!
             // =========================================================================
             else if t < b16 {
                 let u_hit = ease_out_back(bloodshot.ramp(t, b8, bloodshot.ms(320)))
                 let u_beam = ease_out_expo(bloodshot.ramp(t, b8, bloodshot.ms(620)))
-                let flare = 0.8 + 1.5 * bloodshot.flash(t, b8, bloodshot.ms(800))
+                let flare = 0.85 + 1.55 * bloodshot.flash(t, b8, bloodshot.ms(850))
 
-                let scale = 1.22 - 0.22 * ui.clamp01(u_hit)
+                let scale = 1.24 - 0.24 * ui.clamp01(u_hit)
                 stage.layer_begin(v, bloodshot.gpu.LayerTransform {
                     anchor_x: 480.0, anchor_y: 196.0, sx: scale, sy: scale,
                 })
                 let title_st = bloodshot.TypeStyle.new(104.0, ui.FACE_BOLD, WHITE).tracking(0.025)
                 stage.type_line(mut v, "a2_title", "BITBLOOD", bloodshot.StyledTextSpec {
-                    x: 480.0 - title_st.width("BITBLOOD") * 0.5, y: 132.0, style: title_st,
+                    x: 480.0 - title_st.width("BITBLOOD") * 0.5, y: 130.0, style: title_st,
                 })
                 stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
                     radius_px: 14.0, spread_px: 2.5, dx_px: 0.0, dy_px: 0.0, tint: CRIMSON,
                 }))
                 stage.layer_end(v)
 
-                draw_laser(mut stage, 72.0, 274.0, 816.0, 32.0, u_beam * 0.96, flare, CRIMSON, now_s, 0.95)
+                draw_laser(mut stage, 72.0, 270.0, 816.0, 32.0, u_beam * 0.96, flare, CRIMSON, now_s, 0.95)
 
                 let u_sub = ease_out_expo(bloodshot.ramp(t, g.beat_ns(9), bloodshot.ms(340)))
-                draw_centered(mut v, mut stage, "a2_sub", "PURE BLOOD BITTORRENT  +  WIREGUARD VPN", 292.0, 14.0, ui.FACE_MONO, 0.16, fade_alpha(CRIMSON_SOFT, u_sub))
+                draw_centered(mut v, mut stage, "a2_sub", "FITS IN WHAT'S LEFT.   //   PURE BLOOD BITTORRENT + VPN", 290.0, 13.5, ui.FACE_MONO, 0.14, fade_alpha(CRIMSON_SOFT, u_sub))
 
-                // Three punchy headline numbers: 1.8 MiB RAM | 6.6 Gbps WIRE | 15 MB DOCKER
                 let c1 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(11), bloodshot.ms(250)))
                 let c2 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(12), bloodshot.ms(250)))
                 let c3 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(13), bloodshot.ms(250)))
 
                 if c1 > 0.01 {
                     let y = 348.0 + (1.0 - c1) * 18.0
-                    draw_box_card(mut v, "a2_m1", ui.Rect.new(68.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c1), fade_alpha(CRIMSON, c1 * 0.78), 14.0)
+                    draw_box_card(mut v, "a2_m1", ui.Rect.new(68.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c1), fade_alpha(EMERALD, c1 * 0.85), 14.0)
                     let st = bloodshot.TypeStyle.new(42.0, ui.FACE_BOLD, fade_alpha(WHITE, c1)).tracking(-0.02)
                     stage.type_line(mut v, "a2_mv1", "1.8 MiB", bloodshot.StyledTextSpec { x: 194.0 - st.width("1.8 MiB") * 0.5, y: y + 20.0, style: st })
-                    let sl = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(CRIMSON_SOFT, c1)).tracking(0.12)
+                    let sl = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(EMERALD, c1)).tracking(0.12)
                     stage.type_line(mut v, "a2_ml1", "IDLE RAM", bloodshot.StyledTextSpec { x: 194.0 - sl.width("IDLE RAM") * 0.5, y: y + 80.0, style: sl })
                 }
                 if c2 > 0.01 {
                     let y = 348.0 + (1.0 - c2) * 18.0
-                    draw_box_card(mut v, "a2_m2", ui.Rect.new(354.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c2), fade_alpha(CRIMSON, c2 * 0.78), 14.0)
+                    draw_box_card(mut v, "a2_m2", ui.Rect.new(354.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c2), fade_alpha(CRIMSON, c2 * 0.82), 14.0)
                     let st = bloodshot.TypeStyle.new(42.0, ui.FACE_BOLD, fade_alpha(WHITE, c2)).tracking(-0.02)
                     stage.type_line(mut v, "a2_mv2", "6.6 Gbps", bloodshot.StyledTextSpec { x: 480.0 - st.width("6.6 Gbps") * 0.5, y: y + 20.0, style: st })
                     let sl = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(CRIMSON_SOFT, c2)).tracking(0.12)
@@ -256,7 +257,7 @@ impl bloodshot.Painter for LaunchRig {
                 }
                 if c3 > 0.01 {
                     let y = 348.0 + (1.0 - c3) * 18.0
-                    draw_box_card(mut v, "a2_m3", ui.Rect.new(640.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c3), fade_alpha(CRIMSON, c3 * 0.78), 14.0)
+                    draw_box_card(mut v, "a2_m3", ui.Rect.new(640.0, y, 252.0, 120.0), fade_alpha(CARD_HI, c3), fade_alpha(CRIMSON, c3 * 0.82), 14.0)
                     let st = bloodshot.TypeStyle.new(42.0, ui.FACE_BOLD, fade_alpha(WHITE, c3)).tracking(-0.02)
                     stage.type_line(mut v, "a2_mv3", "15 MB", bloodshot.StyledTextSpec { x: 766.0 - st.width("15 MB") * 0.5, y: y + 20.0, style: st })
                     let sl = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(CRIMSON_SOFT, c3)).tracking(0.12)
@@ -265,10 +266,9 @@ impl bloodshot.Painter for LaunchRig {
             }
 
             // =========================================================================
-            // ACT III (8.0s - 14.0s, beats 16..28): REAL-TIME 256 MiB RACE!
-            // Actual measured wall times: BitBlood = 0.54s, qBit = 1.89s, Transmission = 44.7s!
+            // ACT III (8.0s - 13.5s): REAL-TIME 256 MiB RACE!
             // =========================================================================
-            else if t < b28 {
+            else if t < b27 {
                 let race_s = now_s - 8.0
                 let clock_x10 = (race_s * 10.0).to_i64()
                 let clock_str = "T+${fmt_tenths(clock_x10)}s"
@@ -278,22 +278,16 @@ impl bloodshot.Painter for LaunchRig {
                 let ht = bloodshot.TypeStyle.new(34.0, ui.FACE_BOLD, WHITE).tracking(0.01)
                 stage.type_line(mut v, "a3_t", "WATCH THEM RACE.", bloodshot.StyledTextSpec { x: 68.0, y: 68.0, style: ht })
 
-                // Live running stopwatch top-right
                 let clk_st = bloodshot.TypeStyle.new(28.0, ui.FACE_TABULAR_MONO, CRIMSON_SOFT)
-                stage.type_line(mut v, "a3_clk", clock_str, bloodshot.StyledTextSpec { x: 892.0 - clk_st.width("T+6.0s"), y: 68.0, style: clk_st })
+                stage.type_line(mut v, "a3_clk", clock_str, bloodshot.StyledTextSpec { x: 892.0 - clk_st.width("T+5.5s"), y: 68.0, style: clk_st })
 
                 let track_x: f32 = 68.0
                 let track_w: f32 = 824.0
 
-                // REAL-TIME progress fractions at `race_s` seconds:
-                // BitBlood finishes in 0.54s (6.61 Gbps wire)!
                 let p_bb = ui.clamp01(race_s / 0.54)
-                // qBittorrent finishes in 1.89s (1.91 Gbps wire)!
                 let p_qbt = ui.clamp01(race_s / 1.89)
-                // Transmission takes 44.67s — at 6.0s it's STILL only at 13.4%!
                 let p_tx = ui.clamp01(race_s / 44.67)
 
-                // Row 1: BitBlood
                 let bb_lbl = bloodshot.TypeStyle.new(17.0, ui.FACE_BOLD, WHITE)
                 stage.type_line(mut v, "r1_n", "BitBlood", bloodshot.StyledTextSpec { x: track_x, y: 138.0, style: bb_lbl })
                 let bb_status = if p_bb >= 1.0 { "DONE  0.54s  //  6.6 Gbps" } else { "TRANSFERRING..." }
@@ -309,7 +303,6 @@ impl bloodshot.Painter for LaunchRig {
                 )
                 draw_laser(mut stage, track_x, 186.0, track_w, 28.0, p_bb * 0.99, 1.4, CRIMSON, now_s, 0.95)
 
-                // Row 2: qBittorrent 4.6.3
                 let qbt_lbl = bloodshot.TypeStyle.new(15.5, ui.FACE_MEDIUM, MUTED)
                 stage.type_line(mut v, "r2_n", "qBittorrent 4.6.3", bloodshot.StyledTextSpec { x: track_x, y: 228.0, style: qbt_lbl })
                 let qbt_pct = (p_qbt * 100.0).to_i64()
@@ -319,7 +312,6 @@ impl bloodshot.Painter for LaunchRig {
                 let _ = bloodshot.draw_panel(mut v, "r2_bg", ui.Rect.new(track_x, 256.0, track_w, 30.0), bloodshot.PanelSpec { radius: 7.0, fill: CARD })
                 let _ = bloodshot.draw_panel(mut v, "r2_fill", ui.Rect.new(track_x, 256.0, 10.0 + (track_w - 10.0) * p_qbt, 30.0), bloodshot.PanelSpec { radius: 7.0, fill: BLUE })
 
-                // Row 3: Transmission 4.0.5 (STILL CRAWLING AT <14% WHEN THE SCENE ENDS!)
                 stage.type_line(mut v, "r3_n", "Transmission 4.0.5", bloodshot.StyledTextSpec { x: track_x, y: 310.0, style: qbt_lbl })
                 let tx_pct = (p_tx * 100.0).to_i64()
                 let tx_rem = 44 - race_s.to_i64()
@@ -329,8 +321,7 @@ impl bloodshot.Painter for LaunchRig {
                 let _ = bloodshot.draw_panel(mut v, "r3_bg", ui.Rect.new(track_x, 338.0, track_w, 30.0), bloodshot.PanelSpec { radius: 7.0, fill: CARD })
                 let _ = bloodshot.draw_panel(mut v, "r3_fill", ui.Rect.new(track_x, 338.0, 10.0 + (track_w - 10.0) * p_tx, 30.0), bloodshot.PanelSpec { radius: 7.0, fill: SLATE })
 
-                // Beat 22 (11.0s): Giant slam banner while Transmission is STILL at 6%!
-                let u_win = ease_out_expo(bloodshot.ramp(t, g.beat_ns(22), bloodshot.ms(360)))
+                let u_win = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(10500), bloodshot.ms(360)))
                 if u_win > 0.01 {
                     let wy = 402.0 + (1.0 - u_win) * 16.0
                     draw_box_card(mut v, "a3_win", ui.Rect.new(68.0, wy, 824.0, 84.0), fade_alpha(CRIMSON_BG, u_win), fade_alpha(CRIMSON, u_win), 14.0)
@@ -339,20 +330,18 @@ impl bloodshot.Painter for LaunchRig {
             }
 
             // =========================================================================
-            // ACT IV (14.0s - 18.0s, beats 28..36): VISUAL PIPELINE (ZERO BULLET WALLS!)
-            // Animated live packet laser flowing: BITBLOOD -> BLOODVPN wg0 -> 27.9 Gbps
+            // ACT IV (13.5s - 17.0s): VISUAL BLOODVPN LASER PIPELINE
             // =========================================================================
-            else if t < b36 {
-                let u_n1 = ease_out_expo(bloodshot.ramp(t, b28, bloodshot.ms(320)))
-                let u_n2 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(29), bloodshot.ms(320)))
-                let u_n3 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(30), bloodshot.ms(320)))
-                let u_beam1 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(29), bloodshot.ms(450)))
-                let u_beam2 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(30), bloodshot.ms(450)))
+            else if t < b34 {
+                let u_n1 = ease_out_expo(bloodshot.ramp(t, b27, bloodshot.ms(300)))
+                let u_n2 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(13900), bloodshot.ms(300)))
+                let u_n3 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(14300), bloodshot.ms(300)))
+                let u_beam1 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(13900), bloodshot.ms(420)))
+                let u_beam2 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(14300), bloodshot.ms(420)))
 
                 draw_centered(mut v, mut stage, "a4_k", "ONE 22 MB CONTAINER  //  ZERO LEAKS", 56.0, 13.0, ui.FACE_MONO, 0.20, CRIMSON_SOFT)
                 draw_centered(mut v, mut stage, "a4_h", "BITBLOOD  +  BLOODVPN", 84.0, 38.0, ui.FACE_BOLD, 0.02, WHITE)
 
-                // Connecting white-hot laser conduits behind/between the 3 visual nodes
                 if u_beam1 > 0.01 {
                     draw_laser(mut stage, 276.0, 260.0, 108.0, 28.0, u_beam1 * 0.96, 1.4, CRIMSON, now_s, 0.96)
                 }
@@ -360,7 +349,6 @@ impl bloodshot.Painter for LaunchRig {
                     draw_laser(mut stage, 576.0, 260.0, 108.0, 28.0, u_beam2 * 0.96, 1.4, EMERALD, now_s, 0.96)
                 }
 
-                // Node 1: BITBLOOD
                 if u_n1 > 0.01 {
                     draw_box_card(mut v, "n1", ui.Rect.new(64.0, 174.0, 224.0, 172.0), fade_alpha(CARD_HI, u_n1), fade_alpha(CRIMSON, u_n1), 16.0)
                     let k = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(CRIMSON_SOFT, u_n1)).tracking(0.14)
@@ -371,7 +359,6 @@ impl bloodshot.Painter for LaunchRig {
                     stage.type_line(mut v, "n1_s", "HYBRID v2 SWARM", bloodshot.StyledTextSpec { x: 176.0 - sub.width("HYBRID v2 SWARM") * 0.5, y: 298.0, style: sub })
                 }
 
-                // Node 2: BLOODVPN SHIELD (center)
                 if u_n2 > 0.01 {
                     draw_box_card(mut v, "n2", ui.Rect.new(368.0, 160.0, 224.0, 200.0), fade_alpha(CARD_HI, u_n2), fade_alpha(EMERALD, u_n2), 18.0)
                     let k = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(EMERALD, u_n2)).tracking(0.14)
@@ -384,7 +371,6 @@ impl bloodshot.Painter for LaunchRig {
                     stage.type_line(mut v, "n2_s2", "PIA  /  AIRVPN  /  PROTON", bloodshot.StyledTextSpec { x: 480.0 - s2.width("PIA  /  AIRVPN  /  PROTON") * 0.5, y: 322.0, style: s2 })
                 }
 
-                // Node 3: 27.9 Gbps PROXY
                 if u_n3 > 0.01 {
                     draw_box_card(mut v, "n3", ui.Rect.new(672.0, 174.0, 224.0, 172.0), fade_alpha(CARD_HI, u_n3), fade_alpha(BLUE, u_n3), 16.0)
                     let k = bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, fade_alpha(BLUE, u_n3)).tracking(0.14)
@@ -395,8 +381,7 @@ impl bloodshot.Painter for LaunchRig {
                     stage.type_line(mut v, "n3_s", "0.57ms p50 PROXY", bloodshot.StyledTextSpec { x: 784.0 - sub.width("0.57ms p50 PROXY") * 0.5, y: 298.0, style: sub })
                 }
 
-                // Bottom big stat strip
-                let u_bot = ease_out_expo(bloodshot.ramp(t, g.beat_ns(32), bloodshot.ms(380)))
+                let u_bot = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(14900), bloodshot.ms(340)))
                 if u_bot > 0.01 {
                     draw_pill(mut v, mut stage, "a4_p1", 210.0, 420.0, 250.0, 40.0, "16.1 Gbps LOOPBACK", fade_alpha(CARD_HI, u_bot), fade_alpha(CRIMSON, u_bot * 0.8), fade_alpha(WHITE, u_bot), 12.5)
                     draw_pill(mut v, mut stage, "a4_p2", 480.0, 420.0, 250.0, 40.0, "5,249 req/s API", fade_alpha(CARD_HI, u_bot), fade_alpha(BLUE, u_bot * 0.8), fade_alpha(WHITE, u_bot), 12.5)
@@ -405,15 +390,15 @@ impl bloodshot.Painter for LaunchRig {
             }
 
             // =========================================================================
-            // ACT V (18.0s - 22.0s, beats 36..44): REAL EMBEDDED WEB UI v2.5
+            // ACT V (17.0s - 20.0s): REAL EMBEDDED WEB UI v2.5
             // =========================================================================
-            else if t < b44 {
-                let u_in = ease_out_expo(bloodshot.ramp(t, b36, bloodshot.ms(480)))
-                let drift = bloodshot.ramp(t, b36, bloodshot.ms(4000))
+            else if t < b40 {
+                let u_in = ease_out_expo(bloodshot.ramp(t, b34, bloodshot.ms(450)))
+                let drift = bloodshot.ramp(t, b34, bloodshot.ms(3000))
 
                 draw_centered(mut v, mut stage, "a5_t", "ZERO-CDN WEB UI  //  BAKED INTO THE BINARY", 30.0, 14.0, ui.FACE_MONO, 0.16, fade_alpha(CRIMSON_SOFT, u_in))
 
-                let img_w: f32 = 684.0 + drift * 22.0
+                let img_w: f32 = 684.0 + drift * 20.0
                 let img_h: f32 = img_w * (903.0 / 1600.0)
                 let ix = 480.0 - img_w * 0.5
                 let iy = 66.0 + (1.0 - u_in) * 14.0 - drift * 6.0
@@ -421,10 +406,10 @@ impl bloodshot.Painter for LaunchRig {
                 draw_box_card(mut v, "a5_bezel", frame, VOID, fade_alpha(CRIMSON, 0.9 * u_in), 12.0)
                 stage.image(1u32, ui.Rect.new(ix, iy, img_w, img_h), u_in)
 
-                let p1 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(37), bloodshot.ms(220)))
-                let p2 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(38), bloodshot.ms(220)))
-                let p3 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(39), bloodshot.ms(220)))
-                let p4 = ease_out_expo(bloodshot.ramp(t, g.beat_ns(40), bloodshot.ms(220)))
+                let p1 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(17350), bloodshot.ms(200)))
+                let p2 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(17650), bloodshot.ms(200)))
+                let p3 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(17950), bloodshot.ms(200)))
+                let p4 = ease_out_expo(bloodshot.ramp(t, bloodshot.ms(18250), bloodshot.ms(200)))
                 let py: f32 = 478.0
                 if p1 > 0.01 {
                     draw_pill(mut v, mut stage, "p1", 156.0, py + (1.0 - p1) * 8.0, 200.0, 32.0, "TRANSMISSION v18", fade_alpha(CARD_HI, p1), fade_alpha(CRIMSON, p1 * 0.8), fade_alpha(WHITE, p1), 11.0)
@@ -441,146 +426,54 @@ impl bloodshot.Painter for LaunchRig {
             }
 
             // =========================================================================
-            // ACT VI (22.0s - 24.0s, beats 44..48): FINALE SLAM & URL
+            // ACT VI (20.0s - 24.0s): FINALE SLAM — LANDS ON EXACT LYRIA 4 CLIMAX!
             // =========================================================================
             else {
-                let u_end = ease_out_back(bloodshot.ramp(t, b44, bloodshot.ms(320)))
-                let u_rail = ease_out_expo(bloodshot.ramp(t, b44, bloodshot.ms(520)))
-                let flare = 0.85 + 1.4 * bloodshot.flash(t, b44, bloodshot.ms(850))
+                let u_end = ease_out_back(bloodshot.ramp(t, b40, bloodshot.ms(340)))
+                let u_rail = ease_out_expo(bloodshot.ramp(t, b40, bloodshot.ms(520)))
+                let flare = 0.85 + 1.45 * bloodshot.flash(t, b40, bloodshot.ms(900))
 
-                let scale = 1.18 - 0.18 * ui.clamp01(u_end)
+                let scale = 1.20 - 0.20 * ui.clamp01(u_end)
                 stage.layer_begin(v, bloodshot.gpu.LayerTransform {
-                    anchor_x: 480.0, anchor_y: 204.0, sx: scale, sy: scale,
+                    anchor_x: 480.0, anchor_y: 200.0, sx: scale, sy: scale,
                 })
                 let title_st = bloodshot.TypeStyle.new(96.0, ui.FACE_BOLD, WHITE).tracking(0.025)
                 stage.type_line(mut v, "a6_title", "BITBLOOD", bloodshot.StyledTextSpec {
-                    x: 480.0 - title_st.width("BITBLOOD") * 0.5, y: 142.0, style: title_st,
+                    x: 480.0 - title_st.width("BITBLOOD") * 0.5, y: 138.0, style: title_st,
                 })
                 stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
                     radius_px: 14.0, spread_px: 2.5, dx_px: 0.0, dy_px: 0.0, tint: CRIMSON,
                 }))
                 stage.layer_end(v)
 
-                draw_laser(mut stage, 120.0, 260.0, 720.0, 30.0, u_rail * 0.96, flare, CRIMSON, now_s, 0.95)
-                draw_centered(mut v, mut stage, "a6_var", "1.8 MiB RAM   //   6.6 Gbps WIRE   //   27.9 Gbps VPN PROXY", 278.0, 13.5, ui.FACE_MONO, 0.12, MUTED)
+                draw_laser(mut stage, 120.0, 256.0, 720.0, 30.0, u_rail * 0.96, flare, CRIMSON, now_s, 0.95)
+                draw_centered(mut v, mut stage, "a6_var", "1.8 MiB RAM   //   6.6 Gbps WIRE   //   27.9 Gbps VPN PROXY", 274.0, 13.5, ui.FACE_MONO, 0.12, MUTED)
 
-                draw_pill(mut v, mut stage, "a6_url", 480.0, 326.0, 356.0, 48.0, "bitblood.maybalco.com", CRIMSON_BG, CRIMSON, WHITE, 17.5)
-                draw_centered(mut v, mut stage, "a6_gh", "11 MB VPN  ·  15 MB BT  ·  22 MB ALL-IN-ONE  ·  NATIVE LINUX", 392.0, 12.0, ui.FACE_MONO, 0.10, CRIMSON_SOFT)
+                draw_pill(mut v, mut stage, "a6_url", 480.0, 322.0, 356.0, 48.0, "bitblood.maybalco.com", CRIMSON_BG, CRIMSON, WHITE, 17.5)
+                draw_centered(mut v, mut stage, "a6_gh", "11 MB VPN  ·  15 MB BT  ·  22 MB ALL-IN-ONE  ·  NATIVE LINUX", 390.0, 12.0, ui.FACE_MONO, 0.10, CRIMSON_SOFT)
             }
         }
     }
 }
 
-priv fn build_soundtrack(dur_ns: u64) -> audio.Buffer {
-    let g = clock()
-    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), dur_ns)
-    sc.space(2.2, 18.0, 0.44, 1.15)
-    sc.mono_below(110.0)
-    sc.sidechain_pump_db(5.0)
-    sc.master_target(-15.5, -1.5)
-
-    let kit = audio.Rack.braun_kit().punch(0.95).grit(0.54).tight(0.78)
-    let sub_rack = audio.Rack.warm_analog_sub().punch(0.92).grit(0.70).warm(0.85).room(0.30)
-    let pluck_rack = audio.Rack.glass_fm_pluck().bright(0.84).tight(0.70).room(0.55)
-    let reese_tone = audio.ReeseTone {}
-
-    // ACT I
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(1), midi: 29.0, vel: 0.95, decay_ms: 820.0, punch: 0.90, grit: 0.65, room: 0.72 })
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(3), midi: 28.0, vel: 1.00, decay_ms: 820.0, punch: 0.92, grit: 0.70, room: 0.72 })
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(5), midi: 26.0, vel: 1.08, decay_ms: 900.0, punch: 0.95, grit: 0.78, room: 0.76 })
-    sc.glass(audio.GlassSpec { rack: pluck_rack, at_ns: bloodshot.ms(180), midi: 62.0, vel: 0.45, pan: -0.3, attack_ms: 140.0, decay_mul: 3.5, detune_cents: 8.0 })
-    sc.glass(audio.GlassSpec { rack: pluck_rack, at_ns: g.beat_ns(4), midi: 63.0, vel: 0.50, pan: 0.3, attack_ms: 80.0, decay_mul: 3.0, detune_cents: 10.0 })
-    sc.swell(audio.SwellCue { end_ns: g.beat_ns(8), len_ns: bloodshot.ms(950), midi: 50.0, gain_db: -4.5, bright: 0.72, breath: 0.55, t60_s: 3.2 })
-
-    // ACT II
-    sc.braam(audio.BraamSpec { at_ns: g.beat_ns(8), dur_ns: bloodshot.ms(1850), midi: 26.0, vel: 1.15, swell_ms: 340.0, grit: 0.85, dissonant_st: 1.0, room: 0.70 })
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(8), midi: 26.0, vel: 1.25, decay_ms: 1100.0, punch: 0.98, grit: 0.80, room: 0.78 })
-    sc.reese_note(audio.ReeseSpec { rack: sub_rack, at_ns: g.beat_ns(10), dur_ns: bloodshot.ms(900), midi: 26.0, vel: 1.0, glide_ms: 40.0, tone: reese_tone, dive_oct: 1.0 })
-    sc.drums(kit, audio.PadRole.Kick, 3u32, 4u32, "x...x...x...x...", "9...8...9...8...")
-    sc.drums(kit, audio.PadRole.Clap, 3u32, 4u32, "....x.......x...", "....8.......9...")
-    sc.drums(kit, audio.PadRole.ClosedHat, 3u32, 4u32, "..x...x...x...x.", "..6...7...6...8.")
-
-    // ACT III: Real-time Race (BitBlood finishes at 8.54s -> MASSIVE HIT!)
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(16), midi: 26.0, vel: 1.05, decay_ms: 680.0, punch: 0.94, grit: 0.72, room: 0.62 })
-    sc.boom(audio.BoomSpec { at_ns: bloodshot.ms(8540), midi: 31.0, vel: 1.25, decay_ms: 950.0, punch: 1.0, grit: 0.85, room: 0.75 })
-    sc.reese(sub_rack, 5u32, 7u32, "1..1.1..2..1.5..", "9..7.8..8..7.9..", 2, 32.0, reese_tone)
-    sc.drums(kit, audio.PadRole.Kick, 5u32, 7u32, "x...x...x..xx...", "9...8...9..78...")
-    sc.drums(kit, audio.PadRole.Clap, 5u32, 7u32, "....x.......x...", "....9.......9...")
-    sc.drums(kit, audio.PadRole.ClosedHat, 5u32, 7u32, "x.xxx.xxx.xxx.xx", "6.576.586.576.89")
-    sc.pluck(pluck_rack, 5u32, 7u32, "1.3.5.7.8.7.5.3.", "6.5.7.6.8.7.6.5.", 4)
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(22), midi: 26.0, vel: 1.25, decay_ms: 1050.0, punch: 0.98, grit: 0.85, room: 0.76 })
-    sc.braam(audio.BraamSpec { at_ns: g.beat_ns(22), dur_ns: bloodshot.ms(1400), midi: 26.0, vel: 1.12, swell_ms: 280.0, grit: 0.82, dissonant_st: 1.0, room: 0.68 })
-
-    // ACT IV
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(28), midi: 29.0, vel: 1.15, decay_ms: 850.0, punch: 0.95, grit: 0.75, room: 0.68 })
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(32), midi: 26.0, vel: 1.15, decay_ms: 850.0, punch: 0.95, grit: 0.75, room: 0.68 })
-    sc.reese(sub_rack, 8u32, 9u32, "1~..1..34~..2..1", "9...8..79...8..7", 2, 45.0, reese_tone)
-    sc.drums(kit, audio.PadRole.Kick, 8u32, 9u32, "x..x..x.x...x...", "9..7..8.9...8...")
-    sc.drums(kit, audio.PadRole.Rim, 8u32, 9u32, "....x.......x..x", "....8.......8..6")
-    sc.drums(kit, audio.PadRole.OpenHat, 8u32, 9u32, "..x.......x.....", "..7.......7.....")
-
-    // ACT V
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(36), midi: 26.0, vel: 1.05, decay_ms: 820.0, punch: 0.90, grit: 0.65, room: 0.65 })
-    sc.drums(kit, audio.PadRole.Kick, 10u32, 11u32, "x...x...x...x...", "9...8...9...8...")
-    sc.drums(kit, audio.PadRole.Clap, 10u32, 11u32, "....x.......x...", "....8.......8...")
-    sc.drums(kit, audio.PadRole.ClosedHat, 10u32, 11u32, "x.x.x.x.x.x.x.x.", "6.5.7.5.6.5.8.6.")
-    sc.pluck(pluck_rack, 10u32, 11u32, "1..3..5.8..5..3.", "7..6..8.9..7..6.", 5)
-    sc.glass(audio.GlassSpec { rack: pluck_rack, at_ns: g.beat_ns(36), midi: 62.0, vel: 0.72, pan: -0.45, attack_ms: 40.0, decay_mul: 4.0, detune_cents: 6.0 })
-    sc.glass(audio.GlassSpec { rack: pluck_rack, at_ns: g.beat_ns(36), midi: 69.0, vel: 0.68, pan: 0.45, attack_ms: 55.0, decay_mul: 4.0, detune_cents: 9.0 })
-    sc.swell(audio.SwellCue { end_ns: g.beat_ns(44), len_ns: bloodshot.ms(900), midi: 50.0, gain_db: -4.0, bright: 0.80, breath: 0.45, t60_s: 3.0 })
-
-    // ACT VI
-    sc.braam(audio.BraamSpec { at_ns: g.beat_ns(44), dur_ns: bloodshot.ms(1850), midi: 26.0, vel: 1.22, swell_ms: 280.0, grit: 0.88, dissonant_st: 1.0, room: 0.76 })
-    sc.boom(audio.BoomSpec { at_ns: g.beat_ns(44), midi: 26.0, vel: 1.30, decay_ms: 1450.0, punch: 1.0, grit: 0.84, room: 0.82 })
-    sc.glass(audio.GlassSpec { rack: pluck_rack, at_ns: g.beat_ns(44), midi: 74.0, vel: 0.78, pan: 0.0, attack_ms: 15.0, decay_mul: 4.5, detune_cents: 12.0 })
-    sc.tail_fade(g.beat_ns(46))
-
-    sc.bounce(audio.KitBank.empty())
-}
-
-priv fn build_scene(wav_path: Option<str>) -> bloodshot.Scene<LaunchRig>
+priv fn build_scene() -> bloodshot.Scene<LaunchRig>
 needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
     let g = clock()
     let dur = g.beat_ns(48)
 
     let seq = bloodshot.Seq.new()
-    let _ = seq.beat("Bloat")
+    let _ = seq.beat("RamFamine")
     seq.seek(g.beat_ns(8))
     let _ = seq.beat("Ignition")
     seq.seek(g.beat_ns(16))
     let _ = seq.beat("Race")
-    seq.seek(g.beat_ns(28))
+    seq.seek(g.beat_ns(27))
     let _ = seq.beat("Pipeline")
-    seq.seek(g.beat_ns(36))
+    seq.seek(g.beat_ns(34))
     let _ = seq.beat("WebUI")
-    seq.seek(g.beat_ns(44))
+    seq.seek(g.beat_ns(40))
     let _ = seq.beat("Finale")
     seq.seek(dur)
-
-    let clips: Vec<bloodshot.AudioClip> = match wav_path {
-        .Some(wav) => {
-            let music = build_soundtrack(dur)
-            let mix = bloodshot.MixGraph.new(dur, 48000u32)
-            mix.add_music(music, 0, 0, dur, 0.0)
-            mix.foley.add_harmonic_tick(g.beat_s(11), 520.0, -0.4, -14.0)
-            mix.foley.add_harmonic_tick(g.beat_s(12), 620.0, 0.0, -14.0)
-            mix.foley.add_harmonic_tick(g.beat_s(13), 740.0, 0.4, -14.0)
-            mix.foley.add_harmonic_tick(8.54, 1046.0, 0.0, -10.0)
-            mix.foley.add_harmonic_tick(g.beat_s(37), 660.0, -0.45, -13.0)
-            mix.foley.add_harmonic_tick(g.beat_s(38), 784.0, -0.15, -13.0)
-            mix.foley.add_harmonic_tick(g.beat_s(39), 880.0, 0.15, -13.0)
-            mix.foley.add_harmonic_tick(g.beat_s(40), 1046.0, 0.45, -13.0)
-            mix.foley.add_bronze_gong(g.beat_ns(44), 0.32)
-            let bounced = mix.bounce_report()
-            bloodshot.write_wav_i16(wav, bounced.buffer)?
-            [bloodshot.AudioClip {
-                fade_in_ns: bloodshot.ms(80),
-                fade_out_ns: bloodshot.ms(500),
-                ..bloodshot.AudioClip.single(wav)
-            }]
-        }
-        .None => []
-    }
 
     bloodshot.Scene<LaunchRig> {
         title: "BitBlood Launch",
@@ -595,9 +488,9 @@ needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
         rig: LaunchRig {},
         auto_glide: true,
         images: [bloodshot.ImageSpec { slot: 1u32, path: "target/webui-dark.png" }],
-        cuts: [g.beat_ns(8), g.beat_ns(16), g.beat_ns(28), g.beat_ns(36), g.beat_ns(44)],
-        holds: [bloodshot.Span { start_ns: g.beat_ns(45), end_ns: dur }],
-        audio: clips,
+        cuts: [g.beat_ns(8), g.beat_ns(16), g.beat_ns(27), g.beat_ns(34), g.beat_ns(40)],
+        holds: [bloodshot.Span { start_ns: g.beat_ns(42), end_ns: dur }],
+        audio: [],
     }
 }
 
@@ -609,14 +502,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     try {
         params.apply_cli_overrides()?
         let .Some(opts) = params.finish()? else { return 0u8 }
-        if !opts.uses_audio() {
-            return bloodshot.run_scene_cli(build_scene(.None)?, opts)
-        }
-        let tmp_dir = std.sys.temp_dir()
-        let (pid, nonce) = std.sys.Fs.temp_seed("bitblood-launch")
-        let wav = std.path.join_in(std.path.host_flavor(), tmp_dir, "bloodshot-bitblood-${pid}-${nonce}.wav")
-        defer { std.sys.Fs.remove(wav) ?? () }
-        bloodshot.run_scene_cli(build_scene(.Some(wav.clone()))?, opts)
+        bloodshot.run_scene_cli(build_scene()?, opts)
     } catch {
         e => { std.sys.Stdio.eprintln("BitBlood Launch: ${e.detail}"); 1u8 }
     }
