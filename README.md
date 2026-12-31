@@ -4,13 +4,13 @@
 
 **Single-binary BitTorrent daemon written in pure [Blood](https://blood-lang.org).**
 
-*Speaks **Transmission RPC (v17 & v18 JSON-RPC 2.0)** and **qBittorrent Web API v2** out of the box · Embedded **Web UI v2.5** · **BitTorrent v2 / Hybrid (BEP 52)** · **HTTP Range streaming** · **1.68 MiB idle RAM** · **8.8 MiB binary (`libc` + `libm` only)**.*
+*Speaks **Transmission RPC (v17 & v18 JSON-RPC 2.0)** and **qBittorrent Web API v2** out of the box · Embedded **Web UI v2.5** · **BitTorrent v2 / Hybrid (BEP 52)** · **HTTP Range streaming** · **1.79 MiB idle RAM** · **9.3 MiB binary (`libc` + `libm` only)**.*
 
 [![Blood](https://img.shields.io/badge/Blood-v0.0.27-dc2626?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-132%2F132%20Passing-16a34a?style=flat-square)](#development)
-[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.68%20MiB-7c3aed?style=flat-square)](#benchmarks)
-[![Docker Image](https://img.shields.io/badge/Docker%20Image-14.8%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-140%2F140%20Passing-16a34a?style=flat-square)](#development)
+[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.79%20MiB-7c3aed?style=flat-square)](#benchmarks)
+[![Docker Image](https://img.shields.io/badge/Docker%20Image-15.3%20MB%20(scratch)-0f766e?style=flat-square)](#quick-start)
 
 [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Compatibility](#compatibility) · [Features](#features) · [Configuration](#configuration)
 
@@ -26,7 +26,7 @@
   <img alt="BitBlood vs qBittorrent 4.6.3 vs Transmission 4.0.5 Docker benchmarks" src="docs/benchmarks-dark.png" width="100%">
 </picture>
 
-*Also measured on the same host: **305.8 MiB/s (2.57 Gbps)** `/stream/:id/:file` HTTP Range playback (`1.58 ms` p50/chunk), **383.6 MiB/s** 128 MiB hybrid v1+v2 `.torrent` creation, and **5,278 req/s** Prometheus `/metrics` (`0` errors across all runs).*
+*Also measured on the same host: **311.6 MiB/s (2.61 Gbps)** `/stream/:id/:file` HTTP Range playback (`1.52 ms` p50/chunk), **380.8 MiB/s** 128 MiB hybrid v1+v2 `.torrent` creation, **6,213 req/s** `/transmission/events` (`304`), and **5,405 req/s** Prometheus `/metrics` (`0` errors across all runs). On 450-torrent loopback benchmarks: **1.56 GiB/s** end-to-end (**1.92 GiB/s** wire), **41.5 ms** boot, and **0.00%** idle CPU.*
 
 ---
 
@@ -142,7 +142,7 @@ flowchart LR
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood lint   # 132 unit, property & loopback E2E tests
+blood check && blood test && blood lint   # 140 unit, property & loopback E2E tests
 ```
 
 - **TLS note:** Blood `v0.0.27`'s C-FFI sandbox currently blocks linking `tls.openssl`; BitBlood stays FFI-free using `tls.Unaudited` + `std.sys.TlsRoots.Live` X.509 verification.
