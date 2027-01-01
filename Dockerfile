@@ -7,12 +7,12 @@
 #   docker build --target all .          -> all       (All-in-One: BloodVPN supervising BitBlood, ~20 MB)
 
 # ---------------------------------------------------------------------------
-# Stage 1: Shared Builder Toolchain (Ubuntu 24.04 + pinned Blood v0.0.27)
+# Stage 1: Shared Builder Toolchain (Ubuntu 24.04 + pinned Blood v0.0.29)
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS toolchain
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG BLOOD_VERSION=0.0.27
+ARG BLOOD_VERSION=0.0.29
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         busybox-static \

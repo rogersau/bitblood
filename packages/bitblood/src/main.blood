@@ -284,11 +284,12 @@ priv fn is_valid_piece_size(n: u64) -> bool {
 
 pub fn main() -> u8 {
     // Allow both http:// and https:// BitTorrent trackers while blocking SSRF to private IPs.
-    // TLS provider note (Blood 0.0.27):
+    // TLS provider note (Blood 0.0.29):
     //   - `tls.Unaudited` performs full X.509 certificate verification against `std.sys.TlsRoots.Live`
-    //     (provided by `std.sys.Host`); "Unaudited" denotes pure-Blood crypto not yet third-party audited.
-    //   - `tls.openssl.Live` cannot currently link on this Blood 0.0.27 toolchain because the C-FFI
-    //     sandbox rejects `tls_shim.c` including bundled LLVM-18 headers outside the package root.
+    //     (provided by `std.sys.Host`), keeps `bitblood` 100% FFI-free, and links on all toolchains.
+    //   - `tls.awslc.Live` (added in 0.0.28, replacing `tls.openssl.Live`) cannot currently link when
+    //     Blood uses its bundled LLVM-18 toolchain because the C-FFI header sandbox rejects
+    //     `tls_shim.c` including `~/.blood/llvm/.../clang/18/include/__stdarg___gnuc_va_list.h`.
     // Graceful SIGINT/SIGTERM shutdown flushing is handled inside `bitblood.daemon.run_daemon` via
     // `std.sys.Signals` (provided by `std.sys.Host`).
     provide { std.sys.Host } {
