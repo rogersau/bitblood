@@ -216,7 +216,7 @@ test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
             let post_opts = http.RequestOptions {
                 headers: [
                     ("Content-Type", "application/json"),
-                    ("X-Transmission-Session-Id", sid),
+                    ("X-Transmission-Session-Id", sid.clone()),
                 ],
             }
             let r_ok = http.Client.post(
@@ -226,6 +226,45 @@ test "Transmission JSON-RPC v17 Sonarr/Radarr lifecycle and Web UI" {
             )?
             assert r_ok.status == 200u16
             assert r_ok.text()?.contains("\"rpc-version\":17")
+
+            // Trailing-slash /transmission/rpc/ must also work (used by nzb360 & other clients).
+            let r409_slash = http.Client.get("http://127.0.0.1:${port}/transmission/rpc/")?
+            assert r409_slash.status == 409u16
+            assert (r409_slash.header("X-Transmission-Session-Id") ?? "") == expected_sid
+
+            let post_slash_opts = http.RequestOptions {
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("X-Transmission-Session-Id", sid),
+                ],
+            }
+            let r_slash_ok = http.Client.post(
+                "http://127.0.0.1:${port}/transmission/rpc/",
+                http.ClientBody.Text("{\"method\":\"session-get\",\"tag\":100}"),
+                post_slash_opts,
+            )?
+            assert r_slash_ok.status == 200u16
+            assert r_slash_ok.text()?.contains("\"rpc-version\":17")
+
+            // Extended Transmission v17 torrent-get fields required by strict clients (e.g. nzb360).
+            let post_tg_opts = http.RequestOptions {
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("X-Transmission-Session-Id", expected_sid),
+                ],
+            }
+            let r_tg = http.Client.post(
+                "http://127.0.0.1:${port}/transmission/rpc/",
+                http.ClientBody.Text("{\"method\":\"torrent-get\",\"arguments\":{\"fields\":[\"id\",\"comment\",\"creator\",\"dateCreated\",\"recheckProgress\",\"webseedsSendingToUs\",\"peersFrom\",\"startDate\",\"bandwidthPriority\",\"percentComplete\",\"corruptEver\",\"desiredAvailable\",\"file-count\"]}}"),
+                post_tg_opts,
+            )?
+            assert r_tg.status == 200u16
+            let tg_body = r_tg.text()?
+            assert tg_body.contains("\"comment\"")
+            assert tg_body.contains("\"creator\"")
+            assert tg_body.contains("\"recheckProgress\"")
+            assert tg_body.contains("\"peersFrom\"")
+            assert tg_body.contains("\"webseedsSendingToUs\"")
         }
     }
 }

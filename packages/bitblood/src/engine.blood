@@ -284,6 +284,7 @@ pub struct TorrentState {
     pub cache_rpc_all_rev: u64 = 0,
     pub cache_rpc_all_json: str = "",
     pub cache_rpc_mask: u64 = 0,
+    pub cache_rpc_mask_hi: u64 = 0,
     pub cache_rpc_mask_rev: u64 = 0,
     pub cache_rpc_mask_json: str = "",
     pub cache_events_rev: u64 = 0,
@@ -510,7 +511,7 @@ pub struct EngineState {
     pub torrent_prefs_loaded: bool = false,
     // Lazy bounded full-response caches invalidated strictly on `state_version` change.
     pub rpc_get_cache_ver: u64 = 0,
-    pub rpc_get_cache_entries: Vec<(u64, str)> = [],
+    pub rpc_get_cache_entries: Vec<(u64, u64, str)> = [],
     pub rpc_raw_cache_ver: u64 = 0,
     pub rpc_raw_cache_entries: Vec<(str, str)> = [],
     pub events_cache_ver: u64 = 0,

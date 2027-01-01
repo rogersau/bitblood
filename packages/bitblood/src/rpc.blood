@@ -15,6 +15,8 @@ pub const ROUTE_STREAM_GET: u32 = 12u32
 pub const ROUTE_STREAM_HEAD: u32 = 13u32
 pub const ROUTE_STREAM_ROOT_GET: u32 = 14u32
 pub const ROUTE_STREAM_ROOT_HEAD: u32 = 15u32
+pub const ROUTE_RPC_SLASH_POST: u32 = 16u32
+pub const ROUTE_RPC_SLASH_GET: u32 = 17u32
 pub const ROUTE_API_TORRENT_CREATE: u32 = 20u32
 pub const ROUTE_API_TORRENT_CREATE_ROOT: u32 = 21u32
 pub const ROUTE_API_SEARCH: u32 = 22u32
@@ -114,6 +116,7 @@ priv fn register_rpc_routes(
     let web_asset = "${base}web/*path"
     let events_path = "${base}events"
     let rpc_path = "${base}rpc"
+    let rpc_slash_path = "${base}rpc/"
     let stream_path = "${base}stream/{id}/{fileIndex}"
     let create_path = "${base}api/torrent/create"
     let search_path = "${base}api/search"
@@ -130,6 +133,8 @@ priv fn register_rpc_routes(
     b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
     b.add(http.Method.Post, rpc_path, ROUTE_RPC_POST)?
     b.add(http.Method.Get, rpc_path, ROUTE_RPC_GET)?
+    b.add(http.Method.Post, rpc_slash_path, ROUTE_RPC_SLASH_POST)?
+    b.add(http.Method.Get, rpc_slash_path, ROUTE_RPC_SLASH_GET)?
 
     // qBittorrent Web API v2 shim
     b.add(http.Method.Get, "/api/v2/*path", ROUTE_QBIT_GET)?
@@ -232,7 +237,7 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, st
         return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.1\"}")
             .with_header("Content-Type", "application/json")
     }
-    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
+    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST || rid == ROUTE_RPC_SLASH_GET || rid == ROUTE_RPC_SLASH_POST {
         return handle_transmission_rpc(engine, req)
     }
     if rid == ROUTE_EVENTS {
@@ -329,7 +334,7 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, st
         let rel = req.param(0) ?? ""
         return serve_web_home_file(cfg.web_home, rel)
     }
-    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST {
+    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST || rid == ROUTE_RPC_SLASH_GET || rid == ROUTE_RPC_SLASH_POST {
         return handle_transmission_rpc(engine, req)
     }
     http.Response.text(404u16, "Not Found")
@@ -414,7 +419,7 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, st
             }
             return resp
         }
-        if rid == ROUTE_RPC_POST {
+        if rid == ROUTE_RPC_POST || rid == ROUTE_RPC_SLASH_POST {
             let (resp, seq_before, maybe_mut) = handle_transmission_rpc_checked(engine, req)
             if maybe_mut {
                 let seq_after = std.sync.Shared.with_mutex(engine) { eng => eng.coord_wake_seq }
@@ -1976,11 +1981,41 @@ priv const TG_TRACKER_STATS: u64 = 1u64 << 50
 priv const TG_PEERS: u64 = 1u64 << 51
 priv const TG_ALL_MASK: u64 = (1u64 << 52) - 1u64
 
-priv fn compute_torrent_field_mask(fields_opt: Option<Vec<str>>) -> u64 {
+// Extended Transmission RPC v17 `torrent-get` fields (hi bitmask).
+priv const TG2_COMMENT: u64 = 1u64 << 0
+priv const TG2_CREATOR: u64 = 1u64 << 1
+priv const TG2_DATE_CREATED: u64 = 1u64 << 2
+priv const TG2_RECHECK_PROGRESS: u64 = 1u64 << 3
+priv const TG2_CORRUPT_EVER: u64 = 1u64 << 4
+priv const TG2_DESIRED_AVAIL: u64 = 1u64 << 5
+priv const TG2_BW_PRIORITY: u64 = 1u64 << 6
+priv const TG2_ETA_IDLE: u64 = 1u64 << 7
+priv const TG2_FILE_COUNT: u64 = 1u64 << 8
+priv const TG2_GROUP: u64 = 1u64 << 9
+priv const TG2_MAX_CONN_PEERS: u64 = 1u64 << 10
+priv const TG2_PEER_LIMIT: u64 = 1u64 << 11
+priv const TG2_PCT_COMPLETE: u64 = 1u64 << 12
+priv const TG2_PEERS_FROM: u64 = 1u64 << 13
+priv const TG2_PIECES: u64 = 1u64 << 14
+priv const TG2_PRIMARY_MIME: u64 = 1u64 << 15
+priv const TG2_SECS_DL: u64 = 1u64 << 16
+priv const TG2_SECS_SEED: u64 = 1u64 << 17
+priv const TG2_START_DATE: u64 = 1u64 << 18
+priv const TG2_EDIT_DATE: u64 = 1u64 << 19
+priv const TG2_TORRENT_FILE: u64 = 1u64 << 20
+priv const TG2_TRACKER_LIST: u64 = 1u64 << 21
+priv const TG2_WEBSEEDS: u64 = 1u64 << 22
+priv const TG2_WEBSEEDS_SEND: u64 = 1u64 << 23
+priv const TG2_MANUAL_ANNOUNCE: u64 = 1u64 << 24
+priv const TG2_AVAILABILITY: u64 = 1u64 << 25
+priv const TG2_ALL_MASK: u64 = (1u64 << 26) - 1u64
+
+priv fn compute_torrent_field_mask(fields_opt: Option<Vec<str>>) -> (u64, u64) {
     let .Some(fields) = fields_opt else {
-        return TG_ALL_MASK
+        return (TG_ALL_MASK, TG2_ALL_MASK)
     }
     let mask: u64 = 0
+    let mask2: u64 = 0
     for i in 0..fields.len() {
         let f = fields[i]
         if f == "id" { mask = mask | TG_ID }
@@ -2035,8 +2070,34 @@ priv fn compute_torrent_field_mask(fields_opt: Option<Vec<str>>) -> u64 {
         else if f == "trackers" { mask = mask | TG_TRACKERS }
         else if f == "trackerStats" { mask = mask | TG_TRACKER_STATS }
         else if f == "peers" { mask = mask | TG_PEERS }
+        else if f == "comment" { mask2 = mask2 | TG2_COMMENT }
+        else if f == "creator" { mask2 = mask2 | TG2_CREATOR }
+        else if f == "dateCreated" { mask2 = mask2 | TG2_DATE_CREATED }
+        else if f == "recheckProgress" { mask2 = mask2 | TG2_RECHECK_PROGRESS }
+        else if f == "corruptEver" { mask2 = mask2 | TG2_CORRUPT_EVER }
+        else if f == "desiredAvailable" { mask2 = mask2 | TG2_DESIRED_AVAIL }
+        else if f == "bandwidthPriority" { mask2 = mask2 | TG2_BW_PRIORITY }
+        else if f == "etaIdle" { mask2 = mask2 | TG2_ETA_IDLE }
+        else if f == "file-count" { mask2 = mask2 | TG2_FILE_COUNT }
+        else if f == "group" { mask2 = mask2 | TG2_GROUP }
+        else if f == "maxConnectedPeers" { mask2 = mask2 | TG2_MAX_CONN_PEERS }
+        else if f == "peer-limit" { mask2 = mask2 | TG2_PEER_LIMIT }
+        else if f == "percentComplete" { mask2 = mask2 | TG2_PCT_COMPLETE }
+        else if f == "peersFrom" { mask2 = mask2 | TG2_PEERS_FROM }
+        else if f == "pieces" { mask2 = mask2 | TG2_PIECES }
+        else if f == "primary-mime-type" { mask2 = mask2 | TG2_PRIMARY_MIME }
+        else if f == "secondsDownloading" { mask2 = mask2 | TG2_SECS_DL }
+        else if f == "secondsSeeding" { mask2 = mask2 | TG2_SECS_SEED }
+        else if f == "startDate" { mask2 = mask2 | TG2_START_DATE }
+        else if f == "editDate" { mask2 = mask2 | TG2_EDIT_DATE }
+        else if f == "torrentFile" { mask2 = mask2 | TG2_TORRENT_FILE }
+        else if f == "trackerList" { mask2 = mask2 | TG2_TRACKER_LIST }
+        else if f == "webseeds" { mask2 = mask2 | TG2_WEBSEEDS }
+        else if f == "webseedsSendingToUs" { mask2 = mask2 | TG2_WEBSEEDS_SEND }
+        else if f == "manualAnnounceTime" { mask2 = mask2 | TG2_MANUAL_ANNOUNCE }
+        else if f == "availability" { mask2 = mask2 | TG2_AVAILABILITY }
     }
-    mask
+    (mask, mask2)
 }
 
 priv fn handle_torrent_get(
@@ -2046,7 +2107,7 @@ priv fn handle_torrent_get(
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let ids = extract_ids(engine, args)
     let fields_opt = get_str_list(args, "fields")
-    let mask = compute_torrent_field_mask(fields_opt)
+    let (mask, mask2) = compute_torrent_field_mask(fields_opt)
     let need_prefs = (mask & (TG_HONORS_LIM | TG_DL_LIMIT | TG_DL_LIMITED | TG_UL_LIMIT | TG_UL_LIMITED)) != 0
 
     // Lazily load sidecar torrent_prefs.json ONCE into EngineState memory (zero disk I/O per RPC!).
@@ -2080,8 +2141,8 @@ priv fn handle_torrent_get(
         // 1. O(1) full-response byte cache hit for unfiltered `torrent-get` when `state_version` is unchanged!
         if ids.is_none() && eng.rpc_get_cache_ver == eng.state_version {
             for ci in 0..eng.rpc_get_cache_entries.len() {
-                if eng.rpc_get_cache_entries[ci].0 == mask {
-                    let cached = eng.rpc_get_cache_entries[ci].1
+                if eng.rpc_get_cache_entries[ci].0 == mask && eng.rpc_get_cache_entries[ci].1 == mask2 {
+                    let cached = eng.rpc_get_cache_entries[ci].2
                     if tag_opt is .Some(tag) {
                         let tagged = std.bytes.Bytes.with_capacity(cached.len() + 32)
                         let cbs: [u8] = cached
@@ -2127,7 +2188,7 @@ priv fn handle_torrent_get(
             let rev = eng.torrents[i].updated_rev
 
             // 2. Per-torrent versioned JSON fragment cache: unchanged torrents are pure memcpy!
-            if can_frag && mask == TG_ALL_MASK {
+            if can_frag && mask == TG_ALL_MASK && mask2 == TG2_ALL_MASK {
                 if eng.torrents[i].cache_rpc_all_rev == rev && !eng.torrents[i].cache_rpc_all_json.is_empty() {
                     out.push_str(eng.torrents[i].cache_rpc_all_json)
                     continue
@@ -2142,13 +2203,14 @@ priv fn handle_torrent_get(
                     TorrentRpcPrefs {}
                 }
                 frag.clear()
-                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut frag)
+                encode_torrent_direct(eng.torrents[i], prefs, mask, mask2, now_s, mut frag)
                 let s = frag.to_str() ?? "{}"
                 out.push_str(s)
                 eng.torrents[i].cache_rpc_all_json = s
                 eng.torrents[i].cache_rpc_all_rev = rev
             } else if can_frag {
                 if eng.torrents[i].cache_rpc_mask == mask
+                    && eng.torrents[i].cache_rpc_mask_hi == mask2
                     && eng.torrents[i].cache_rpc_mask_rev == rev
                     && !eng.torrents[i].cache_rpc_mask_json.is_empty()
                 {
@@ -2165,10 +2227,11 @@ priv fn handle_torrent_get(
                     TorrentRpcPrefs {}
                 }
                 frag.clear()
-                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut frag)
+                encode_torrent_direct(eng.torrents[i], prefs, mask, mask2, now_s, mut frag)
                 let s = frag.to_str() ?? "{}"
                 out.push_str(s)
                 eng.torrents[i].cache_rpc_mask = mask
+                eng.torrents[i].cache_rpc_mask_hi = mask2
                 eng.torrents[i].cache_rpc_mask_rev = rev
                 eng.torrents[i].cache_rpc_mask_json = s
             } else {
@@ -2181,7 +2244,7 @@ priv fn handle_torrent_get(
                 } else {
                     TorrentRpcPrefs {}
                 }
-                encode_torrent_direct(eng.torrents[i], prefs, mask, now_s, mut out)
+                encode_torrent_direct(eng.torrents[i], prefs, mask, mask2, now_s, mut out)
             }
         }
         out.push_str("]},\"result\":\"success\"}")
@@ -2192,7 +2255,7 @@ priv fn handle_torrent_get(
             if eng.rpc_get_cache_entries.len() >= 4 {
                 let _ = try eng.rpc_get_cache_entries.remove(0)
             }
-            eng.rpc_get_cache_entries.push((mask, untagged.clone()))
+            eng.rpc_get_cache_entries.push((mask, mask2, untagged.clone()))
         }
 
         if tag_opt is .Some(tag) {
@@ -2784,6 +2847,7 @@ priv fn encode_torrent_direct(
     t: bitblood.engine.TorrentState,
     p: TorrentRpcPrefs,
     mask: u64,
+    mask2: u64,
     now_s: i64,
     mut out: std.bytes.Bytes,
 ) {
@@ -2934,6 +2998,73 @@ priv fn encode_torrent_direct(
     if (mask & TG_PEERS) != 0 {
         push_field_key(mut out, mut first, "peers")
         push_peers_json_direct(t, now_s, mut out)
+    }
+
+    if mask2 != 0 {
+        if (mask2 & TG2_COMMENT) != 0 {
+            let comment = if t.meta is .Some(m) { m.comment ?? "" } else { "" }
+            push_field_str(mut out, mut first, "comment", comment)
+        }
+        if (mask2 & TG2_CREATOR) != 0 {
+            let creator = if t.meta is .Some(m) { m.created_by ?? "" } else { "" }
+            push_field_str(mut out, mut first, "creator", creator)
+        }
+        if (mask2 & TG2_DATE_CREATED) != 0 {
+            let dc: i64 = if t.meta is .Some(m) { m.creation_date ?? 0 } else { 0 }
+            push_field_i64(mut out, mut first, "dateCreated", dc)
+        }
+        if (mask2 & TG2_RECHECK_PROGRESS) != 0 {
+            push_field_key(mut out, mut first, "recheckProgress")
+            out.push_byte('0')
+        }
+        if (mask2 & TG2_CORRUPT_EVER) != 0 { push_field_u64(mut out, mut first, "corruptEver", 0) }
+        if (mask2 & TG2_DESIRED_AVAIL) != 0 { push_field_u64(mut out, mut first, "desiredAvailable", left) }
+        if (mask2 & TG2_BW_PRIORITY) != 0 { push_field_i64(mut out, mut first, "bandwidthPriority", 0) }
+        if (mask2 & TG2_ETA_IDLE) != 0 { push_field_i64(mut out, mut first, "etaIdle", -1) }
+        if (mask2 & TG2_FILE_COUNT) != 0 {
+            let fc: u64 = if t.meta is .Some(m) { m.files.len() } else { 0 }
+            push_field_u64(mut out, mut first, "file-count", fc)
+        }
+        if (mask2 & TG2_GROUP) != 0 { push_field_str(mut out, mut first, "group", "") }
+        if (mask2 & TG2_MAX_CONN_PEERS) != 0 { push_field_u64(mut out, mut first, "maxConnectedPeers", 60) }
+        if (mask2 & TG2_PEER_LIMIT) != 0 { push_field_u64(mut out, mut first, "peer-limit", 60) }
+        if (mask2 & TG2_PCT_COMPLETE) != 0 {
+            push_field_key(mut out, mut first, "percentComplete")
+            push_fast_f64(mut out, pct)
+        }
+        if (mask2 & TG2_PEERS_FROM) != 0 {
+            push_field_key(mut out, mut first, "peersFrom")
+            out.push_str("{\"fromCache\":0,\"fromDht\":0,\"fromIncoming\":0,\"fromLpd\":0,\"fromLtep\":0,\"fromPex\":0,\"fromTracker\":0}")
+        }
+        if (mask2 & TG2_PIECES) != 0 { push_field_str(mut out, mut first, "pieces", "") }
+        if (mask2 & TG2_PRIMARY_MIME) != 0 { push_field_str(mut out, mut first, "primary-mime-type", "application/octet-stream") }
+        if (mask2 & TG2_SECS_DL) != 0 { push_field_i64(mut out, mut first, "secondsDownloading", 0) }
+        if (mask2 & TG2_SECS_SEED) != 0 { push_field_i64(mut out, mut first, "secondsSeeding", 0) }
+        if (mask2 & TG2_START_DATE) != 0 { push_field_i64(mut out, mut first, "startDate", t.added_at) }
+        if (mask2 & TG2_EDIT_DATE) != 0 { push_field_i64(mut out, mut first, "editDate", t.added_at) }
+        if (mask2 & TG2_TORRENT_FILE) != 0 { push_field_str(mut out, mut first, "torrentFile", "") }
+        if (mask2 & TG2_TRACKER_LIST) != 0 {
+            let tl = std.bytes.Bytes.new()
+            for ti in 0..t.trackers.len() {
+                if ti > 0 { tl.push_byte('\n') }
+                tl.push_str(t.trackers[ti])
+            }
+            push_field_str(mut out, mut first, "trackerList", tl.to_str() ?? "")
+        }
+        if (mask2 & TG2_WEBSEEDS) != 0 {
+            push_field_key(mut out, mut first, "webseeds")
+            if t.meta is .Some(m) {
+                push_json_str_array(mut out, m.url_list)
+            } else {
+                out.push_str("[]")
+            }
+        }
+        if (mask2 & TG2_WEBSEEDS_SEND) != 0 { push_field_u64(mut out, mut first, "webseedsSendingToUs", 0) }
+        if (mask2 & TG2_MANUAL_ANNOUNCE) != 0 { push_field_i64(mut out, mut first, "manualAnnounceTime", 0) }
+        if (mask2 & TG2_AVAILABILITY) != 0 {
+            push_field_key(mut out, mut first, "availability")
+            out.push_str("[]")
+        }
     }
 
     out.push_byte('}')
