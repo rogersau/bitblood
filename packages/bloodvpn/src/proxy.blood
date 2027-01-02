@@ -3,23 +3,127 @@ namespace bloodvpn.proxy
 // Hardcore-optimized Pure-Blood concurrent SOCKS5 (RFC 1928/1929) and HTTP/HTTPS CONNECT proxies:
 //   - True epoll (`std.sys.Poll`) accept loop: 0.00% idle CPU, < 0.05 ms accept latency
 //   - Bounded on-demand worker spawning (zero idle worker threads -> ~1.7 MiB idle RAM, ~6 PIDs)
-//   - Pooled 256 KiB relay slabs (zero per-connection mmap/munmap page-fault churn, 2.5–3+ GiB/s)
-//   - Zero-copy single-buffer SOCKS5/HTTP handshake reads + constant-time auth (`ct_eq`)
-//   - Optional strict source-IP binding to the WireGuard tunnel interface (`wg0`)
+//   - Pooled 256 KiB relay slabs (zero per-connection mmap/munmap page-fault churn)
+//   - SSRF protection blocking loopback, private RFC1918, CGNAT, link-local, ULA, and wg0 self-IP
+//   - Bounded handshake (10s), connect (15s), and idle relay (300s) timeouts with prompt shutdown abort
 
 pub const RELAY_BUF_SIZE: u64 = 262144
 pub const MAX_POOL_SLABS: u64 = 16
 pub const MAX_CONCURRENT_CONNS: u64 = 128
 pub const CONNECT_TIMEOUT_SECS: i64 = 15
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 10000000000
+pub const RELAY_IDLE_TIMEOUT_NS: u64 = 300000000000
 
 pub struct ProxyAuthConfig {
     pub username: str = "",
-    pub password: str = "",
+    pub password: std.Redacted<str> = std.Redacted.new(""),
     pub bind_ipv4: Option<[u8; 4]> = .None,
+    pub allow_private_targets: bool = false,
 }
 
-pub fn ProxyAuthConfig.is_auth_required(cfg: ProxyAuthConfig) -> bool {
-    !cfg.username.is_empty() || !cfg.password.is_empty()
+pub fn ProxyAuthConfig.is_auth_required(config: ProxyAuthConfig) -> bool {
+    !config.username.is_empty() || !config.password.expose().is_empty()
+}
+
+priv fn is_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Returns true if an IPv4 address is loopback, unspecified, link-local, RFC1918 private,
+/// CGNAT (100.64/10), multicast/reserved, or matches the container's own `wg0` IP (`bind_ipv4`).
+pub fn is_blocked_ssrf_v4(octs: [u8; 4], bind_ipv4: Option<[u8; 4]>) -> bool {
+    let a = octs[0]
+    let b = octs[1]
+    if a == 0u8 || a == 10u8 || a == 127u8 || a >= 224u8 {
+        return true
+    }
+    if a == 100u8 && (b & 0xC0u8) == 64u8 {
+        return true
+    }
+    if a == 169u8 && b == 254u8 {
+        return true
+    }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 {
+        return true
+    }
+    if a == 192u8 && b == 168u8 {
+        return true
+    }
+    if bind_ipv4 is .Some(bip) {
+        if octs[0] == bip[0] && octs[1] == bip[1] && octs[2] == bip[2] && octs[3] == bip[3] {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if an IPv6 address is unspecified (`::`), loopback (`::1`), link-local (`fe80::/10`),
+/// ULA (`fc00::/7`), multicast (`ff00::/8`), or an IPv4-mapped/compatible/NAT64 blocked IPv4 address.
+pub fn is_blocked_ssrf_v6(octs: [u8; 16], bind_ipv4: Option<[u8; 4]>) -> bool {
+    let all_zero_12 = for i in 0..12 {
+        if octs[i] != 0u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero_12 {
+        // :: (unspecified), ::1 (loopback), or ::a.b.c.d (IPv4-compatible)
+        let tail_zero = octs[12] == 0u8 && octs[13] == 0u8 && octs[14] == 0u8 && octs[15] == 0u8
+        let is_loopback = octs[12] == 0u8 && octs[13] == 0u8 && octs[14] == 0u8 && octs[15] == 1u8
+        if tail_zero || is_loopback {
+            return true
+        }
+        return is_blocked_ssrf_v4([octs[12], octs[13], octs[14], octs[15]], bind_ipv4)
+    }
+
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    let all_zero_10 = for i in 0..10 {
+        if octs[i] != 0u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero_10 && octs[10] == 0xFFu8 && octs[11] == 0xFFu8 {
+        return is_blocked_ssrf_v4([octs[12], octs[13], octs[14], octs[15]], bind_ipv4)
+    }
+
+    // NAT64 well-known prefix 64:ff9b::/96
+    if octs[0] == 0u8 && octs[1] == 0x64u8 && octs[2] == 0xFFu8 && octs[3] == 0x9Bu8 {
+        let mid_zero = for i in 4..12 {
+            if octs[i] != 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if mid_zero {
+            return is_blocked_ssrf_v4([octs[12], octs[13], octs[14], octs[15]], bind_ipv4)
+        }
+    }
+
+    // fe80::/10 link-local
+    if octs[0] == 0xFEu8 && (octs[1] & 0xC0u8) == 0x80u8 {
+        return true
+    }
+    // fc00::/7 ULA
+    if (octs[0] & 0xFEu8) == 0xFCu8 {
+        return true
+    }
+    // ff00::/8 multicast
+    if octs[0] == 0xFFu8 {
+        return true
+    }
+    false
+}
+
+/// Returns true if an `IpAddr` is disallowed as a proxy target under SSRF policy.
+pub fn is_blocked_ssrf_ip(ip: std.sys.IpAddr, bind_ipv4: Option<[u8; 4]>) -> bool {
+    match ip {
+        std.sys.IpAddr.V4(v4) => is_blocked_ssrf_v4(v4.octets(), bind_ipv4),
+        std.sys.IpAddr.V6(v6) => is_blocked_ssrf_v6(v6.octets(), bind_ipv4),
+    }
 }
 
 /// Acquire a reusable 256 KiB relay buffer from the pool, or allocate one on demand.
@@ -55,51 +159,80 @@ priv fn release_relay_buf(
     }
 }
 
-/// Dial an upstream TCP target, optionally binding the outbound socket strictly to `bind_ipv4`
-/// (fail-closed VPN source-IP binding so proxy traffic cannot leak outside `wg0`).
+/// Dial an upstream TCP target with strict SSRF protection enforced.
 pub fn dial_upstream(
     host: str,
     port: u16,
     bind_ipv4: Option<[u8; 4]>,
 ) -> Result<std.os.Fd, str>
-needs { std.sys.Net, std.sys.Dns } {
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
+    dial_upstream_with_policy(host, port, bind_ipv4, false)
+}
+
+priv fn dial_upstream_with_policy(
+    host: str,
+    port: u16,
+    bind_ipv4: Option<[u8; 4]>,
+    allow_private_targets: bool,
+) -> Result<std.os.Fd, str>
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
+    if port == 0u16 {
+        return .Err("invalid target port 0")
+    }
     let target_addr: std.sys.SocketAddr = if bloodvpn_proto.wg_conf.parse_ipv4_literal(host) is .Some(octs) {
+        if !allow_private_targets && is_blocked_ssrf_v4(octs, bind_ipv4) {
+            return .Err("SSRF blocked target IP '${host}'")
+        }
         std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), port)
+    } else if (try std.sys.Ipv6Addr.parse(host)).ok() is .Some(ip6) {
+        if !allow_private_targets && is_blocked_ssrf_v6(ip6.octets(), bind_ipv4) {
+            return .Err("SSRF blocked target IPv6 '${host}'")
+        }
+        if bind_ipv4.is_some() {
+            return .Err("cannot bind IPv4 VPN source for IPv6 target '${host}'")
+        }
+        std.sys.SocketAddr.V6 { ip: ip6, port, scope_id: 0u32 }
     } else {
         let addrs_res = try std.sys.Dns.resolve(host)
         let addrs = match addrs_res {
             .Ok(a) => a,
             .Err(err) => return .Err("DNS failed for '${host}': ${err}"),
         }
-        let chosen: Option<std.sys.SocketAddr> = .None
+        let chosen_v4: Option<std.sys.SocketAddr> = .None
+        let chosen_v6: Option<std.sys.SocketAddr> = .None
         for i in 0..addrs.len() {
-            if bloodvpn_proto.wg_conf.parse_ipv4_literal(addrs[i]) is .Some(octs) {
-                chosen = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), port))
-                break
+            let parsed_ip = match try std.sys.IpAddr.parse(addrs[i]) {
+                .Ok(ip) => ip,
+                .Err(_) => continue,
+            }
+            if !allow_private_targets && is_blocked_ssrf_ip(parsed_ip, bind_ipv4) {
+                return .Err("SSRF blocked resolved IP '${addrs[i]}' for '${host}'")
+            }
+            match parsed_ip {
+                std.sys.IpAddr.V4(v4) => {
+                    if chosen_v4.is_none() {
+                        chosen_v4 = .Some(std.sys.SocketAddr.v4(v4, port))
+                    }
+                },
+                std.sys.IpAddr.V6(v6) => {
+                    if chosen_v6.is_none() {
+                        chosen_v6 = .Some(std.sys.SocketAddr.V6 { ip: v6, port, scope_id: 0u32 })
+                    }
+                },
             }
         }
-        if chosen.is_none() && bind_ipv4.is_none() && addrs.len() > 0 {
-            if (try std.sys.IpAddr.parse(addrs[0])).ok() is .Some(ip_parsed) {
-                match ip_parsed {
-                    std.sys.IpAddr.V6(ip6) => {
-                        chosen = .Some(std.sys.SocketAddr.V6 { ip: ip6, port, scope_id: 0u32 })
-                    },
-                    std.sys.IpAddr.V4(ip4) => {
-                        chosen = .Some(std.sys.SocketAddr.v4(ip4, port))
-                    },
-                }
-            }
-        }
-        match chosen {
-            .Some(sa) => sa,
-            .None => return .Err("no usable address resolved for '${host}'"),
+        if chosen_v4 is .Some(sa4) {
+            sa4
+        } else if bind_ipv4.is_none() && chosen_v6 is .Some(sa6) {
+            sa6
+        } else {
+            return .Err("no usable address resolved for '${host}'")
         }
     }
 
     if bind_ipv4 is .Some(bip) {
-        let fd_res = try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)
-        let fd = match fd_res {
-            .Ok(f) => f,
+        let fd = match try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream) {
+            .Ok(f) => move f,
             .Err(err) => return .Err("socket() failed: ${err}"),
         }
         let local_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bip), 0u16)
@@ -107,9 +240,79 @@ needs { std.sys.Net, std.sys.Dns } {
             std.sys.Net.close_quiet(move fd)
             return .Err("bind to VPN IP failed: ${err}")
         }
-        if (try std.sys.Net.connect_fd(fd, target_addr)) is .Err(err) {
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
             std.sys.Net.close_quiet(move fd)
-            return .Err("connect to ${host}:${port} failed: ${err}")
+            return .Err("set_nonblocking failed: ${err}")
+        }
+        let conn_res = try std.sys.Net.connect_fd(fd, target_addr)
+        match conn_res {
+            .Ok(()) => {
+                if (try std.sys.Net.connect_finish(fd)) is .Err(err) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("connect to ${host}:${port} failed: ${err}")
+                }
+            },
+            .Err(err) => {
+                let in_progress = match err.kind {
+                    std.sys.IoKind.WouldBlock => true,
+                    std.sys.IoKind.Other { code } => code == std.os.EINPROGRESS,
+                    _ => false,
+                }
+                if !in_progress {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("connect to ${host}:${port} failed: ${err}")
+                }
+                let poller = match try std.sys.Poll.open() {
+                    .Ok(p) => move p,
+                    .Err(perr) => {
+                        std.sys.Net.close_quiet(move fd)
+                        return .Err("poll open failed: ${perr}")
+                    },
+                }
+                let w_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+                if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, w_interest)) is .Err(rerr) {
+                    match try std.sys.Poll.close(mut poller) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("poll register failed: ${rerr}")
+                }
+                let deadline_ns = std.sys.Clock.now() + (CONNECT_TIMEOUT_SECS.to_u64() * 1000000000)
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+                let ready = false
+                while std.sys.Clock.now() < deadline_ns {
+                    let rem_ns = deadline_ns - std.sys.Clock.now()
+                    events.clear()
+                    match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+                        .Ok(_) => {
+                            if events.len() > 0 {
+                                ready = true
+                                break
+                            }
+                        },
+                        .Err(_) => {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                        },
+                    }
+                }
+                match try std.sys.Poll.close(mut poller) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                if !ready {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("connect to ${host}:${port} timed out after ${CONNECT_TIMEOUT_SECS}s")
+                }
+                if (try std.sys.Net.connect_finish(fd)) is .Err(ferr) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("connect to ${host}:${port} failed: ${ferr}")
+                }
+            },
+        }
+        if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(err) {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("restore blocking mode failed: ${err}")
         }
         return .Ok(move fd)
     }
@@ -121,14 +324,113 @@ needs { std.sys.Net, std.sys.Dns } {
     }
 }
 
-/// Full-duplex concurrent relay using pooled 256 KiB slabs, returning `(tx_bytes, rx_bytes)`.
+/// Wait for `fd` to become readable up to `deadline_ns` (aborting promptly when `stop` is set),
+/// then perform a single `recv_upto` into `buf`. Returns `0` on EOF, timeout, stop, or error.
+priv fn recv_with_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u64
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !is_stop_set(stop) {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return 0
+        }
+        let rem = deadline_ns - now
+        let slice_ns = if rem > 500000000 { 500000000 } else { rem }
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(slice_ns)) {
+            .Ok(_) => {
+                if events.len() > 0 {
+                    match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+                        .Ok(n) => return n,
+                        .Err(_) => return 0,
+                    }
+                }
+            },
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+            },
+        }
+    }
+    0
+}
+
+priv fn pump_one_direction(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    pool: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u64
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => return 0,
+    }
+    defer {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, src_fd.borrow(), std.sys.Token { raw: 1 }, r_interest)) is .Err(_) {
+        return 0
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let buf = acquire_relay_buf(pool)
+    let count: u64 = 0
+    let last_activity_ns = std.sys.Clock.now()
+
+    while !is_stop_set(stop) {
+        let now = std.sys.Clock.now()
+        if now >= last_activity_ns + RELAY_IDLE_TIMEOUT_NS {
+            break
+        }
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(500000000)) {
+            .Ok(_) => {
+                if events.len() == 0 {
+                    continue
+                }
+                buf.clear()
+                let n = match try std.sys.Net.recv_upto(src_fd, mut buf, RELAY_BUF_SIZE) {
+                    .Ok(k) => k,
+                    .Err(_) => break,
+                }
+                if n == 0 { break }
+                if (try std.sys.Net.send(dst_fd, buf.view_of())) is .Err(_) { break }
+                count += n
+                last_activity_ns = std.sys.Clock.now()
+            },
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+            },
+        }
+    }
+    match try std.sys.Net.shutdown_write(dst_fd) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    release_relay_buf(pool, move buf)
+    count
+}
+
+/// Full-duplex concurrent relay using pooled 256 KiB slabs with idle timeout and prompt shutdown abort.
 pub fn relay_bidirectional(
     client_fd: std.os.Fd,
     upstream_fd: std.os.Fd,
     initial_upstream_bytes: [u8],
     pool: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> (u64, u64)
-needs { std.sys.Net, std.tasks.Tasks } {
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let tx_total: u64 = 0
     if initial_upstream_bytes.len > 0 {
         if (try std.sys.Net.send(upstream_fd, initial_upstream_bytes)) is .Ok(_) {
@@ -140,41 +442,15 @@ needs { std.sys.Net, std.tasks.Tasks } {
 
     let rx_total: u64 = 0
     scope {
-        // Upstream -> Client pump (borrows pooled 256 KiB slab)
         let u2c = fork {
             let p_ref = pool.share()
             defer std.sync.Shared.release_mutex(move p_ref)
-            let buf = acquire_relay_buf(p_ref)
-            let count: u64 = 0
-            while true {
-                buf.clear()
-                let n = match try std.sys.Net.recv_upto(upstream_fd, mut buf, RELAY_BUF_SIZE) {
-                    .Ok(k) => k,
-                    .Err(_) => break,
-                }
-                if n == 0 { break }
-                if (try std.sys.Net.send(client_fd, buf.view_of())) is .Err(_) { break }
-                count += n
-            }
-            let _ = try std.sys.Net.shutdown_write(client_fd)
-            release_relay_buf(p_ref, move buf)
-            count
+            let s_ref = stop.share()
+            defer std.sync.Shared.release_atomic(move s_ref)
+            pump_one_direction(upstream_fd, client_fd, p_ref, s_ref)
         }
 
-        // Client -> Upstream pump on current task
-        let cbuf = acquire_relay_buf(pool)
-        while true {
-            cbuf.clear()
-            let n = match try std.sys.Net.recv_upto(client_fd, mut cbuf, RELAY_BUF_SIZE) {
-                .Ok(k) => k,
-                .Err(_) => break,
-            }
-            if n == 0 { break }
-            if (try std.sys.Net.send(upstream_fd, cbuf.view_of())) is .Err(_) { break }
-            tx_total += n
-        }
-        let _ = try std.sys.Net.shutdown_write(upstream_fd)
-        release_relay_buf(pool, move cbuf)
+        tx_total += pump_one_direction(client_fd, upstream_fd, pool, stop)
 
         rx_total = match u2c.join() {
             .Ok(v) => v,
@@ -184,24 +460,14 @@ needs { std.sys.Net, std.tasks.Tasks } {
     (tx_total, rx_total)
 }
 
-/// Shift unparsed trailing bytes to the front of `buf` without allocating when empty.
-priv fn consume_prefix(mut buf: std.bytes.Bytes, consumed: u64) {
-    if consumed >= buf.len() {
-        buf.clear()
-    } else if consumed > 0 {
-        let rem = buf.view_range(consumed, buf.len()).to_vec()
-        buf.clear()
-        buf.push_bytes(rem.view_of())
-    }
-}
-
-/// Handle a single SOCKS5 client connection (RFC 1928 + RFC 1929) with single-buffer reads.
+/// Handle a single SOCKS5 client connection (RFC 1928 + RFC 1929) with handshake timeout & SSRF guard.
 pub fn handle_socks5_conn(
     move client_fd: std.os.Fd,
     auth: ProxyAuthConfig,
     state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
     pool: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>,
-) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move client_fd)
     std.sync.Shared.with_mutex(state) { mut st =>
         st.active_socks5_conns += 1
@@ -211,27 +477,42 @@ pub fn handle_socks5_conn(
         if st.active_socks5_conns > 0 { st.active_socks5_conns -= 1 }
     }
 
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => return,
+    }
+    defer {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1 }, r_interest)) is .Err(_) {
+        return
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let deadline_ns = std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS
+
     let buf = std.bytes.Bytes.with_capacity(512)
-    // 1. Read greeting directly into `buf` (zero extra temp buffer allocations)
+    // 1. Read greeting directly into `buf` with bounded timeout.
     let methods: Vec<u8> = []
     let greeting_done = false
-    while !greeting_done && buf.len() < 512 {
-        let n = match try std.sys.Net.recv_upto(client_fd, mut buf, 512 - buf.len()) {
-            .Ok(k) => k,
-            .Err(_) => return,
-        }
-        if n == 0 { return }
+    while !greeting_done {
         match try bloodvpn_proto.socks5.parse_greeting(buf.view_of()) {
             .Ok(.Some((m, consumed))) => {
                 methods = move m
-                consume_prefix(mut buf, consumed)
+                buf.consume(consumed)
                 greeting_done = true
             },
-            .Ok(.None) => (),
+            .Ok(.None) => {
+                if buf.len() >= 512 { return }
+                let n = recv_with_deadline(client_fd, mut poller, mut events, mut buf, 512 - buf.len(), deadline_ns, stop)
+                if n == 0 { return }
+            },
             .Err(_) => return,
         }
     }
-    if !greeting_done { return }
 
     let require_auth = auth.is_auth_required()
     let chosen = bloodvpn_proto.socks5.select_auth_method(methods.view_of(), require_auth)
@@ -239,55 +520,53 @@ pub fn handle_socks5_conn(
     if (try std.sys.Net.send(client_fd, sel)) is .Err(_) { return }
     if chosen == bloodvpn_proto.socks5.AUTH_NO_ACCEPTABLE { return }
 
-    // 2. Optional RFC 1929 username/password subnegotiation
+    // 2. Optional RFC 1929 username/password subnegotiation (raw byte constant-time comparison).
     if chosen == bloodvpn_proto.socks5.AUTH_USERPASS {
         let authed = false
-        while !authed && buf.len() < 1024 {
+        while !authed {
             match try bloodvpn_proto.socks5.parse_userpass_auth(buf.view_of()) {
                 .Ok(.Some(creds)) => {
+                    let consumed = creds.consumed
                     let ok = bloodvpn_proto.socks5.verify_credentials_ct(
-                        creds.username,
-                        creds.password,
+                        creds,
                         auth.username,
-                        auth.password,
+                        auth.password.expose(),
                     )
                     let arep = bloodvpn_proto.socks5.encode_auth_reply(ok)
-                    let _ = try std.sys.Net.send(client_fd, arep)
+                    if (try std.sys.Net.send(client_fd, arep)) is .Err(_) { return }
                     if !ok { return }
-                    consume_prefix(mut buf, creds.consumed)
+                    buf.consume(consumed)
                     authed = true
                 },
                 .Ok(.None) => {
-                    let n = match try std.sys.Net.recv_upto(client_fd, mut buf, 1024 - buf.len()) {
-                        .Ok(k) => k,
-                        .Err(_) => return,
-                    }
+                    if buf.len() >= 1024 { return }
+                    let n = recv_with_deadline(client_fd, mut poller, mut events, mut buf, 1024 - buf.len(), deadline_ns, stop)
                     if n == 0 { return }
                 },
                 .Err(_) => return,
             }
         }
-        if !authed { return }
     }
 
-    // 3. Parse CONNECT request
+    // 3. Parse CONNECT request (parses newly received bytes even when buf.len() reaches 1024).
     let req_opt: Option<bloodvpn_proto.socks5.Socks5Request> = .None
-    while req_opt.is_none() && buf.len() < 1024 {
+    while req_opt.is_none() {
         match try bloodvpn_proto.socks5.parse_request(buf.view_of()) {
             .Ok(.Some(r)) => {
-                consume_prefix(mut buf, r.consumed)
+                buf.consume(r.consumed)
                 req_opt = .Some(move r)
             },
             .Ok(.None) => {
-                let n = match try std.sys.Net.recv_upto(client_fd, mut buf, 1024 - buf.len()) {
-                    .Ok(k) => k,
-                    .Err(_) => return,
-                }
+                if buf.len() >= 1024 { return }
+                let n = recv_with_deadline(client_fd, mut poller, mut events, mut buf, 1024 - buf.len(), deadline_ns, stop)
                 if n == 0 { return }
             },
             .Err(_) => {
                 let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_ATYP_NOT_SUPPORTED, [0u8; 4], 0u16)
-                let _ = try std.sys.Net.send(client_fd, rep)
+                match try std.sys.Net.send(client_fd, rep) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
                 return
             },
         }
@@ -295,7 +574,10 @@ pub fn handle_socks5_conn(
     let .Some(req) = req_opt else { return }
     if req.cmd != bloodvpn_proto.socks5.CMD_CONNECT {
         let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_CMD_NOT_SUPPORTED, [0u8; 4], 0u16)
-        let _ = try std.sys.Net.send(client_fd, rep)
+        match try std.sys.Net.send(client_fd, rep) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
         return
     }
 
@@ -310,13 +592,25 @@ pub fn handle_socks5_conn(
         },
     }
 
-    // 4. Dial upstream (optionally bound to VPN interface IP)
-    let up_res = dial_upstream(dst_host, dst_port, auth.bind_ipv4)
+    // 4. Dial upstream (with SSRF guard & optional VPN source-IP binding).
+    let up_res = if auth.allow_private_targets {
+        dial_upstream_with_policy(dst_host, dst_port, auth.bind_ipv4, true)
+    } else {
+        dial_upstream(dst_host, dst_port, auth.bind_ipv4)
+    }
     let upstream_fd = match up_res {
         .Ok(fd) => move fd,
-        .Err(_) => {
-            let rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_HOST_UNREACHABLE, [0u8; 4], 0u16)
-            let _ = try std.sys.Net.send(client_fd, rep)
+        .Err(err) => {
+            let rep_code = if err.starts_with("SSRF blocked") {
+                bloodvpn_proto.socks5.REP_NOT_ALLOWED
+            } else {
+                bloodvpn_proto.socks5.REP_HOST_UNREACHABLE
+            }
+            let rep = bloodvpn_proto.socks5.encode_reply_v4(rep_code, [0u8; 4], 0u16)
+            match try std.sys.Net.send(client_fd, rep) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
             return
         },
     }
@@ -325,21 +619,22 @@ pub fn handle_socks5_conn(
     let ok_rep = bloodvpn_proto.socks5.encode_reply_v4(bloodvpn_proto.socks5.REP_SUCCEEDED, [0u8; 4], 0u16)
     if (try std.sys.Net.send(client_fd, ok_rep)) is .Err(_) { return }
 
-    // 5. Bidirectional streaming relay with pooled 256 KiB slabs
-    let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, buf.view_of(), pool)
+    // 5. Bidirectional streaming relay with pooled 256 KiB slabs.
+    let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, buf.view_of(), pool, stop)
     std.sync.Shared.with_mutex(state) { mut st =>
         st.proxy_tx_bytes += tx
         st.proxy_rx_bytes += rx
     }
 }
 
-/// Handle a single HTTP/HTTPS `CONNECT` proxy connection with single-buffer reads.
+/// Handle a single HTTP/HTTPS `CONNECT` proxy connection with handshake timeout & SSRF guard.
 pub fn handle_http_proxy_conn(
     move client_fd: std.os.Fd,
     auth: ProxyAuthConfig,
     state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
     pool: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>,
-) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move client_fd)
     std.sync.Shared.with_mutex(state) { mut st =>
         st.active_http_conns += 1
@@ -349,6 +644,23 @@ pub fn handle_http_proxy_conn(
         if st.active_http_conns > 0 { st.active_http_conns -= 1 }
     }
 
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => return,
+    }
+    defer {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1 }, r_interest)) is .Err(_) {
+        return
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let deadline_ns = std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS
+
     let buf = std.bytes.Bytes.with_capacity(2048)
     let parsed_opt: Option<bloodvpn_proto.http_proxy.ParsedProxyRequest> = .None
     while parsed_opt.is_none() {
@@ -357,10 +669,7 @@ pub fn handle_http_proxy_conn(
         } else {
             1
         }
-        let n = match try std.sys.Net.recv_upto(client_fd, mut buf, cap_rem) {
-            .Ok(k) => k,
-            .Err(_) => return,
-        }
+        let n = recv_with_deadline(client_fd, mut poller, mut events, mut buf, cap_rem, deadline_ns, stop)
         if n == 0 { return }
         match try bloodvpn_proto.http_proxy.parse_proxy_request(buf.view_of()) {
             .Ok(.Some(req)) => {
@@ -369,7 +678,10 @@ pub fn handle_http_proxy_conn(
             .Ok(.None) => (),
             .Err(_) => {
                 let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_BAD_REQUEST)
-                let _ = try std.sys.Net.send(client_fd, r.view_of())
+                match try std.sys.Net.send(client_fd, r.view_of()) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
                 return
             },
         }
@@ -377,19 +689,29 @@ pub fn handle_http_proxy_conn(
     let .Some(req) = parsed_opt else { return }
 
     if auth.is_auth_required() {
-        if !bloodvpn_proto.http_proxy.verify_proxy_basic_auth(req.proxy_auth, auth.username, auth.password) {
+        if !bloodvpn_proto.http_proxy.verify_proxy_basic_auth(req.proxy_auth, auth.username, auth.password.expose()) {
             let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_PROXY_AUTH_REQUIRED)
-            let _ = try std.sys.Net.send(client_fd, r.view_of())
+            match try std.sys.Net.send(client_fd, r.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
             return
         }
     }
 
-    let up_res = dial_upstream(req.host, req.port, auth.bind_ipv4)
+    let up_res = if auth.allow_private_targets {
+        dial_upstream_with_policy(req.host, req.port, auth.bind_ipv4, true)
+    } else {
+        dial_upstream(req.host, req.port, auth.bind_ipv4)
+    }
     let upstream_fd = match up_res {
         .Ok(fd) => move fd,
         .Err(_) => {
             let r = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_BAD_GATEWAY)
-            let _ = try std.sys.Net.send(client_fd, r.view_of())
+            match try std.sys.Net.send(client_fd, r.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
             return
         },
     }
@@ -405,7 +727,7 @@ pub fn handle_http_proxy_conn(
         bloodvpn_proto.http_proxy.ProxyMode.Connect => {
             let ok = std.bytes.of_str(bloodvpn_proto.http_proxy.RESP_CONNECT_OK)
             if (try std.sys.Net.send(client_fd, ok.view_of())) is .Err(_) { return }
-            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, trailing.view_of(), pool)
+            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, trailing.view_of(), pool, stop)
             std.sync.Shared.with_mutex(state) { mut st =>
                 st.proxy_tx_bytes += tx
                 st.proxy_rx_bytes += rx
@@ -416,7 +738,7 @@ pub fn handle_http_proxy_conn(
             for i in 0..trailing.len() {
                 init_req.push(trailing[i])
             }
-            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, init_req.view_of(), pool)
+            let (tx, rx) = relay_bidirectional(client_fd, upstream_fd, init_req.view_of(), pool, stop)
             std.sync.Shared.with_mutex(state) { mut st =>
                 st.proxy_tx_bytes += tx
                 st.proxy_rx_bytes += rx
@@ -435,10 +757,7 @@ pub fn bind_proxy_listener(port: u16) -> Result<std.os.Fd, str> needs { std.sys.
     }
 }
 
-/// True epoll-driven (`std.sys.Poll`) accept loop with bounded on-demand worker spawning:
-///   - Zero idle worker threads (low RAM & minimal PIDs)
-///   - Zero 5ms polling wakeups (0.00% idle CPU, < 0.05 ms accept latency)
-///   - Shared 256 KiB relay buffer slab pool across all connections
+/// True epoll-driven (`std.sys.Poll`) accept loop with bounded on-demand worker spawning.
 pub fn serve_proxy_loop(
     move listener: std.os.Fd,
     is_socks5: bool,
@@ -447,7 +766,10 @@ pub fn serve_proxy_loop(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
-    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    match try std.sys.Net.set_nonblocking(listener, true) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
 
     let poller_opt: Option<std.sys.Poller> = try {
         let p = std.sys.Poll.open()?
@@ -455,15 +777,18 @@ pub fn serve_proxy_loop(
         std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, interest)?
         .Some(move p)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } => .None,
     }
     defer {
         if move poller_opt is .Some(p) {
-            try { std.sys.Poll.close(mut p)? } catch { _ => () }
+            match try std.sys.Poll.close(mut p) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
         }
     }
 
-    let handoff_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    let handoff_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MAX_CONCURRENT_CONNS)
     defer std.sync.Channel.close_drain(move handoff_ch) { move fd =>
         std.sys.Net.close_quiet(move fd)
     }
@@ -479,7 +804,7 @@ pub fn serve_proxy_loop(
     scope {
         let live_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
 
-        while !(std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }) {
+        while !is_stop_set(stop) {
             // Reap finished connection tasks so `live_tasks` stays compact.
             let ri: u64 = 0
             while ri < live_tasks.len() {
@@ -495,57 +820,71 @@ pub fn serve_proxy_loop(
             // Block in epoll until a client connects (up to 500 ms so shutdown stays snappy).
             if std.mem.replace(mut poller_opt, Option.None) is .Some(p) {
                 events.clear()
-                let _ = try std.sys.Poll.wait(mut p, mut events, .Some(500000000))
+                let wait_failed = match try std.sys.Poll.wait(mut p, mut events, .Some(500000000)) {
+                    .Ok(_) => false,
+                    .Err(_) => true,
+                }
                 let old_none = std.mem.replace(mut poller_opt, Option.Some(move p))
                 if move old_none is .Some(op) {
-                    try { std.sys.Poll.close(mut op)? } catch { _ => () }
+                    match try std.sys.Poll.close(mut op) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                }
+                if wait_failed {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
                 }
             } else {
                 std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
             }
 
-            if (std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }) {
+            if is_stop_set(stop) {
                 break
             }
 
-            // Drain all queued incoming connections in one epoll wakeup!
+            // Drain all queued incoming connections in one epoll wakeup.
             while true {
                 match try std.sys.Net.accept_nonblocking(listener) {
                     .Ok(conn_fd) => {
-                        let cur = std.sync.Shared.with(inflight) { a => a.load(std.sync.Ordering.Relaxed) }
+                        let cur = std.sync.Shared.with(inflight) { a => a.load(std.sync.Ordering.Acquire) }
                         if cur >= MAX_CONCURRENT_CONNS {
                             std.sys.Net.close_quiet(move conn_fd)
                             continue
                         }
-                        let _ = try std.sys.Net.set_nonblocking(conn_fd, false)
+                        if (try std.sys.Net.set_nonblocking(conn_fd, false)) is .Err(_) {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            continue
+                        }
                         match handoff_ch.try_send(move conn_fd) {
                             .Ok(()) => {
-                                let _ = std.sync.Shared.with(inflight) { a => a.fetch_add(1, std.sync.Ordering.Relaxed) }
+                                let _ = std.sync.Shared.with(inflight) { a => a.fetch_add(1, std.sync.Ordering.AcqRel) }
                                 let t = fork {
                                     let st_ref = state.share()
                                     defer std.sync.Shared.release_mutex(move st_ref)
                                     let pool_ref = relay_pool.share()
                                     defer std.sync.Shared.release_mutex(move pool_ref)
+                                    let stop_ref = stop.share()
+                                    defer std.sync.Shared.release_atomic(move stop_ref)
                                     let inf_ref = inflight.share()
                                     defer {
-                                        let _ = std.sync.Shared.with(inf_ref) { a => a.fetch_sub(1, std.sync.Ordering.Relaxed) }
+                                        let _ = std.sync.Shared.with(inf_ref) { a => a.fetch_sub(1, std.sync.Ordering.AcqRel) }
                                         std.sync.Shared.release_atomic(move inf_ref)
                                     }
                                     let auth_copy = ProxyAuthConfig {
                                         username: auth.username.clone(),
-                                        password: auth.password.clone(),
+                                        password: std.Redacted.new(auth.password.expose().to_owned()),
                                         bind_ipv4: auth.bind_ipv4,
+                                        allow_private_targets: auth.allow_private_targets,
                                     }
-                                    let fd_opt: Option<std.os.Fd> = try {
-                                        .Some(handoff_ch.recv()?)
-                                    } catch {
-                                        _ => .None,
+                                    let fd_opt: Option<std.os.Fd> = match try handoff_ch.recv() {
+                                        .Ok(f) => .Some(move f),
+                                        .Err(_) => .None,
                                     }
                                     if move fd_opt is .Some(cfd) {
                                         if is_socks5 {
-                                            handle_socks5_conn(move cfd, auth_copy, st_ref, pool_ref)
+                                            handle_socks5_conn(move cfd, auth_copy, st_ref, pool_ref, stop_ref)
                                         } else {
-                                            handle_http_proxy_conn(move cfd, auth_copy, st_ref, pool_ref)
+                                            handle_http_proxy_conn(move cfd, auth_copy, st_ref, pool_ref, stop_ref)
                                         }
                                     }
                                 }

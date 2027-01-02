@@ -1,0 +1,1326 @@
+namespace bitblood_desktop.ui_tests
+
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+priv fn sample_profile() -> bitblood_desktop.models.ConnectionProfile {
+    bitblood_desktop.models.ConnectionProfile {
+        url: "http://192.168.1.20:9091",
+        rpc_path: "/transmission/",
+        username: "alice",
+        password: "s3cr3t",
+        api_key: "api-key-123",
+    }
+}
+
+priv fn fresh_state() -> bitblood_desktop.state.AppState {
+    let state = bitblood_desktop.state.AppState.new(bitblood_desktop.models.ConnectionProfile {})
+    let _ = bitblood_desktop.state.take_commands(mut state)
+    let _ = bitblood_desktop.state.take_effects(mut state)
+    state
+}
+
+priv fn expect_picked_torrents(move msg: Option<bitblood_desktop.state.Msg>) -> Vec<str> {
+    match move msg {
+        .Some(bitblood_desktop.state.Msg.PickedTorrentFiles { paths }) => paths.clone(),
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn expect_picked_source(move msg: Option<bitblood_desktop.state.Msg>) -> str {
+    match move msg {
+        .Some(bitblood_desktop.state.Msg.PickedCreateSource { path }) => path.clone(),
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_picked_output(move msg: Option<bitblood_desktop.state.Msg>) -> str {
+    match move msg {
+        .Some(bitblood_desktop.state.Msg.PickedCreateOutput { path }) => path.clone(),
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_effect_error(move msg: Option<bitblood_desktop.state.Msg>) -> str {
+    match move msg {
+        .Some(bitblood_desktop.state.Msg.DesktopEffectError { message }) => message.clone(),
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_action_ok_message(move msg: Option<bitblood_desktop.state.Msg>) -> str {
+    match move msg {
+        .Some(bitblood_desktop.state.Msg.WorkerEventMsg { event }) => match move event {
+            bitblood_desktop.models.WorkerEvent.ActionOk { message, refresh: _ } => message.clone(),
+            _ => {
+                assert false
+                ""
+            }
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+// ============================================================================
+// 1. CLI Argument Parsing & Overrides
+// ============================================================================
+
+test "parse_cli_args parses long options, aliases, equals forms, and meta flags" {
+    let empty = bitblood_desktop.parse_cli_args([])
+    assert empty == bitblood_desktop.DesktopCliArgs {}
+
+    let parsed = bitblood_desktop.parse_cli_args([
+        "--url", "http://10.0.0.5:9091",
+        "--rpc-path", "/custom/rpc/",
+        "--user", "alice",
+        "--pass", "secret",
+        "--api-key", "key-1",
+        "--config", "/tmp/bitblood-desktop.json",
+    ])
+    assert parsed.url == .Some("http://10.0.0.5:9091")
+    assert parsed.rpc_path == .Some("/custom/rpc/")
+    assert parsed.username == .Some("alice")
+    assert parsed.password == .Some("secret")
+    assert parsed.api_key == .Some("key-1")
+    assert parsed.config_path == .Some("/tmp/bitblood-desktop.json")
+    assert !parsed.show_help && !parsed.show_version
+
+    let aliases = bitblood_desktop.parse_cli_args([
+        "--url=http://host:9091/",
+        "--rpc-path=/alt/",
+        "--username", "bob",
+        "--password", "pw",
+        "--api-key=key-2",
+        "--config=/etc/bitblood.json",
+    ])
+    assert aliases.url == .Some("http://host:9091/")
+    assert aliases.rpc_path == .Some("/alt/")
+    assert aliases.username == .Some("bob")
+    assert aliases.password == .Some("pw")
+    assert aliases.api_key == .Some("key-2")
+    assert aliases.config_path == .Some("/etc/bitblood.json")
+
+    let help_short = bitblood_desktop.parse_cli_args(["-h"])
+    assert help_short.show_help && !help_short.show_version
+    let help_long = bitblood_desktop.parse_cli_args(["--help"])
+    assert help_long.show_help
+    let ver_short = bitblood_desktop.parse_cli_args(["-V"])
+    assert ver_short.show_version && !ver_short.show_help
+    let ver_long = bitblood_desktop.parse_cli_args(["--version"])
+    assert ver_long.show_version
+
+    // Unknown options and missing trailing values are ignored gracefully.
+    let unknown = bitblood_desktop.parse_cli_args(["--bogus", "--url"])
+    assert unknown.url is .None
+    assert !unknown.show_help && !unknown.show_version
+}
+
+test "apply_cli_overrides updates profile fields while preserving unspecified ones" {
+    let profile = bitblood_desktop.models.ConnectionProfile {
+        url: "http://old:9091",
+        rpc_path: "/transmission/",
+        username: "old",
+        password: "oldpass",
+        api_key: "oldkey",
+    }
+    let cli = bitblood_desktop.DesktopCliArgs {
+        url: .Some("http://new:9091/"),
+        rpc_path: .Some("custom"),
+        username: .Some("  newuser  "),
+        password: .Some("newpass"),
+        api_key: .Some("  newkey  "),
+    }
+    bitblood_desktop.apply_cli_overrides(mut profile, cli)
+    assert profile.url == "http://new:9091"
+    assert profile.rpc_path == "/custom/"
+    assert profile.username == "newuser"
+    assert profile.password == "newpass"
+    assert profile.api_key == "newkey"
+
+    let partial = sample_profile()
+    let cli2 = bitblood_desktop.DesktopCliArgs { api_key: .Some("replaced") }
+    bitblood_desktop.apply_cli_overrides(mut partial, cli2)
+    assert partial.url == "http://192.168.1.20:9091"
+    assert partial.rpc_path == "/transmission/"
+    assert partial.username == "alice"
+    assert partial.password == "s3cr3t"
+    assert partial.api_key == "replaced"
+}
+
+// ============================================================================
+// 2. Default Config Path & Profile Persistence
+// ============================================================================
+
+test "apply_env_credentials applies env vars and Show redacts secrets" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("BITBLOOD_PASSWORD")
+        std.sys.Env.Test.unset("BITBLOOD_API_KEY")
+        let profile = bitblood_desktop.models.ConnectionProfile {
+            password: "file-pw",
+            api_key: "file-key",
+        }
+        bitblood_desktop.apply_env_credentials(mut profile)
+        assert profile.password == "file-pw"
+        assert profile.api_key == "file-key"
+
+        std.sys.Env.Test.set("BITBLOOD_PASSWORD", "env-pw")
+        std.sys.Env.Test.set("BITBLOOD_API_KEY", "  env-key  ")
+        bitblood_desktop.apply_env_credentials(mut profile)
+        assert profile.password == "env-pw"
+        assert profile.api_key == "env-key"
+
+        let shown_profile = std.text.show(profile)
+        assert shown_profile.contains("<redacted>")
+        assert !shown_profile.contains("env-pw")
+        assert !shown_profile.contains("env-key")
+
+        let cli = bitblood_desktop.DesktopCliArgs {
+            password: .Some("cli-pw"),
+            api_key: .Some("cli-key"),
+        }
+        let shown_cli = std.text.show(cli)
+        assert shown_cli.contains("<redacted>")
+        assert !shown_cli.contains("cli-pw")
+        assert !shown_cli.contains("cli-key")
+
+        let session = bitblood_desktop.models.SessionSettings { socks5_password: "socks-secret" }
+        let shown_session = std.text.show(session)
+        assert shown_session.contains("<redacted>")
+        assert !shown_session.contains("socks-secret")
+
+        let indexer = bitblood_desktop.models.IndexerEntry { api_key: "idx-secret" }
+        let shown_indexer = std.text.show(indexer)
+        assert shown_indexer.contains("<redacted>")
+        assert !shown_indexer.contains("idx-secret")
+
+        std.sys.Env.Test.unset("BITBLOOD_PASSWORD")
+        std.sys.Env.Test.unset("BITBLOOD_API_KEY")
+    }
+}
+
+test "default_config_path prefers XDG_CONFIG_HOME then HOME then cwd fallback" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("HOME")
+        assert bitblood_desktop.default_config_path() == "./bitblood-desktop.json"
+
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert bitblood_desktop.default_config_path() == "/home/tester/.config/bitblood/desktop.json"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert bitblood_desktop.default_config_path() == "/xdg/bitblood/desktop.json"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "   ")
+        assert bitblood_desktop.default_config_path() == "/home/tester/.config/bitblood/desktop.json"
+
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        assert bitblood_desktop.default_config_path() == "./bitblood-desktop.json"
+    }
+}
+
+test "profile persistence round-trips in MemFs and degrades gracefully on errors" {
+    provide { std.sys.MemFs } {
+        let path = "/config/bitblood/desktop.json"
+        // Missing file -> defaults.
+        assert bitblood_desktop.load_saved_profile(path) == bitblood_desktop.models.ConnectionProfile {}
+
+        let profile = sample_profile()
+        assert bitblood_desktop.save_profile(path, profile)
+        assert std.sys.Fs.exists(path)?
+        assert bitblood_desktop.load_saved_profile(path) == profile
+
+        // The parent directory is created by save_profile.
+        let nested = "/config/other/nested/desktop.json"
+        let updated = bitblood_desktop.models.ConnectionProfile {
+            url: "https://seedbox.example:8443",
+            rpc_path: "/rpc/",
+            username: "bob",
+            password: "pw",
+            api_key: "",
+        }
+        assert bitblood_desktop.save_profile(nested, updated)
+        assert bitblood_desktop.load_saved_profile(nested) == updated
+
+        // Truncated / malformed JSON falls back to defaults.
+        let bad_path = "/config/bad.json"
+        let bad_text = "{\"url\": 42}"
+        let bad_bytes: [u8] = bad_text
+        std.sys.Fs.write_atomic(bad_path, bad_bytes)?
+        assert bitblood_desktop.load_saved_profile(bad_path) == bitblood_desktop.models.ConnectionProfile {}
+    }
+}
+
+test "profile persistence round-trips on a real temp directory" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bitblood-desktop-test") { dir =>
+            let path = "${dir}/nested/desktop.json"
+            let profile = sample_profile()
+            assert bitblood_desktop.save_profile(path, profile)
+            let loaded = bitblood_desktop.load_saved_profile(path)
+            assert loaded == profile
+            let st = std.sys.Fs.stat(path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+
+            let missing = bitblood_desktop.load_saved_profile("${dir}/none.json")
+            assert missing == bitblood_desktop.models.ConnectionProfile {}
+        }?
+    }
+}
+
+// ============================================================================
+// 3. Desktop Side-Effect Executor (Host.Memory + MemoryDesktopCtrl)
+// ============================================================================
+
+test "execute_side_effect handles pickers, url, reveal, notification, badge, copy, and profile" {
+    provide { ui.desktop.Host.Memory, std.sys.MemFs } {
+        let cfg = "/config/desktop.json"
+
+        // PickTorrentFiles: multi-select .torrent picker with expected options.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["a.torrent", "b.torrent"]))
+        let picked = expect_picked_torrents(
+            bitblood_desktop.execute_side_effect(bitblood_desktop.state.DesktopSideEffect.PickTorrentFiles, cfg),
+        )
+        assert picked.len() == 2
+        assert picked[0] == "a.torrent" && picked[1] == "b.torrent"
+        let opens = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert opens.len() == 1
+        assert opens[0].can_choose_files && !opens[0].can_choose_directories
+        assert opens[0].allows_multiple
+        assert opens[0].allowed_extensions.len() == 1
+        assert opens[0].allowed_extensions[0] == "torrent"
+        if opens[0].title is .Some(title) {
+            assert title.contains("Select")
+        } else {
+            assert false
+        }
+
+        // Cancelling the picker returns no state transition.
+        let cancelled = bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickTorrentFiles,
+            cfg,
+        )
+        assert cancelled is .None
+
+        // PickCreateSource: file and directory variants.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/media/source.mkv"]))
+        let src_file = expect_picked_source(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateSource { directory: false },
+            cfg,
+        ))
+        assert src_file == "/media/source.mkv"
+        let opens2 = ui.desktop.MemoryDesktopCtrl.open_calls()
+        let last_open_file = opens2[opens2.len() - 1]
+        assert last_open_file.can_choose_files && !last_open_file.can_choose_directories
+        assert !last_open_file.allows_multiple
+
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/media/folder"]))
+        let src_dir = expect_picked_source(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateSource { directory: true },
+            cfg,
+        ))
+        assert src_dir == "/media/folder"
+        let opens3 = ui.desktop.MemoryDesktopCtrl.open_calls()
+        let last_open_dir = opens3[opens3.len() - 1]
+        assert !last_open_dir.can_choose_files && last_open_dir.can_choose_directories
+        assert !last_open_dir.allows_multiple
+
+        // PickCreateOutput: save dialog cancel then selection.
+        let save_cancel = bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateOutput,
+            cfg,
+        )
+        assert save_cancel is .None
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/out/archive.torrent"))
+        let out_path = expect_picked_output(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateOutput,
+            cfg,
+        ))
+        assert out_path == "/out/archive.torrent"
+        let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert saves.len() == 2
+        assert saves[1].default_name == .Some("archive.torrent")
+        if saves[1].title is .Some(title) {
+            assert title.contains("Save")
+        } else {
+            assert false
+        }
+        assert saves[1].allowed_extensions.len() == 1
+        assert saves[1].allowed_extensions[0] == "torrent"
+
+        // OpenUrl / RevealFile record into the memory host and return None on success.
+        let stream_url = "http://192.168.1.20:9091/transmission/stream/42/0"
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.OpenUrl { url: stream_url.clone() },
+            cfg,
+        ) is .None
+        let opened_urls = ui.desktop.MemoryDesktopCtrl.opened_urls()
+        assert opened_urls.len() == 1 && opened_urls[0] == stream_url
+
+        let reveal_path = "/downloads/movies"
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.RevealFile { path: reveal_path.clone() },
+            cfg,
+        ) is .None
+        let revealed = ui.desktop.MemoryDesktopCtrl.revealed_files()
+        assert revealed.len() == 1 && revealed[0] == reveal_path
+
+        // Notify records title/body.
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.Notify {
+                title: "Torrent complete",
+                body: "Big.Buck.Bunny.mkv",
+            },
+            cfg,
+        ) is .None
+        let notes = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes.len() == 1
+        assert notes[0].title == "Torrent complete"
+        assert notes[0].body == "Big.Buck.Bunny.mkv"
+
+        // SetDockBadge sets and clears the badge.
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.SetDockBadge { label: .Some("3") },
+            cfg,
+        ) is .None
+        let badge = ui.desktop.MemoryDesktopCtrl.current_badge()
+        assert badge is .Some("3")
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.SetDockBadge { label: .None },
+            cfg,
+        ) is .None
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None
+        assert ui.desktop.MemoryDesktopCtrl.badge_history().len() == 2
+
+        // CopyText reports an error toast when no clipboard backend succeeded.
+        let copy_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.CopyText {
+                text: "magnet:?xt=urn:btih:deadbeef",
+                ok_message: "Magnet link copied to clipboard.",
+            },
+            cfg,
+        ))
+        assert copy_err.contains("Could not copy to clipboard")
+
+        // Real clipboard writer callback drives success and failure paths.
+        let copied = expect_action_ok_message(bitblood_desktop.execute_side_effect_with_clipboard(
+            bitblood_desktop.state.DesktopSideEffect.CopyText {
+                text: "magnet:?xt=urn:btih:deadbeef",
+                ok_message: "Magnet link copied to clipboard.",
+            },
+            cfg,
+            { text => text == "magnet:?xt=urn:btih:deadbeef" },
+        ))
+        assert copied == "Magnet link copied to clipboard."
+        let failed_copy = expect_effect_error(bitblood_desktop.execute_side_effect_with_clipboard(
+            bitblood_desktop.state.DesktopSideEffect.CopyText {
+                text: "secret",
+                ok_message: "Copied",
+            },
+            cfg,
+            { _text => false },
+        ))
+        assert failed_copy.contains("Could not copy to clipboard")
+
+        // SaveProfile persists to the configured path.
+        let profile = sample_profile()
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.SaveProfile { profile: profile.clone() },
+            cfg,
+        ) is .None
+        assert std.sys.Fs.exists(cfg)?
+        assert bitblood_desktop.load_saved_profile(cfg) == profile
+    }
+}
+
+test "execute_side_effect turns Host errors into graceful errors or silent ignores" {
+    provide { ui.desktop.Host.Memory, std.sys.MemFs } {
+        let cfg = "/config/desktop.json"
+
+        // Pickers, URL open, and reveal report a UI toast error mentioning the recovery path.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let pick_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickTorrentFiles,
+            cfg,
+        ))
+        assert pick_err.contains("Could not open file picker")
+        assert pick_err.contains(".torrent") || pick_err.contains("magnet")
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let src_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateSource { directory: false },
+            cfg,
+        ))
+        assert src_err.contains("Could not open source picker")
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let save_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.PickCreateOutput,
+            cfg,
+        ))
+        assert save_err.contains("Could not open save dialog")
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let url = "http://127.0.0.1:9091/transmission/stream/1/0"
+        let url_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.OpenUrl { url: url.clone() },
+            cfg,
+        ))
+        assert url_err.contains("Could not open URL")
+        assert url_err.contains(url)
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let path = "/downloads/linux"
+        let reveal_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.RevealFile { path: path.clone() },
+            cfg,
+        ))
+        assert reveal_err.contains("Could not reveal file")
+        assert reveal_err.contains(path)
+
+        // Unsupported notifications and dock badges are silently ignored.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.Notify {
+                title: "Complete",
+                body: "file.mkv",
+            },
+            cfg,
+        ) is .None
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 0
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        assert bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.SetDockBadge { label: .Some("1") },
+            cfg,
+        ) is .None
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None
+
+        // Non-Unsupported failures surface as toasts for notify/badge.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed {
+            message: "notification daemon down",
+        }))
+        let note_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.Notify {
+                title: "Complete",
+                body: "file.mkv",
+            },
+            cfg,
+        ))
+        assert note_err.contains("Could not show notification")
+        assert note_err.contains("notification daemon down")
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed {
+            message: "badge unavailable",
+        }))
+        let badge_err = expect_effect_error(bitblood_desktop.execute_side_effect(
+            bitblood_desktop.state.DesktopSideEffect.SetDockBadge { label: .Some("2") },
+            cfg,
+        ))
+        assert badge_err.contains("Could not update dock badge")
+        assert badge_err.contains("badge unavailable")
+    }
+}
+
+test "state SubmitConnection and SaveProfile effects integrate with disk profile load" {
+    provide { ui.desktop.Host.Memory, std.sys.MemFs } {
+        let cfg = "/config/bitblood/desktop.json"
+        let state = fresh_state()
+        state.conn_draft.url.set("http://10.1.2.3:9091")
+        state.conn_draft.rpc_path.set("/transmission/")
+        state.conn_draft.username.set("carol")
+        state.conn_draft.password.set("pw")
+        state.conn_draft.api_key.set("token")
+
+        bitblood_desktop.state.apply_msg(mut state, bitblood_desktop.state.Msg.SubmitConnection)
+        let commands = bitblood_desktop.state.take_commands(mut state)
+        assert commands.len() == 1
+        assert commands[0] is bitblood_desktop.models.WorkerCommand.Configure { .. }
+        let effects = bitblood_desktop.state.take_effects(mut state)
+        assert effects.len() == 1
+
+        for effect in move effects {
+            let follow = bitblood_desktop.execute_side_effect(move effect, cfg)
+            assert follow is .None
+        }
+        let saved = bitblood_desktop.load_saved_profile(cfg)
+        assert saved.url == "http://10.1.2.3:9091"
+        assert saved.username == "carol"
+        assert saved.password == "pw"
+        assert saved.api_key == "token"
+    }
+}
+
+// ============================================================================
+// 4. Headless UI Rendering Helpers
+// ============================================================================
+
+/// Render `draw_app` through the in-process Scene + FakeShell backend. This
+/// exercises the full view tree even on hosts without a GPU headless window.
+priv fn render_with_fake_shell(state: bitblood_desktop.state.AppState) -> u64 {
+    let w = ui.Scene.open<bitblood_desktop.state.Msg>(8192u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(state, mut sh, ui.OutlineText {}, bitblood_desktop.draw_app)
+    let _ = w.step_outline_with(state, mut sh, ui.OutlineText {}, bitblood_desktop.draw_app)
+    assert sh.presented >= 1u64
+    assert w.node_count() > 0u64
+    w.node_count()
+}
+
+priv fn shell_cb(
+    state: bitblood_desktop.state.AppState,
+    mut sh: ui.app.Shell<ui.app.Main, bitblood_desktop.state.Msg>,
+) {
+    bitblood_desktop.describe_shell(state, mut sh)
+}
+
+priv fn draw_cb(
+    _id: ui.app.Main,
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    bitblood_desktop.draw_app(state, mut v)
+}
+
+priv fn update_cb(
+    mut state: bitblood_desktop.state.AppState,
+    move msg: bitblood_desktop.state.Msg,
+    mut _cmds: ui.Cmds<bitblood_desktop.state.Msg>,
+) {
+    bitblood_desktop.state.apply_msg(mut state, move msg)
+}
+
+/// Drive `ui.app.Runner.open_headless` for a couple of turns. On hosts without
+/// a headless GPU display the runner records an open error; we simply stop and
+/// let `render_with_fake_shell` cover the drawing path.
+priv fn exercise_headless_runner(mut state: bitblood_desktop.state.AppState) -> u64 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, bitblood_desktop.state.Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0u64)
+    r.wake_now()
+    let turns = 0u64
+    while r.next(mut state, shell_cb, draw_cb, update_cb) {
+        turns += 1u64
+        if r.open_error_count() > 0u64 || !r.is_open(ui.app.MAIN) {
+            break
+        }
+        if turns >= 2u64 {
+            r.request_quit()
+        }
+    }
+    turns
+}
+
+priv fn layout_issue_counts(
+    state: bitblood_desktop.state.AppState,
+    width: f32,
+    height: f32,
+) -> (u64, u64) {
+    let w = ui.Scene.open<bitblood_desktop.state.Msg>(8192u64, width, height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(state, mut sh, ui.OutlineText {}, bitblood_desktop.draw_app)
+    let _ = w.step_outline_with(state, mut sh, ui.OutlineText {}, bitblood_desktop.draw_app)
+    let cfg = ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, width, height), ..ui.LayoutLintConfig.strict() }
+    let findings = ui.lint_layout(w, cfg)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, state.theme, mut fb)
+    let warns: Vec<ui.AuditWarning> = []
+    let acfg = ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, width, height) }
+    ui.audit_frame_panes(fb, [], [], [], [], [], [], [], [], [], [], acfg, mut warns)
+    (findings.len(), warns.len())
+}
+
+priv fn assert_layout_clean(
+    state: bitblood_desktop.state.AppState,
+    width: f32,
+    height: f32,
+) {
+    let (layout_count, audit_count) = layout_issue_counts(state, width, height)
+    assert layout_count == 0
+    assert audit_count == 0
+}
+
+test "draw_app passes strict layout lint and frame audit across views and sizes" {
+    // Empty states in both themes at default and minimum window sizes.
+    let empty = fresh_state()
+    assert_layout_clean(empty, 1280.0, 820.0)
+    assert_layout_clean(empty, 860.0, 560.0)
+    empty.theme = .Light
+    assert_layout_clean(empty, 860.0, 560.0)
+
+    // Populated list with selection, labels, and toast overlay.
+    let pop = populated_list_state()
+    assert_layout_clean(pop, 1280.0, 820.0)
+    assert_layout_clean(pop, 860.0, 560.0)
+
+    // Offline error banner with Retry/Server actions.
+    let off = fresh_state()
+    off.connection = .Offline { error: "connection refused" }
+    assert_layout_clean(off, 860.0, 560.0)
+
+    // Inspector drawer across all four tabs at minimum size.
+    let insp = fresh_state()
+    insp.inspected_id = .Some(42)
+    let detail = sample_detail()
+    insp.inspected_detail = .Some(detail.clone())
+    insp.inspector_draft.populate_from_detail(detail)
+    insp.inspector_tab = .Info
+    assert_layout_clean(insp, 860.0, 560.0)
+    insp.inspector_tab = .Files
+    assert_layout_clean(insp, 860.0, 560.0)
+    insp.inspector_tab = .Trackers
+    assert_layout_clean(insp, 860.0, 560.0)
+    insp.inspector_tab = .Peers
+    assert_layout_clean(insp, 860.0, 560.0)
+
+    // All six modal dialogs, including every Search/RSS tab, fit at minimum size.
+    let modal = fresh_state()
+    modal.modal = .Connection
+    modal.conn_draft = bitblood_desktop.state.ConnectionDraft.from_profile(sample_profile())
+    assert_layout_clean(modal, 860.0, 560.0)
+
+    modal.modal = .AddTorrent
+    modal.add_draft.uri.set("magnet:?xt=urn:btih:feedface")
+    modal.add_draft.torrent_paths = ["/tmp/first.torrent", "/tmp/second.torrent"]
+    assert_layout_clean(modal, 860.0, 560.0)
+
+    modal.modal = .Settings
+    assert_layout_clean(modal, 860.0, 560.0)
+
+    modal.modal = .CreateTorrent
+    assert_layout_clean(modal, 860.0, 560.0)
+
+    modal.modal = .SearchRss
+    modal.search_rss_tab = .Search
+    modal.search_results = [bitblood_desktop.models.SearchResultItem {
+        title: "Ubuntu 24.04 Desktop ISO",
+        size_bytes: 2_900_000_000,
+        seeders: 120,
+        peers: 30,
+        indexer_name: "MockIdx",
+        magnet_uri: "magnet:?xt=urn:btih:abc",
+    }]
+    assert_layout_clean(modal, 860.0, 560.0)
+    modal.search_results = []
+    assert_layout_clean(modal, 860.0, 560.0)
+    modal.search_rss_tab = .Indexers
+    modal.indexers = [bitblood_desktop.models.IndexerEntry {
+        id: "idx-1",
+        name: "MockIdx",
+        url: "https://indexer.example",
+        kind: "torznab",
+        enabled: true,
+    }]
+    assert_layout_clean(modal, 860.0, 560.0)
+    modal.indexers = []
+    assert_layout_clean(modal, 860.0, 560.0)
+    modal.search_rss_tab = .Rss
+    modal.rss = bitblood_desktop.models.RssStateSnapshot {
+        feeds: [bitblood_desktop.models.RssFeedEntry {
+            id: "feed-1",
+            name: "Linux ISO Feed",
+            url: "https://feed.example/rss",
+            interval_secs: 900,
+            enabled: true,
+        }],
+        rules: [bitblood_desktop.models.RssRuleEntry {
+            id: "rule-1",
+            name: "1080p TV",
+            enabled: true,
+            must_contain: "1080p",
+            must_not_contain: "cam",
+            use_glob: true,
+            download_dir: "/downloads/tv",
+            label: "tv",
+            paused: true,
+        }],
+    }
+    assert_layout_clean(modal, 860.0, 560.0)
+    modal.rss = bitblood_desktop.models.RssStateSnapshot {}
+    assert_layout_clean(modal, 860.0, 560.0)
+
+    modal.modal = .ConfirmDelete { ids: [1u64, 2u64], label: "Ubuntu.24.04.iso" }
+    assert_layout_clean(modal, 860.0, 560.0)
+}
+
+// ============================================================================
+// 5. Shell Declaration & Empty State Tests
+// ============================================================================
+
+test "describe_shell declares the main window and periodic timers" {
+    let state = fresh_state()
+    state.profile.url = "http://10.0.0.9:9091"
+    let sh = ui.app.Shell.new<ui.app.Main, bitblood_desktop.state.Msg>()
+    bitblood_desktop.describe_shell(state, mut sh)
+    assert sh.len() == 1u64
+    sh.frame()
+    assert sh.wakeup() is .Now
+    sh.clear()
+    assert sh.len() == 0u64
+}
+
+test "draw_app renders the default empty state in Dark and Light themes" {
+    let dark = fresh_state()
+    assert dark.theme is .Dark
+    assert render_with_fake_shell(dark) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut dark) >= 1u64 }
+
+    let light = fresh_state()
+    light.theme = .Light
+    assert render_with_fake_shell(light) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut light) >= 1u64 }
+
+    let toggled = fresh_state()
+    bitblood_desktop.state.apply_msg(mut toggled, bitblood_desktop.state.Msg.ToggleTheme)
+    assert toggled.theme is .Light
+    assert render_with_fake_shell(toggled) > 0u64
+
+    // Offline connection state and empty filters also render cleanly.
+    let offline = fresh_state()
+    offline.connection = .Offline { error: "daemon unreachable" }
+    offline.status_filter = .Error
+    offline.label_filter = "tv"
+    offline.search_field.set("nothing")
+    assert render_with_fake_shell(offline) > 0u64
+}
+
+// ============================================================================
+// 6. Populated Torrent List, Filters, Labels, Selection & Toasts
+// ============================================================================
+
+priv fn populated_list_state() -> bitblood_desktop.state.AppState {
+    let state = fresh_state()
+    state.connection = .Live
+    state.stats = bitblood_desktop.models.SessionStats {
+        download_speed: 524_288,
+        upload_speed: 12_345,
+        active_torrent_count: 2,
+        paused_torrent_count: 1,
+        torrent_count: 4,
+    }
+    state.session = bitblood_desktop.models.SessionSettings {
+        alt_speed_enabled: true,
+        download_dir: "/downloads",
+    }
+    state.torrents = [
+        bitblood_desktop.models.TorrentSummary {
+            id: 1,
+            hash_string: "hash-one",
+            name: "Ubuntu.24.04.iso",
+            status: 4u8,
+            total_size: 3_000_000,
+            left_until_done: 1_000_000,
+            percent_done: 0.6667,
+            metadata_percent_complete: 1.0,
+            rate_download: 400_000,
+            rate_upload: 1_200,
+            eta: 90,
+            uploaded_ever: 10_000,
+            downloaded_ever: 2_000_000,
+            upload_ratio: 0.5,
+            added_date: 100,
+            peers_connected: 12,
+            queue_position: 0,
+            download_dir: "/downloads/linux",
+            labels: ["linux", "iso"],
+            sequential_download: true,
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 2,
+            hash_string: "hash-two",
+            name: "Big.Buck.Bunny.1080p.mkv",
+            status: 6u8,
+            total_size: 5_000_000,
+            percent_done: 1.0,
+            metadata_percent_complete: 1.0,
+            rate_download: 0,
+            rate_upload: 11_145,
+            eta: 0,
+            uploaded_ever: 12_000_000,
+            downloaded_ever: 5_000_000,
+            upload_ratio: 2.4,
+            added_date: 200,
+            done_date: 300,
+            peers_connected: 4,
+            queue_position: 1,
+            download_dir: "/downloads/movies",
+            labels: ["movies", "favorites"],
+            is_finished: true,
+            is_private: true,
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 3,
+            hash_string: "hash-three",
+            name: "Debian.12.netinst.iso",
+            status: 3u8,
+            total_size: 700_000,
+            left_until_done: 700_000,
+            percent_done: 0.0,
+            metadata_percent_complete: 0.5,
+            added_date: 250,
+            queue_position: 2,
+            download_dir: "/downloads/linux",
+            labels: ["linux"],
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 4,
+            hash_string: "hash-four",
+            name: "Broken.Release.mkv",
+            status: 0u8,
+            total_size: 1_500_000,
+            percent_done: 0.25,
+            added_date: 50,
+            download_dir: "/downloads/tv",
+            labels: ["tv"],
+            error: 3,
+            error_string: "Tracker announce failed: timeout",
+        },
+    ]
+    state.selected_ids = [1u64, 2u64]
+    let _ = state.toasts.push(
+        ui.kit.ToastTone.Success,
+        "Download complete",
+        "Big.Buck.Bunny.1080p.mkv",
+        60_000u32,
+        true,
+    )
+    let _ = state.toasts.push(
+        ui.kit.ToastTone.Info,
+        "Connected to daemon",
+        "http://127.0.0.1:9091",
+        60_000u32,
+        true,
+    )
+    let _ = state.toasts.push(
+        ui.kit.ToastTone.Warning,
+        "Alt-Speed enabled",
+        "",
+        60_000u32,
+        true,
+    )
+    let _ = state.toasts.push(
+        ui.kit.ToastTone.Error,
+        "Connection error",
+        "timeout",
+        60_000u32,
+        true,
+    )
+    state
+}
+
+test "draw_app renders populated torrent list with filters, labels, selection, and toasts" {
+    let state = populated_list_state()
+    assert render_with_fake_shell(state) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut state) >= 1u64 }
+
+    // Status filter + label filter + search field narrowing.
+    state.status_filter = .Downloading
+    assert render_with_fake_shell(state) > 0u64
+
+    state.status_filter = .Seeding
+    state.label_filter = "movies"
+    assert render_with_fake_shell(state) > 0u64
+
+    state.status_filter = .All
+    state.label_filter = "linux"
+    state.sort_menu_open = true
+    assert render_with_fake_shell(state) > 0u64
+    state.sort_menu_open = false
+
+    state.search_field.set("linux")
+    assert render_with_fake_shell(state) > 0u64
+
+    // Empty filtered state and error filter.
+    state.status_filter = .Error
+    state.label_filter = "tv"
+    state.search_field.set("Broken")
+    assert render_with_fake_shell(state) > 0u64
+
+    state.search_field.set("no-such-torrent")
+    assert render_with_fake_shell(state) > 0u64
+
+    // Offline connection with active toasts.
+    state.connection = .Offline { error: "connection refused" }
+    state.search_field.set("")
+    assert render_with_fake_shell(state) > 0u64
+}
+
+// ============================================================================
+// 7. Inspector Drawer (All 4 Tabs)
+// ============================================================================
+
+priv fn sample_detail() -> bitblood_desktop.models.TorrentDetail {
+    bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary {
+            id: 42,
+            hash_string: "abcdef0123456789abcdef0123456789abcdef01",
+            name: "Big.Buck.Bunny.1080p.mkv",
+            status: 4u8,
+            total_size: 5_000_000,
+            left_until_done: 2_100_000,
+            percent_done: 0.58,
+            metadata_percent_complete: 1.0,
+            rate_download: 102_400,
+            rate_upload: 51_200,
+            eta: 42,
+            uploaded_ever: 300_000,
+            downloaded_ever: 2_900_000,
+            upload_ratio: 0.3,
+            added_date: 1_700_000_000,
+            peers_connected: 4,
+            queue_position: 1,
+            download_dir: "/downloads/movies",
+            labels: ["movies", "favorites"],
+            error: 0,
+            error_string: "",
+            is_private: true,
+            sequential_download: true,
+        },
+        magnet_link: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big.Buck.Bunny",
+        piece_count: 500,
+        piece_size: 262_144,
+        download_limited: true,
+        download_limit: 5_000,
+        upload_limited: true,
+        upload_limit: 2_500,
+        seed_ratio_mode: 1,
+        seed_ratio_limit: 1.5,
+        seed_idle_mode: 2,
+        seed_idle_limit: 30,
+        honors_session_limits: false,
+        files: [
+            bitblood_desktop.models.TorrentFileInfo {
+                index: 0,
+                name: "video/Big.Buck.Bunny.1080p.mkv",
+                length: 4_000_000,
+                bytes_completed: 2_400_000,
+                wanted: true,
+                priority: 1,
+            },
+            bitblood_desktop.models.TorrentFileInfo {
+                index: 1,
+                name: "subs/en.srt",
+                length: 50_000,
+                bytes_completed: 0,
+                wanted: false,
+                priority: -1,
+            },
+            bitblood_desktop.models.TorrentFileInfo {
+                index: 2,
+                name: "audio/soundtrack.flac",
+                length: 950_000,
+                bytes_completed: 500_000,
+                wanted: true,
+                priority: 0,
+            },
+        ],
+        trackers: [
+            bitblood_desktop.models.TorrentTrackerInfo {
+                id: 0,
+                tier: 0,
+                announce: "https://tracker.example/announce",
+                has_announced: true,
+                last_announce_succeeded: true,
+                last_announce_result: "Success",
+                last_announce_peer_count: 20,
+                seeder_count: 100,
+                leecher_count: 15,
+            },
+            bitblood_desktop.models.TorrentTrackerInfo {
+                id: 1,
+                tier: 1,
+                announce: "udp://backup.example:1337",
+                has_announced: true,
+                last_announce_succeeded: false,
+                last_announce_result: "Connection timed out",
+                last_announce_peer_count: 0,
+                seeder_count: -1,
+                leecher_count: -1,
+            },
+            bitblood_desktop.models.TorrentTrackerInfo {
+                id: 2,
+                tier: 2,
+                announce: "http://pending.example/announce",
+                has_announced: false,
+            },
+        ],
+        peers: [
+            bitblood_desktop.models.TorrentPeerInfo {
+                address: "203.0.113.10",
+                port: 51413,
+                client_name: "qBittorrent 4.6",
+                flag_str: "DUI",
+                is_incoming: true,
+                progress: 1.0,
+                rate_to_client: 90_000,
+                rate_to_peer: 10_000,
+            },
+            bitblood_desktop.models.TorrentPeerInfo {
+                address: "198.51.100.7",
+                port: 6881,
+                client_name: "Transmission 4.0",
+                flag_str: "D",
+                is_incoming: false,
+                progress: 0.75,
+                rate_to_client: 40_000,
+                rate_to_peer: 0,
+            },
+        ],
+    }
+}
+
+test "draw_app renders the inspector drawer across Info, Files, Trackers, and Peers tabs" {
+    let state = fresh_state()
+    state.inspected_id = .Some(42)
+    // Loading skeleton before detail arrives.
+    assert render_with_fake_shell(state) > 0u64
+
+    let detail = sample_detail()
+    state.inspected_detail = .Some(detail.clone())
+    state.inspector_draft.populate_from_detail(detail)
+    state.inspector_draft.new_tracker.set("https://new-tracker.example/announce")
+    state.inspector_draft.dirty = true
+
+    state.inspector_tab = .Info
+    assert render_with_fake_shell(state) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut state) >= 1u64 }
+
+    state.inspector_tab = .Files
+    assert render_with_fake_shell(state) > 0u64
+
+    state.inspector_tab = .Trackers
+    assert render_with_fake_shell(state) > 0u64
+
+    state.inspector_tab = .Peers
+    assert render_with_fake_shell(state) > 0u64
+
+    // Error callout and empty tab states render too.
+    state.inspector_tab = .Info
+    state.inspected_detail = .Some(bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary {
+            id: 42,
+            name: "Erroring.mkv",
+            status: 0u8,
+            error: 1,
+            error_string: "Tracker rejected passkey",
+        },
+    })
+    assert render_with_fake_shell(state) > 0u64
+    state.inspector_tab = .Files
+    assert render_with_fake_shell(state) > 0u64
+    state.inspector_tab = .Trackers
+    assert render_with_fake_shell(state) > 0u64
+    state.inspector_tab = .Peers
+    assert render_with_fake_shell(state) > 0u64
+}
+
+// ============================================================================
+// 8. All Six Modals (Including SearchRss 3 Tabs)
+// ============================================================================
+
+test "all six modals and SearchRss tabs render without trapping" {
+    let state = fresh_state()
+
+    // 1. Connection modal.
+    state.modal = .Connection
+    state.conn_draft = bitblood_desktop.state.ConnectionDraft.from_profile(sample_profile())
+    assert render_with_fake_shell(state) > 0u64
+
+    // 2. Add Torrent modal with picked files and fields populated.
+    state.modal = .AddTorrent
+    state.add_draft.uri.set("magnet:?xt=urn:btih:feedface")
+    state.add_draft.download_dir.set("/downloads")
+    state.add_draft.labels.set("tv, hd")
+    state.add_draft.torrent_paths = ["/tmp/first.torrent", "/tmp/second.torrent"]
+    state.add_draft.paused = true
+    assert render_with_fake_shell(state) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut state) >= 1u64 }
+
+    // 3. Settings modal with populated settings draft.
+    state.modal = .Settings
+    state.settings_draft = bitblood_desktop.state.SettingsDraft.from_settings(bitblood_desktop.models.SessionSettings {
+        download_dir: "/downloads",
+        incomplete_dir: "/incomplete",
+        incomplete_dir_enabled: true,
+        rename_partial_files: true,
+        start_added_torrents: false,
+        speed_limit_down_enabled: true,
+        speed_limit_down: 2_000,
+        speed_limit_up_enabled: true,
+        speed_limit_up: 500,
+        alt_speed_enabled: true,
+        alt_speed_down: 100,
+        alt_speed_up: 50,
+        alt_speed_time_enabled: true,
+        alt_speed_time_begin: 540,
+        alt_speed_time_end: 1020,
+        alt_speed_time_day: 127,
+        download_queue_enabled: true,
+        download_queue_size: 8,
+        seed_ratio_limited: true,
+        seed_ratio_limit: 2.5,
+        idle_seeding_limit_enabled: true,
+        idle_seeding_limit: 45,
+        peer_port: 51413u16,
+        peer_limit_global: 300,
+        peer_limit_per_torrent: 80,
+        encryption: "required",
+        dht_enabled: false,
+        pex_enabled: true,
+        lpd_enabled: true,
+        port_forwarding_enabled: true,
+        bind_interface: "wg0",
+        socks5_enabled: true,
+        socks5_host: "127.0.0.1",
+        socks5_port: 1080u16,
+        socks5_username: "user",
+        socks5_password: "pass",
+        blocklist_enabled: true,
+        blocklist_url: "https://list.example/blocklist",
+        streaming_enabled: true,
+        qbit_api_enabled: true,
+        script_torrent_done_enabled: true,
+        script_torrent_done_filename: "/scripts/done.sh",
+        webhook_url: "https://hook.example/notify",
+    })
+    assert render_with_fake_shell(state) > 0u64
+
+    // 4. Create .torrent modal.
+    state.modal = .CreateTorrent
+    state.create_draft.source_path.set("/media/movie")
+    state.create_draft.output_path.set("/out/movie.torrent")
+    state.create_draft.piece_size.set("262144")
+    state.create_draft.trackers.set("https://tracker.example/announce\nudp://tracker2.example:1337")
+    state.create_draft.webseeds.set("https://seed.example/movie")
+    state.create_draft.comment.set("Test torrent")
+    state.create_draft.format_index = 2u64
+    state.create_draft.is_private = true
+    assert render_with_fake_shell(state) > 0u64
+
+    // 5. Search & RSS modal across all three tabs with populated data.
+    state.modal = .SearchRss
+    state.search_rss_draft.search_query.set("ubuntu")
+    state.search_rss_draft.search_category.set("linux")
+    state.search_results = [
+        bitblood_desktop.models.SearchResultItem {
+            title: "Ubuntu 24.04 Desktop ISO",
+            size_bytes: 2_900_000_000,
+            seeders: 120,
+            peers: 30,
+            indexer_name: "MockIdx",
+            magnet_uri: "magnet:?xt=urn:btih:abc",
+            category: "linux",
+        },
+        bitblood_desktop.models.SearchResultItem {
+            title: "Ubuntu Server 24.04",
+            size_bytes: 1_500_000_000,
+            seeders: 45,
+            peers: 8,
+            indexer_name: "OtherIdx",
+            download_url: "https://dl.example/ubuntu.torrent",
+        },
+    ]
+    state.indexers = [
+        bitblood_desktop.models.IndexerEntry {
+            id: "idx-1",
+            name: "MockIdx",
+            url: "https://indexer.example",
+            api_key: "secret",
+            kind: "torznab",
+            enabled: true,
+        },
+    ]
+    state.rss = bitblood_desktop.models.RssStateSnapshot {
+        feeds: [
+            bitblood_desktop.models.RssFeedEntry {
+                id: "feed-1",
+                name: "Linux ISO Feed",
+                url: "https://feed.example/rss",
+                interval_secs: 900,
+                enabled: true,
+                last_error: "",
+            },
+            bitblood_desktop.models.RssFeedEntry {
+                id: "feed-2",
+                name: "Broken Feed",
+                url: "https://broken.example/rss",
+                interval_secs: 300,
+                enabled: false,
+                last_error: "HTTP 500",
+            },
+        ],
+        rules: [
+            bitblood_desktop.models.RssRuleEntry {
+                id: "rule-1",
+                name: "1080p TV",
+                enabled: true,
+                must_contain: "1080p",
+                must_not_contain: "cam",
+                use_glob: true,
+                download_dir: "/downloads/tv",
+                label: "tv",
+                paused: true,
+            },
+        ],
+    }
+    state.search_rss_draft.idx_name.set("NewIndexer")
+    state.search_rss_draft.idx_url.set("https://new.example")
+    state.search_rss_draft.idx_api_key.set("abc")
+    state.search_rss_draft.idx_kind_index = 1u64
+    state.search_rss_draft.rss_feed_name.set("NewFeed")
+    state.search_rss_draft.rss_feed_url.set("https://newfeed.example/rss")
+    state.search_rss_draft.rss_feed_interval.set("600")
+    state.search_rss_draft.rss_rule_name.set("RuleName")
+    state.search_rss_draft.rss_rule_must.set("2160p")
+    state.search_rss_draft.rss_rule_must_not.set("sample")
+    state.search_rss_draft.rss_rule_label.set("movies")
+    state.search_rss_draft.rss_rule_dir.set("/downloads/movies")
+    state.search_rss_draft.rss_rule_glob = true
+    state.search_rss_draft.rss_rule_paused = true
+
+    state.search_rss_tab = .Search
+    assert render_with_fake_shell(state) > 0u64
+    provide { ui.WindowHost } { assert exercise_headless_runner(mut state) >= 1u64 }
+    state.search_rss_tab = .Indexers
+    assert render_with_fake_shell(state) > 0u64
+    state.search_rss_tab = .Rss
+    assert render_with_fake_shell(state) > 0u64
+
+    // Empty-state variants for all three Search/RSS tabs.
+    state.search_results = []
+    state.indexers = []
+    state.rss = bitblood_desktop.models.RssStateSnapshot {}
+    state.search_rss_tab = .Search
+    assert render_with_fake_shell(state) > 0u64
+    state.search_rss_tab = .Indexers
+    assert render_with_fake_shell(state) > 0u64
+    state.search_rss_tab = .Rss
+    assert render_with_fake_shell(state) > 0u64
+
+    // 6. Confirm Delete modal.
+    state.modal = .ConfirmDelete {
+        ids: [1u64, 2u64, 3u64],
+        label: "Ubuntu.24.04.iso",
+    }
+    assert render_with_fake_shell(state) > 0u64
+}

@@ -95,21 +95,23 @@ test "merkle audit-path proofs: block proofs, piece proofs, and corrupt/forgery 
         let end = std.num.min(start + bitblood_proto.merkle.BLOCK_SIZE, data.len())
         let blk = data[start..end]
 
-        assert bitblood_proto.merkle.verify_block_proof(blk, bi, proof, root)
+        assert bitblood_proto.merkle.verify_block_proof(blk, bi, data.len(), proof, root)
+        assert bitblood_proto.merkle.verify_block_proof_checked(blk, bi, data.len(), proof, root)
 
         // Corrupt block rejected.
         let bad_blk = blk.to_vec()
         bad_blk[bad_blk.len() - 1] = bad_blk[bad_blk.len() - 1] ^ 0xFFu8
-        assert !bitblood_proto.merkle.verify_block_proof(bad_blk, bi, proof, root)
+        assert !bitblood_proto.merkle.verify_block_proof(bad_blk, bi, data.len(), proof, root)
+        assert !bitblood_proto.merkle.verify_block_proof_checked(bad_blk, bi, data.len(), proof, root)
 
         // Wrong index rejected (including out-of-range index >= 2^proof.len()).
-        assert !bitblood_proto.merkle.verify_block_proof(blk, bi + 1, proof, root)
-        assert !bitblood_proto.merkle.verify_block_proof(blk, 16 + bi, proof, root)
+        assert !bitblood_proto.merkle.verify_block_proof(blk, bi + 1, data.len(), proof, root)
+        assert !bitblood_proto.merkle.verify_block_proof(blk, 16 + bi, data.len(), proof, root)
 
         // Tampered proof sibling rejected.
         let bad_proof = proof.clone()
         bad_proof[0][0] = bad_proof[0][0] ^ 0x80u8
-        assert !bitblood_proto.merkle.verify_block_proof(blk, bi, bad_proof, root)
+        assert !bitblood_proto.merkle.verify_block_proof(blk, bi, data.len(), bad_proof, root)
     }
 
     // 2. Piece-level audit paths for every piece (including partial last piece!).
@@ -548,4 +550,387 @@ test "magnet parses v2-only urn:btmh:1220, hybrid btih+btmh, ws=, so=, and round
     assert (try bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:${v1_hex}&so=5-2")) is .Err(.InvalidEncoding)
     assert (try bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:${v1_hex}&so=0-100000")) is .Err(.InvalidEncoding)
     assert (try bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:${v1_hex}&so=abc")) is .Err(.InvalidEncoding)
+}
+
+test "C1 merkle forgery rejection, zero_hash cap, next_power_of_two safety, and O(N+k) padded root" {
+    // 1. Internal-node second-preimage forgery attack (64-byte left||right with empty/short proof).
+    let data = make_pattern(40000, 77u8) // 3 blocks (16384, 16384, 7232), tree depth = 2
+    let root = bitblood_proto.merkle.merkle_root(data)
+    let leaves = bitblood_proto.merkle.block_hashes(data)
+    let left_child = bitblood_proto.merkle.hash_pair(leaves[0], leaves[1])
+    let right_child = bitblood_proto.merkle.hash_pair(leaves[2], bitblood_proto.merkle.ZERO_HASH)
+    assert bitblood_proto.merkle.hash_pair(left_child, right_child) == root
+
+    // Forged 64-byte block = left_child || right_child has sha256(forged) == root!
+    let forged_root_preimage = std.bytes.Bytes.with_capacity(64)
+    forged_root_preimage.push_bytes(left_child)
+    forged_root_preimage.push_bytes(right_child)
+    let forged64 = forged_root_preimage.into_vec()
+    assert bitblood_proto.merkle.hash_block(forged64) == root
+
+    // Both verify_block_proof_checked and verify_block_proof MUST reject empty/short proof forgery!
+    assert !bitblood_proto.merkle.verify_block_proof_checked(forged64, 0, data.len(), [], root)
+    assert !bitblood_proto.merkle.verify_block_proof(forged64, 0, data.len(), [], root)
+
+    // Forged internal node at depth 1 (leaves[0] || leaves[1] with proof = [right_child]).
+    let forged_d1_buf = std.bytes.Bytes.with_capacity(64)
+    forged_d1_buf.push_bytes(leaves[0])
+    forged_d1_buf.push_bytes(leaves[1])
+    let forged_d1 = forged_d1_buf.into_vec()
+    assert !bitblood_proto.merkle.verify_block_proof_checked(forged_d1, 0, data.len(), [right_child], root)
+
+    // verify_piece_data and verify_piece_proof MUST reject 64-byte forgery on single-piece multi-block file!
+    let small2 = make_pattern(20000, 88u8)
+    let sroot = bitblood_proto.merkle.merkle_root(small2)
+    let sleaves = bitblood_proto.merkle.block_hashes(small2)
+    let sforged_buf = std.bytes.Bytes.with_capacity(64)
+    sforged_buf.push_bytes(sleaves[0])
+    sforged_buf.push_bytes(sleaves[1])
+    let sforged = sforged_buf.into_vec()
+    assert bitblood_proto.merkle.hash_block(sforged) == sroot
+    assert !bitblood_proto.merkle.verify_piece_data(sforged, sroot, 32768, small2.len())
+    assert !bitblood_proto.merkle.verify_piece_proof(sforged, 0, 32768, small2.len(), [], sroot)
+    // Wrong proof length (extra sibling on single-piece file) rejected!
+    assert !bitblood_proto.merkle.verify_piece_proof(small2, 0, 32768, small2.len(), [bitblood_proto.merkle.ZERO_HASH], sroot)
+    // Out-of-range piece_index rejected!
+    assert !bitblood_proto.merkle.verify_piece_proof(small2, 1, 32768, small2.len(), [], sroot)
+
+    // 2. zero_hash capped at height 63 (no CPU hang on u64::MAX).
+    let zh63 = bitblood_proto.merkle.zero_hash(63)
+    assert bitblood_proto.merkle.zero_hash(1000) == zh63
+    assert bitblood_proto.merkle.zero_hash(std.u64.MAX) == zh63
+
+    // 3. next_power_of_two safe near 1 << 63 (no trap).
+    let hi_bit: u64 = 1u64 << 63u64
+    assert bitblood_proto.merkle.next_power_of_two(hi_bit) == hi_bit
+    assert bitblood_proto.merkle.next_power_of_two(hi_bit - 1) == hi_bit
+    assert bitblood_proto.merkle.next_power_of_two(std.u64.MAX) == hi_bit
+    assert bitblood_proto.merkle.checked_next_power_of_two(hi_bit) == .Some(hi_bit)
+    assert bitblood_proto.merkle.checked_next_power_of_two(hi_bit + 1) == .None
+
+    // 4. O(N + k) merkle_root_padded handles huge target_leaves_pow2 = 1 << 40 instantaneously!
+    let one_leaf = bitblood_proto.merkle.hash_block(b"leaf")
+    let padded_root = bitblood_proto.merkle.merkle_root_padded([one_leaf], 1u64 << 40u64)
+    let expected_p = one_leaf
+    for h in 0..40 {
+        expected_p = bitblood_proto.merkle.hash_pair(expected_p, bitblood_proto.merkle.zero_hash(h))
+    }
+    assert padded_root == expected_p
+
+    // 5. verify_audit_path rejects proofs longer than MAX_MERKLE_HEIGHT (63).
+    let huge_proof = Vec.filled(64, bitblood_proto.merkle.ZERO_HASH)
+    assert !bitblood_proto.merkle.verify_audit_path(one_leaf, 0, huge_proof, padded_root)
+}
+
+test "C1 merkle property: random files verify all block and piece proofs and reject tampering" {
+    verify.property(seed: 5252, trials: 40) { mut t =>
+        let flen = t.uint_span(1, 90000)
+        let pl_exp = t.uint_span(0, 2)
+        let pl: u64 = bitblood_proto.merkle.BLOCK_SIZE << pl_exp
+        let seed_b = t.draw<u8>()
+        let data = make_pattern(flen, seed_b)
+        let root = bitblood_proto.merkle.merkle_root(data)
+        let leaves = bitblood_proto.merkle.block_hashes(data)
+        let layers = bitblood_proto.merkle.piece_layer_hashes(data, pl) ?? []
+        let height = bitblood_proto.merkle.log2_exact(pl / bitblood_proto.merkle.BLOCK_SIZE)
+        let recon = bitblood_proto.merkle.merkle_root_at_layer(layers, height)
+        if recon != root {
+            return false
+        }
+        let bi = t.uint_span(0, leaves.len() - 1)
+        let bproof = bitblood_proto.merkle.build_audit_path(leaves, bi) ?? []
+        let bs = bi * bitblood_proto.merkle.BLOCK_SIZE
+        let be = std.num.min(bs + bitblood_proto.merkle.BLOCK_SIZE, flen)
+        let b_ok = bitblood_proto.merkle.verify_block_proof_checked(data[bs..be], bi, flen, bproof, root)
+
+        let pi = t.uint_span(0, layers.len() - 1)
+        let pproof = bitblood_proto.merkle.build_piece_audit_path(layers, pi, pl) ?? []
+        let ps = pi * pl
+        let pe = std.num.min(ps + pl, flen)
+        let p_ok = bitblood_proto.merkle.verify_piece_proof(data[ps..pe], pi, pl, flen, pproof, root)
+        b_ok && p_ok
+    }
+}
+
+test "C2 BEP 52 70TB OOM protection, strict file tree/piece layers, hybrid bijection, and V2 restore" {
+    let dummy_root: [u8; 32] = [0x99u8; 32]
+
+    // 1. 70 TB V2 file claiming piece_length=16384 (~4.27B pieces) MUST fail immediately without OOM.
+    let ft_70tb = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("huge.bin"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: [],
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(70000000000000) },
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(dummy_root.to_vec()) },
+                    ]),
+                },
+            ]),
+        },
+    ])
+    let info_70tb = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("file tree"), value: move ft_70tb },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("huge.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(info_70tb), .None))
+        is .Err(.InvalidField { .. })
+
+    // 2. Non-integer "meta version": "2" MUST fail InvalidField (not silently fall back to V1).
+    let bad_mv = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(16) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_str("2") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("a.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x11u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(bad_mv), .None))
+        is .Err(.InvalidField { name: "meta version" })
+
+    // 3. Leaf dict in `file tree` with sibling key alongside "" MUST be rejected.
+    let ft_sib = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("a.bin"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: [],
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(100) },
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(dummy_root.to_vec()) },
+                    ]),
+                },
+                bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("sibling"),
+                    value: bitblood_proto.bencode.Value.from_dict([]),
+                },
+            ]),
+        },
+    ])
+    let info_sib = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("file tree"), value: move ft_sib },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("a.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(info_sib), .None))
+        is .Err(.InvalidField { name: "file tree" })
+
+    // 4. `file tree` leaf with attr="p" (padding) and non-UTF-8 key MUST be rejected.
+    let ft_pad = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("p.bin"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: [],
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("attr"), value: bitblood_proto.bencode.Value.from_str("p") },
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(100) },
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(dummy_root.to_vec()) },
+                    ]),
+                },
+            ]),
+        },
+    ])
+    let info_pad = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("file tree"), value: move ft_pad },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("p.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(info_pad), .None))
+        is .Err(.InvalidField { name: "file tree.attr" })
+
+    let ft_bad_utf8 = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: [0xFFu8, 0xFEu8],
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: [],
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(100) },
+                        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(dummy_root.to_vec()) },
+                    ]),
+                },
+            ]),
+        },
+    ])
+    let info_bad_utf8 = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("file tree"), value: move ft_bad_utf8 },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("pack") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(info_bad_utf8), .None))
+        is .Err(.InvalidField { name: "file tree" })
+
+    // 5. Missing `piece layers` for multi-piece V2 file, and single-piece file in `piece layers`, MUST be rejected!
+    let data_multi = make_pattern(40000, 41u8)
+    let root_multi = bitblood_proto.merkle.merkle_root(data_multi)
+    let info_mp = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("file tree"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("mp.bin"),
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry {
+                            key: [],
+                            value: bitblood_proto.bencode.Value.from_dict([
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(40000) },
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(root_multi.to_vec()) },
+                            ]),
+                        },
+                    ]),
+                },
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("mp.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    let raw_missing_pl = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("info"), value: move info_mp },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece layers"), value: bitblood_proto.bencode.Value.from_dict([]) },
+    ]))
+    assert (try bitblood_proto.metainfo.parse_torrent(raw_missing_pl))
+        is .Err(.InvalidField { name: "piece layers" })
+
+    // Single-piece V2 file with an entry in `piece layers` MUST be rejected.
+    let data_sp = make_pattern(8000, 42u8)
+    let root_sp = bitblood_proto.merkle.merkle_root(data_sp)
+    let info_sp = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("file tree"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("sp.bin"),
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry {
+                            key: [],
+                            value: bitblood_proto.bencode.Value.from_dict([
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8000) },
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(root_sp.to_vec()) },
+                            ]),
+                        },
+                    ]),
+                },
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("sp.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+    ])
+    let raw_sp_with_pl = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("info"), value: move info_sp },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("piece layers"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: root_sp.to_vec(),
+                    value: bitblood_proto.bencode.Value.from_bytes(root_sp.to_vec()),
+                },
+            ]),
+        },
+    ]))
+    assert (try bitblood_proto.metainfo.parse_torrent(raw_sp_with_pl))
+        is .Err(.InvalidField { name: "piece layers" })
+
+    // 6. Hybrid bijection: extra v1 non-padding file absent from `file tree` MUST be rejected!
+    let hyb_extra_v1_valid_paths = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("file tree"),
+            value: bitblood_proto.bencode.Value.from_dict([
+                bitblood_proto.bencode.DictEntry {
+                    key: std.bytes.of_str("a.bin"),
+                    value: bitblood_proto.bencode.Value.from_dict([
+                        bitblood_proto.bencode.DictEntry {
+                            key: [],
+                            value: bitblood_proto.bencode.Value.from_dict([
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+                                bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces root"), value: bitblood_proto.bencode.Value.from_bytes(dummy_root.to_vec()) },
+                            ]),
+                        },
+                    ]),
+                },
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("a.bin")]) },
+                ]),
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("extra_v1_only.bin")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("meta version"), value: bitblood_proto.bencode.Value.from_int(2) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("hyb") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(40, 0x11u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(hyb_extra_v1_valid_paths), .None))
+        is .Err(.InvalidField { name: "file tree" })
+
+    // 7. restore_from_raw_info verifies full SHA-256 info_hash_v2 and guards piece_size/v2_piece_hash.
+    let v2_raw = build_v2_single_file_torrent_raw("v2rest.bin", data_multi, 16384, .None)
+    let v2_meta = bitblood_proto.metainfo.parse_torrent(v2_raw)?
+    let saved_raw_info = v2_meta.raw_info.clone()
+    assert v2_meta.piece_size(999) == 0
+    assert v2_meta.piece_size(std.u64.MAX) == 0
+    assert v2_meta.v2_piece_hash(std.u64.MAX).is_none()
+    v2_meta.compact_for_seeding()
+    assert v2_meta.is_compacted()
+    // Tampering info_hash_v2 tail byte (beyond truncated 20-byte prefix) MUST fail restore!
+    if v2_meta.info_hash_v2 is .Some(h2) {
+        let bad_h2 = h2
+        bad_h2[31] = bad_h2[31] ^ 0x01u8
+        let forged_meta = v2_meta.clone()
+        forged_meta.info_hash_v2 = .Some(bad_h2)
+        assert !forged_meta.restore_from_raw_info(saved_raw_info)
+    }
+    assert v2_meta.restore_from_raw_info(saved_raw_info)
+    assert !v2_meta.is_compacted()
+}
+
+test "C4 + M5 magnet so= DoS protection, case-insensitivity, literal plus preservation, duplicate xt, and x.pe validation" {
+    let v1_a = "0123456789abcdef0123456789abcdef01234567"
+    let v1_b = "fedcba9876543210fedcba9876543210fedcba98"
+    let v2_a = "cafebabedeadbeef0123456789abcdef00112233445566778899aabbccddeeff"
+    let v2_b = "00112233445566778899aabbccddeeffcafebabedeadbeef0123456789abcdef"
+
+    // 1. Repeated overlapping `so=` ranges exceeding MAX_SELECT_ONLY total expanded elements fail immediately!
+    let dos_uri = "magnet:?xt=urn:btih:${v1_a}&so=0-32767,0-32767,0-32767"
+    assert (try bitblood_proto.magnet.parse_magnet(dos_uri)) is .Err(.InvalidEncoding)
+
+    // 2. Case-insensitive scheme and query keys, '+' -> ' ' ONLY in dn, literal '+' preserved in tr/ws.
+    let mixed_uri = "MAGNET:?XT=urn:btih:${v1_a}&DN=My+File+Name&TR=https%3A%2F%2Ftr.example%2Fann%3Fkey%3Da+b&WS=https%3A%2F%2Fcdn.example%2Fa+b.iso&SO=0,2-3&X.PE=198.51.100.1:6881&X.PE=%5B2001%3Adb8%3A%3A1%5D%3A51413&X.PE=bad:0&X.PE=bad:70000&X.PE=evil/path:80"
+    let m = bitblood_proto.magnet.parse_magnet(mixed_uri)?
+    assert m.info_hash_hex == v1_a
+    assert m.display_name == .Some("My File Name")
+    assert m.trackers == ["https://tr.example/ann?key=a+b"]
+    assert m.web_seeds == ["https://cdn.example/a+b.iso"]
+    assert m.select_only == [0, 2, 3]
+    assert m.peers == ["198.51.100.1:6881", "[2001:db8::1]:51413"]
+
+    // 3. Conflicting duplicate btih or btmh rejected; identical duplicates accepted.
+    assert (try bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:${v1_a}&xt=urn:btih:${v1_b}"))
+        is .Err(.InvalidInfoHash)
+    assert (try bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btmh:1220${v2_a}&xt=urn:btmh:1220${v2_b}"))
+        is .Err(.InvalidInfoHash)
+    let dup_ok = bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:${v1_a}&xt=urn:btih:${v1_a}")?
+    assert dup_ok.info_hash_hex == v1_a
+
+    // 4. to_magnet_uri formats from raw hash bytes rather than potentially diverged info_hash_hex.
+    let diverged = m.clone()
+    diverged.info_hash_hex = "ffffffffffffffffffffffffffffffffffffffff"
+    let uri_out = diverged.to_magnet_uri()
+    assert uri_out.contains("urn:btih:${v1_a}")
+    assert !uri_out.contains("ffffffffffffffffffffffffffffffffffffffff")
 }

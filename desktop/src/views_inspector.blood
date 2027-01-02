@@ -1,0 +1,709 @@
+namespace bitblood_desktop.views_inspector
+
+// ============================================================================
+// Formatting & State Helpers
+// ============================================================================
+
+priv fn muted_style(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    theme: ui.tokens.Theme,
+) -> ui.StyleId {
+    let kt = ui.kit.kit_theme(theme)
+    v.style(ui.Style { color: .Some(kt.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+}
+
+priv fn strong_style(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    theme: ui.tokens.Theme,
+) -> ui.StyleId {
+    let kt = ui.kit.kit_theme(theme)
+    v.style(ui.Style { color: .Some(kt.text), font: ui.Font.sized(13.0, ui.FACE_BOLD) })
+}
+
+priv fn inspector_tab_index(tab: bitblood_desktop.models.InspectorTab) -> u64 {
+    match tab {
+        .Info => 0,
+        .Files => 1,
+        .Trackers => 2,
+        .Peers => 3,
+    }
+}
+
+priv fn check_state(checked: bool) -> ui.kit.CheckState {
+    if checked {
+        .Checked
+    } else {
+        .Unchecked
+    }
+}
+
+priv fn clamp_mode(mode: u64) -> u64 {
+    if mode > 2 { 0 } else { mode }
+}
+
+priv fn detail_subtitle(d: bitblood_desktop.models.TorrentDetail) -> str {
+    let percent = bitblood_desktop.models.fmt_percent(d.summary.percent_done * 100.0)
+    let size = bitblood_desktop.models.fmt_bytes(d.summary.total_size)
+    let down = bitblood_desktop.models.fmt_speed(d.summary.rate_download)
+    let up = bitblood_desktop.models.fmt_speed(d.summary.rate_upload)
+    let status = bitblood_desktop.models.status_label(d.summary.status)
+    "${status} · ${percent} of ${size} · ↓ ${down} · ↑ ${up}"
+}
+
+priv fn file_ratio(f: bitblood_desktop.models.TorrentFileInfo) -> f64 {
+    if f.length == 0 {
+        return 0.0
+    }
+    let ratio = f.bytes_completed.to_f64() / f.length.to_f64()
+    if ratio < 0.0 {
+        0.0
+    } else if ratio > 1.0 {
+        1.0
+    } else {
+        ratio
+    }
+}
+
+priv fn priority_choice(priority: i64) -> u64 {
+    if priority < 0 {
+        0
+    } else if priority > 0 {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn priority_from_choice(choice: u64) -> i64 {
+    if choice == 0 {
+        -1
+    } else if choice == 2 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn tracker_status(tr: bitblood_desktop.models.TorrentTrackerInfo) -> str {
+    if !tr.has_announced {
+        "Pending"
+    } else if tr.last_announce_succeeded {
+        "OK"
+    } else if tr.last_announce_result.is_empty() {
+        "Error"
+    } else {
+        tr.last_announce_result.clone()
+    }
+}
+
+priv fn tracker_badge_tone(tr: bitblood_desktop.models.TorrentTrackerInfo) -> ui.kit.BadgeTone {
+    if !tr.has_announced {
+        .Neutral
+    } else if tr.last_announce_succeeded {
+        .Ok
+    } else {
+        .Danger
+    }
+}
+
+priv fn fmt_tracker_count(value: i64) -> str {
+    if value < 0 {
+        "?"
+    } else {
+        "${value}"
+    }
+}
+
+// ============================================================================
+// Tab 0 — Info & Controls
+// ============================================================================
+
+priv fn draw_info_tab(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    state: bitblood_desktop.state.AppState,
+    d: bitblood_desktop.models.TorrentDetail,
+    theme: ui.tokens.Theme,
+) {
+    let muted = muted_style(mut v, theme)
+    let strong = strong_style(mut v, theme)
+    let sm = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let sm_primary = ui.kit.ButtonStyle { kind: .Primary, size: .Sm }
+
+    ui.kit.card_toned(mut v, "inspector_meta_card", .Elevated, theme) { mut v =>
+        ui.kit.section_heading(mut v, "inspector_meta_heading", "Metadata", theme)
+
+        v.row("inspector_hash_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("inspector_hash_label", "Info Hash", muted)
+            v.text("inspector_hash_value", d.summary.hash_string.clone(), strong)
+        }
+
+        v.row("inspector_dir_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("inspector_dir_label", "Download Dir", muted)
+            v.text("inspector_dir_value", d.summary.download_dir.clone(), strong)
+            ui.kit.button(
+                mut v,
+                "inspector_reveal_dir",
+                "Reveal",
+                sm,
+                theme,
+                bitblood_desktop.state.Msg.RevealDownloadDir { path: d.summary.download_dir.clone() },
+            )
+        }
+
+        let size_line = "${bitblood_desktop.models.fmt_bytes(d.summary.total_size)} (${d.piece_count} x ${bitblood_desktop.models.fmt_bytes(d.piece_size)})"
+        v.row("inspector_size_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("inspector_size_label", "Size / Pieces", muted)
+            v.text("inspector_size_value", size_line, strong)
+        }
+
+        v.row("inspector_private_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("inspector_private_label", "Private", muted)
+            let private_text = if d.summary.is_private { "Yes" } else { "No" }
+            v.text("inspector_private_value", private_text, strong)
+        }
+
+        v.row("inspector_queue_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("inspector_queue_label", "Queue Position", muted)
+            v.text("inspector_queue_value", "#${d.summary.queue_position}", strong)
+        }
+
+        if !d.summary.error_string.is_empty() {
+            ui.kit.callout(
+                mut v,
+                "inspector_error_callout",
+                .Danger,
+                "Error",
+                d.summary.error_string.clone(),
+                theme,
+            )
+        }
+
+        v.row("inspector_quick_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            ui.kit.button(mut v, "inspector_copy_magnet", "Copy Magnet", sm, theme, bitblood_desktop.state.Msg.CopyMagnet)
+            ui.kit.button(
+                mut v,
+                "inspector_queue_top",
+                "Queue Top",
+                sm,
+                theme,
+                bitblood_desktop.state.Msg.QueueMove { method: "queue-move-top", id: d.summary.id },
+            )
+            ui.kit.button(
+                mut v,
+                "inspector_queue_up",
+                "Up",
+                sm,
+                theme,
+                bitblood_desktop.state.Msg.QueueMove { method: "queue-move-up", id: d.summary.id },
+            )
+            ui.kit.button(
+                mut v,
+                "inspector_queue_down",
+                "Down",
+                sm,
+                theme,
+                bitblood_desktop.state.Msg.QueueMove { method: "queue-move-down", id: d.summary.id },
+            )
+            ui.kit.button(
+                mut v,
+                "inspector_queue_bottom",
+                "Bottom",
+                sm,
+                theme,
+                bitblood_desktop.state.Msg.QueueMove { method: "queue-move-bottom", id: d.summary.id },
+            )
+        }
+
+        ui.kit.switch_compact(
+            mut v,
+            "inspector_sequential",
+            "Sequential Download",
+            d.summary.sequential_download,
+            bitblood_desktop.state.Msg.ToggleSequential {
+                id: d.summary.id,
+                enabled: !d.summary.sequential_download,
+            },
+            theme,
+        )
+    }
+
+    ui.kit.card_toned(mut v, "inspector_labels_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "inspector_labels_heading", "Labels", theme)
+        ui.kit.field(
+            mut v,
+            "inspector_labels_field",
+            "Labels (comma separated)",
+            state.inspector_draft.labels.clone(),
+            theme,
+        ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+            id: bitblood_desktop.state.FieldId.InspLabels,
+            change: change,
+        } }
+        v.row("inspector_labels_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "inspector_save_labels",
+                "Save Labels",
+                sm_primary,
+                theme,
+                bitblood_desktop.state.Msg.SaveInspectorLabels,
+            )
+        }
+    }
+
+    ui.kit.card_toned(mut v, "inspector_move_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "inspector_move_heading", "Move Location", theme)
+        ui.kit.field(
+            mut v,
+            "inspector_location_field",
+            "Destination Directory",
+            state.inspector_draft.location.clone(),
+            theme,
+        ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+            id: bitblood_desktop.state.FieldId.InspLocation,
+            change: change,
+        } }
+        v.row("inspector_move_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.checkbox(
+                mut v,
+                "inspector_move_data",
+                "Move Data",
+                check_state(state.inspector_draft.move_data),
+                bitblood_desktop.state.Msg.ToggleInspMoveData,
+                theme,
+            )
+            ui.kit.button(
+                mut v,
+                "inspector_move_apply",
+                "Apply",
+                sm_primary,
+                theme,
+                bitblood_desktop.state.Msg.MoveInspectorLocation,
+            )
+        }
+    }
+
+    ui.kit.card_toned(mut v, "inspector_limits_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "inspector_limits_heading", "Speed & Ratio Limits", theme)
+
+        v.row("inspector_dl_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.checkbox(
+                mut v,
+                "inspector_dl_limited",
+                "Download Limit",
+                check_state(state.inspector_draft.dl_limited),
+                bitblood_desktop.state.Msg.ToggleInspDlLimited,
+                theme,
+            )
+            ui.kit.field(
+                mut v,
+                "inspector_dl_field",
+                "KB/s",
+                state.inspector_draft.dl_limit.clone(),
+                theme,
+            ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+                id: bitblood_desktop.state.FieldId.InspDlLimit,
+                change: change,
+            } }
+        }
+
+        v.row("inspector_ul_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.checkbox(
+                mut v,
+                "inspector_ul_limited",
+                "Upload Limit",
+                check_state(state.inspector_draft.ul_limited),
+                bitblood_desktop.state.Msg.ToggleInspUlLimited,
+                theme,
+            )
+            ui.kit.field(
+                mut v,
+                "inspector_ul_field",
+                "KB/s",
+                state.inspector_draft.ul_limit.clone(),
+                theme,
+            ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+                id: bitblood_desktop.state.FieldId.InspUlLimit,
+                change: change,
+            } }
+        }
+
+        v.text("inspector_ratio_mode_label", "Seed Ratio Mode", muted)
+        ui.kit.segments(
+            mut v,
+            "inspector_ratio_mode",
+            ["Global", "Override", "Unlimited"],
+            clamp_mode(state.inspector_draft.ratio_mode),
+            280.0,
+            theme,
+        ) { mode => bitblood_desktop.state.Msg.SetInspRatioMode { mode: mode } }
+        ui.kit.field(
+            mut v,
+            "inspector_ratio_field",
+            "Ratio Limit",
+            state.inspector_draft.ratio_limit.clone(),
+            theme,
+        ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+            id: bitblood_desktop.state.FieldId.InspRatioLimit,
+            change: change,
+        } }
+
+        v.text("inspector_idle_mode_label", "Seed Idle Mode", muted)
+        ui.kit.segments(
+            mut v,
+            "inspector_idle_mode",
+            ["Global", "Override", "Unlimited"],
+            clamp_mode(state.inspector_draft.idle_mode),
+            280.0,
+            theme,
+        ) { mode => bitblood_desktop.state.Msg.SetInspIdleMode { mode: mode } }
+        ui.kit.field(
+            mut v,
+            "inspector_idle_field",
+            "Idle Limit (min)",
+            state.inspector_draft.idle_limit.clone(),
+            theme,
+        ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+            id: bitblood_desktop.state.FieldId.InspIdleLimit,
+            change: change,
+        } }
+
+        ui.kit.checkbox(
+            mut v,
+            "inspector_honors_limits",
+            "Honors Session Limits",
+            check_state(state.inspector_draft.honors_session_limits),
+            bitblood_desktop.state.Msg.ToggleInspHonorsLimits,
+            theme,
+        )
+
+        v.row("inspector_limits_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "inspector_save_limits",
+                "Save Limits",
+                sm_primary,
+                theme,
+                bitblood_desktop.state.Msg.SaveInspectorLimits,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Tab 1 — Files
+// ============================================================================
+
+priv fn draw_files_tab(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    state: bitblood_desktop.state.AppState,
+    d: bitblood_desktop.models.TorrentDetail,
+    theme: ui.tokens.Theme,
+) {
+    let muted = muted_style(mut v, theme)
+    let sm = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+
+    if d.files.is_empty() {
+        ui.kit.empty_state(
+            mut v,
+            "inspector_files_empty",
+            "▤",
+            "Waiting for metadata",
+            "Files will appear once torrent metadata is available.",
+            "",
+            theme,
+            .None,
+        )
+        return
+    }
+
+    v.row("inspector_files_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        ui.kit.button(
+            mut v,
+            "inspector_want_all",
+            "Want All",
+            sm,
+            theme,
+            bitblood_desktop.state.Msg.SetAllFilesWanted { id: d.summary.id, wanted: true },
+        )
+        ui.kit.button(
+            mut v,
+            "inspector_unwant_all",
+            "Unwant All",
+            sm,
+            theme,
+            bitblood_desktop.state.Msg.SetAllFilesWanted { id: d.summary.id, wanted: false },
+        )
+    }
+
+    for f in d.files {
+        let fidx = f.index
+        let file_name = f.name.clone()
+        let wanted = f.wanted
+        let priority = f.priority
+        let bytes_completed = f.bytes_completed
+        let length = f.length
+        let ratio = file_ratio(f)
+        let percent_text = bitblood_desktop.models.fmt_percent(ratio * 100.0)
+        let bytes_text = "${bitblood_desktop.models.fmt_bytes(bytes_completed)} / ${bitblood_desktop.models.fmt_bytes(length)} (${percent_text})"
+        let choice = priority_choice(priority)
+        let streamable = bitblood_desktop.models.media_kind_for_name(file_name).is_some()
+            && state.session.streaming_enabled
+
+        ui.kit.card_toned(mut v, "file_${fidx}", .Outlined, theme) { mut v =>
+            v.row("file_${fidx}_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.col("file_${fidx}_wanted_wrap", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }) { mut v =>
+                    ui.kit.checkbox(
+                        mut v,
+                        "file_${fidx}_wanted",
+                        "",
+                        check_state(wanted),
+                        bitblood_desktop.state.Msg.SetFileWanted {
+                            id: d.summary.id,
+                            file_index: fidx,
+                            wanted: !wanted,
+                        },
+                        theme,
+                    )
+                }
+                v.text("file_${fidx}_name", file_name.clone(), ui.StyleId.none())
+            }
+
+            ui.kit.progress_bar(mut v, "file_${fidx}_progress", ratio.to_f32(), 0.0, theme)
+            v.text("file_${fidx}_bytes", bytes_text, muted)
+
+            v.row("file_${fidx}_priority_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("file_${fidx}_priority_label", "Priority", muted)
+                ui.kit.segments(
+                    mut v,
+                    "file_${fidx}_priority",
+                    ["Low", "Normal", "High"],
+                    choice,
+                    220.0,
+                    theme,
+                ) { picked => bitblood_desktop.state.Msg.SetFilePriority {
+                    id: d.summary.id,
+                    file_index: fidx,
+                    priority: priority_from_choice(picked),
+                } }
+            }
+
+            if streamable {
+                v.row("file_${fidx}_stream_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    ui.kit.button(
+                        mut v,
+                        "file_${fidx}_stream",
+                        "Stream",
+                        sm,
+                        theme,
+                        bitblood_desktop.state.Msg.StreamFile { id: d.summary.id, file_index: fidx },
+                    )
+                    ui.kit.button(
+                        mut v,
+                        "file_${fidx}_copy_url",
+                        "Copy URL",
+                        sm,
+                        theme,
+                        bitblood_desktop.state.Msg.CopyStreamUrl { id: d.summary.id, file_index: fidx },
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tab 2 — Trackers
+// ============================================================================
+
+priv fn draw_trackers_tab(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    state: bitblood_desktop.state.AppState,
+    d: bitblood_desktop.models.TorrentDetail,
+    theme: ui.tokens.Theme,
+) {
+    let muted = muted_style(mut v, theme)
+    let sm_primary = ui.kit.ButtonStyle { kind: .Primary, size: .Sm }
+    let sm_danger = ui.kit.ButtonStyle { kind: .Danger, size: .Sm }
+
+    v.row("inspector_tracker_add_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.field(
+            mut v,
+            "inspector_new_tracker_field",
+            "Add Tracker URL",
+            state.inspector_draft.new_tracker.clone(),
+            theme,
+        ) { move change => bitblood_desktop.state.Msg.FieldChanged {
+            id: bitblood_desktop.state.FieldId.InspNewTracker,
+            change: change,
+        } }
+        ui.kit.button(
+            mut v,
+            "inspector_add_tracker_button",
+            "Add Tracker",
+            sm_primary,
+            theme,
+            bitblood_desktop.state.Msg.AddTracker,
+        )
+    }
+
+    if d.trackers.is_empty() {
+        v.text("inspector_trackers_empty", "No trackers configured.", muted)
+        return
+    }
+
+    for tr in d.trackers {
+        let tracker_id = tr.id
+        let tier = tr.tier
+        let announce = tr.announce.clone()
+        let status = tracker_status(tr)
+        let tone = tracker_badge_tone(tr)
+        let peer_count = tr.last_announce_peer_count
+        let seeders = fmt_tracker_count(tr.seeder_count)
+        let leechers = fmt_tracker_count(tr.leecher_count)
+        let stats_text = "Peers ${peer_count} · S ${seeders} / L ${leechers}"
+
+        ui.kit.card_toned(mut v, "tracker_${tracker_id}", .Outlined, theme) { mut v =>
+            v.row("tracker_${tracker_id}_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("tracker_${tracker_id}_tier", "Tier #${tier}", muted)
+                ui.kit.badge(mut v, "tracker_${tracker_id}_badge", status.clone(), tone, theme)
+            }
+            v.text("tracker_${tracker_id}_url", announce.clone(), ui.StyleId.none())
+            v.row("tracker_${tracker_id}_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("tracker_${tracker_id}_stats", stats_text, muted)
+                ui.kit.button(
+                    mut v,
+                    "tracker_${tracker_id}_remove",
+                    "Remove",
+                    sm_danger,
+                    theme,
+                    bitblood_desktop.state.Msg.RemoveTracker { id: d.summary.id, tracker_id: tracker_id },
+                )
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tab 3 — Peers
+// ============================================================================
+
+priv fn draw_peers_tab(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    d: bitblood_desktop.models.TorrentDetail,
+    theme: ui.tokens.Theme,
+) {
+    let muted = muted_style(mut v, theme)
+
+    if d.peers.is_empty() {
+        ui.kit.empty_state(
+            mut v,
+            "inspector_peers_empty",
+            "◉",
+            "No connected peers",
+            "Peers will appear when the torrent connects to the swarm.",
+            "",
+            theme,
+            .None,
+        )
+        return
+    }
+
+    for i in 0..d.peers.len() {
+        let p = d.peers[i]
+        let address = p.address.clone()
+        let port = p.port
+        let client_name = p.client_name.clone()
+        let flag_str = p.flag_str.clone()
+        let is_incoming = p.is_incoming
+        let progress = bitblood_desktop.models.fmt_percent(p.progress * 100.0)
+        let down = bitblood_desktop.models.fmt_speed(p.rate_to_client)
+        let up = bitblood_desktop.models.fmt_speed(p.rate_to_peer)
+        let direction = if is_incoming { "Inbound" } else { "Outbound" }
+        let stats = "${progress} · ↓ ${down} · ↑ ${up}"
+
+        ui.kit.card_toned(mut v, "peer_${i}", .Outlined, theme) { mut v =>
+            v.row("peer_${i}_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let endpoint = bitblood_desktop.models.format_peer_address(address, port)
+                v.text("peer_${i}_addr", endpoint, ui.StyleId.none())
+                ui.kit.badge(mut v, "peer_${i}_dir", direction, .Neutral, theme)
+                if !flag_str.is_empty() {
+                    ui.kit.badge(mut v, "peer_${i}_flags", flag_str.clone(), .Accent, theme)
+                }
+            }
+            v.text("peer_${i}_client", client_name.clone(), muted)
+            v.text("peer_${i}_stats", stats, muted)
+        }
+    }
+}
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+pub fn draw_inspector(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let open = state.inspected_id.is_some()
+    let title = if state.inspected_detail is .Some(d) {
+        d.summary.name.clone()
+    } else {
+        "Torrent Inspector"
+    }
+    let spec = ui.kit.DrawerSpec {
+        edge: .Right,
+        size: 540.0,
+        dismiss_on_scrim: true,
+        dismiss_on_escape: true,
+    }
+
+    ui.kit.drawer(
+        mut v,
+        "torrent_inspector_drawer",
+        open,
+        title,
+        theme,
+        spec,
+        bitblood_desktop.state.Msg.CloseInspector,
+    ) { mut v =>
+        if state.inspected_detail is .Some(d) {
+            v.col("inspector_content", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                let subtitle = detail_subtitle(d)
+                let subtitle_style = muted_style(mut v, theme)
+                v.text("inspector_subtitle", subtitle, subtitle_style)
+
+                let active = inspector_tab_index(state.inspector_tab)
+                let files_tab = "Files (${d.files.len()})"
+                let trackers_tab = "Trackers (${d.trackers.len()})"
+                let peers_tab = "Peers (${d.peers.len()})"
+                ui.kit.tabs(
+                    mut v,
+                    "inspector_tabs",
+                    ["Info", files_tab, trackers_tab, peers_tab],
+                    active,
+                    .Underline,
+                    theme,
+                ) { idx => bitblood_desktop.state.Msg.SetInspectorTab { index: idx } }
+
+                v.scroll(
+                    "inspector_body",
+                    ui.Box { w: .Fill, h: .Fill, gap: 10.0 },
+                ) { mut v =>
+                    match state.inspector_tab {
+                        .Info => draw_info_tab(mut v, state, d, theme),
+                        .Files => draw_files_tab(mut v, state, d, theme),
+                        .Trackers => draw_trackers_tab(mut v, state, d, theme),
+                        .Peers => draw_peers_tab(mut v, d, theme),
+                    }
+                }
+            }
+        } else {
+            v.col("inspector_loading", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.text("inspector_loading_text", "Loading torrent details…", ui.StyleId.none())
+                ui.kit.skeleton_lines(mut v, "inspector_loading_lines", 5, 14.0, 10.0, theme)
+            }
+        }
+    }
+}

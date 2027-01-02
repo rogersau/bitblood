@@ -145,7 +145,7 @@ test "creator builds and round-trips V1, V2, and Hybrid single-file torrents + a
             trackers: ["http://t1.example.org/ann", "udp://t2.example.org:6969"],
             web_seeds: ["https://cdn1.example.org/distro.iso"],
             comment: "BitBlood V1 test",
-            created_by: "BitBlood/0.1.1",
+            created_by: "BitBlood/0.1.2",
             creation_date: .Some(1735590000),
             private: true,
             format: bitblood_proto.metainfo.TorrentFormat.V1,
@@ -160,7 +160,7 @@ test "creator builds and round-trips V1, V2, and Hybrid single-file torrents + a
         assert m1.info_hash_v2 == .None
         assert m1.is_private
         assert m1.comment == .Some("BitBlood V1 test")
-        assert m1.created_by == .Some("BitBlood/0.1.1")
+        assert m1.created_by == .Some("BitBlood/0.1.2")
         assert m1.creation_date == .Some(1735590000)
         assert m1.announce == .Some("http://t1.example.org/ann")
         assert m1.all_trackers().len() == 2

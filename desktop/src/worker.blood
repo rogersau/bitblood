@@ -1,0 +1,735 @@
+namespace bitblood_desktop.worker
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+priv fn error_text(err: bitblood_desktop.client.Error) -> str {
+    bitblood_desktop.client.Error.describe(err)
+}
+
+priv fn stamp_event(move ev: bitblood_desktop.models.WorkerEvent, epoch: u64) -> bitblood_desktop.models.WorkerEvent {
+    match move ev {
+        .Snapshot { snap, .. } => .Snapshot { snap: snap, conn_epoch: epoch },
+        .NotModified { used_sse, .. } => .NotModified { used_sse: used_sse, conn_epoch: epoch },
+        .ConnectionError { message, .. } => .ConnectionError { message: message, conn_epoch: epoch },
+        .InspectorLoaded { detail, .. } => .InspectorLoaded { detail: detail, conn_epoch: epoch },
+        .InspectorMissing { id, .. } => .InspectorMissing { id: id, conn_epoch: epoch },
+        .SessionLoaded { settings, .. } => .SessionLoaded { settings: settings, conn_epoch: epoch },
+        .ActionOk { message, refresh, .. } => .ActionOk { message: message, refresh: refresh, conn_epoch: epoch },
+        .ActionErr { message, .. } => .ActionErr { message: message, conn_epoch: epoch },
+        .TorrentCreated { resp, .. } => .TorrentCreated { resp: resp, conn_epoch: epoch },
+        .SearchResults { items, .. } => .SearchResults { items: items, conn_epoch: epoch },
+        .IndexersLoaded { items, .. } => .IndexersLoaded { items: items, conn_epoch: epoch },
+        .RssLoaded { rss, .. } => .RssLoaded { rss: rss, conn_epoch: epoch },
+    }
+}
+
+priv fn stamp_events(move events: Vec<bitblood_desktop.models.WorkerEvent>, epoch: u64) -> Vec<bitblood_desktop.models.WorkerEvent> {
+    let out: Vec<bitblood_desktop.models.WorkerEvent> = []
+    for ev in move events {
+        out.push(stamp_event(move ev, epoch))
+    }
+    out
+}
+
+priv fn push_inspector_result(
+    mut out: Vec<bitblood_desktop.models.WorkerEvent>,
+    id: u64,
+    move res: Result<Option<bitblood_desktop.models.TorrentDetail>, bitblood_desktop.client.Error>,
+) {
+    match move res {
+        .Ok(.Some(detail)) => {
+            out.push(bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: detail })
+        },
+        .Ok(.None) => {
+            out.push(bitblood_desktop.models.WorkerEvent.InspectorMissing { id: id })
+        },
+        .Err(err) => {
+            out.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                message: error_text(err),
+            })
+        },
+    }
+}
+
+priv fn append_inspector_refresh(
+    mut client: bitblood_desktop.client.DaemonClient,
+    id: u64,
+    mut out: Vec<bitblood_desktop.models.WorkerEvent>,
+) needs { http.Client } {
+    let res = try client.fetch_inspector(id)
+    match res {
+        .Ok(.Some(detail)) => {
+            out.push(bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: detail })
+        },
+        .Ok(.None) => {
+            out.push(bitblood_desktop.models.WorkerEvent.InspectorMissing { id: id })
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn poll_events(
+    mut client: bitblood_desktop.client.DaemonClient,
+    force_full: bool,
+    inspected_id: Option<u64>,
+) -> Vec<bitblood_desktop.models.WorkerEvent> needs { http.Client } {
+    let events: Vec<bitblood_desktop.models.WorkerEvent> = []
+    let res = try client.poll_snapshot(force_full)
+    match res {
+        .Ok(bitblood_desktop.client.PollResult.Snapshot { snap }) => {
+            events.push(bitblood_desktop.models.WorkerEvent.Snapshot { snap: snap })
+        },
+        .Ok(bitblood_desktop.client.PollResult.NotModified { used_sse }) => {
+            events.push(bitblood_desktop.models.WorkerEvent.NotModified { used_sse: used_sse })
+        },
+        .Err(err) => {
+            events.push(bitblood_desktop.models.WorkerEvent.ConnectionError {
+                message: error_text(err),
+            })
+            return events
+        },
+    }
+    if inspected_id is .Some(tid) {
+        let inspector_res = try client.fetch_inspector(tid)
+        push_inspector_result(mut events, tid, inspector_res)
+    }
+    events
+}
+
+// ============================================================================
+// Command Dispatcher
+// ============================================================================
+
+pub fn handle_command(
+    mut client: bitblood_desktop.client.DaemonClient,
+    move cmd: bitblood_desktop.models.WorkerCommand,
+) -> Vec<bitblood_desktop.models.WorkerEvent> needs { http.Client, std.sys.Fs } {
+    let epoch = cmd.conn_epoch()
+    let events: Vec<bitblood_desktop.models.WorkerEvent> = []
+    match move cmd {
+        .Configure { profile, .. } => {
+            client.reconfigure(profile)
+            return stamp_events(poll_events(mut client, true, .None), epoch)
+        },
+        .Refresh { force_full, inspected_id, .. } => {
+            return stamp_events(poll_events(mut client, force_full, inspected_id), epoch)
+        },
+        .FetchInspector { id } => {
+            let res = try client.fetch_inspector(id)
+            push_inspector_result(mut events, id, res)
+        },
+        .FetchSession => {
+            match try client.fetch_session() {
+                .Ok(settings) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.SessionLoaded { settings: settings })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SaveSession { settings } => {
+            match try client.save_session(settings) {
+                .Ok(()) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Settings saved.",
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .ToggleAltSpeed { enabled } => {
+            match try client.set_alt_speed(enabled) {
+                .Ok(()) => {
+                    let message = if enabled {
+                        "Alt-Speed enabled."
+                    } else {
+                        "Alt-Speed disabled."
+                    }
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: message,
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .TorrentAction { method, ids } => {
+            match try client.torrent_action(method, ids.view_of()) {
+                .Ok(()) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Torrent action applied.",
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .RemoveTorrents { ids, delete_local_data } => {
+            match try client.remove_torrents(ids.view_of(), delete_local_data) {
+                .Ok(()) => {
+                    let message = if delete_local_data {
+                        "Torrents and local data removed."
+                    } else {
+                        "Torrents removed."
+                    }
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: message,
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .AddTorrent { req, .. } => {
+            if !req.uri.is_empty() {
+                let uri_res = try client.add_torrent_uri(
+                    req.uri,
+                    req.download_dir,
+                    req.labels.view_of(),
+                    req.paused,
+                )
+                match uri_res {
+                    .Ok(outcome) => {
+                        let message = if outcome.duplicate {
+                            "Already present: ${outcome.name}"
+                        } else {
+                            "Added: ${outcome.name}"
+                        }
+                        events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                            message: message,
+                            refresh: true,
+                        })
+                    },
+                    .Err(err) => {
+                        events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                            message: error_text(err),
+                        })
+                    },
+                }
+            }
+            for path in req.torrent_paths {
+                let stat_res = try std.sys.Fs.stat(path)
+                match stat_res {
+                    .Ok(st) => {
+                        if st.len > 10_485_760u64 {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: "Failed to read ${path}: file exceeds 10 MiB limit",
+                            })
+                        } else {
+                            let read_res = try std.sys.Fs.read(path)
+                            match read_res {
+                                .Ok(raw) => {
+                                    let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+                                    let meta_res = try client.add_torrent_metainfo(
+                                        encoded,
+                                        path,
+                                        req.download_dir,
+                                        req.labels.view_of(),
+                                        req.paused,
+                                    )
+                                    match meta_res {
+                                        .Ok(outcome) => {
+                                            let message = if outcome.duplicate {
+                                                "Already present: ${outcome.name}"
+                                            } else {
+                                                "Added: ${outcome.name}"
+                                            }
+                                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                                message: message,
+                                                refresh: true,
+                                            })
+                                        },
+                                        .Err(err) => {
+                                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                                message: error_text(err),
+                                            })
+                                        },
+                                    }
+                                },
+                                .Err(err) => {
+                                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                        message: "Failed to read ${path}: ${err}",
+                                    })
+                                },
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                            message: "Failed to read ${path}: ${err}",
+                        })
+                    },
+                }
+            }
+        },
+        .SetFileWanted { id, file_indices, wanted } => {
+            match try client.set_file_wanted(id, file_indices.view_of(), wanted) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "File selection updated.",
+                        refresh: false,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SetFilePriority { id, file_index, priority } => {
+            match try client.set_file_priority(id, file_index, priority) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "File priority updated.",
+                        refresh: false,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .AddTracker { id, url } => {
+            match try client.add_tracker(id, url) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Tracker added.",
+                        refresh: false,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .RemoveTracker { id, tracker_id } => {
+            match try client.remove_tracker(id, tracker_id) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Tracker removed.",
+                        refresh: false,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SetSequential { id, enabled } => {
+            match try client.set_sequential(id, enabled) {
+                .Ok(()) => {
+                    let message = if enabled {
+                        "Sequential download enabled."
+                    } else {
+                        "Sequential download disabled."
+                    }
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: message,
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SetLabels { id, labels } => {
+            match try client.set_labels(id, labels.view_of()) {
+                .Ok(()) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Labels saved.",
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .MoveLocation { id, location, move_data } => {
+            match try client.move_location(id, location, move_data) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Location updated.",
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SaveTorrentLimits { update } => {
+            match try client.save_torrent_limits(update) {
+                .Ok(()) => {
+                    append_inspector_refresh(mut client, update.id, mut events)
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: "Torrent limits saved.",
+                        refresh: true,
+                    })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .CreateTorrent { req } => {
+            match try client.create_torrent(req) {
+                .Ok(resp) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.TorrentCreated { resp: resp })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .SearchIndexers { query, category } => {
+            match try client.search_indexers(query, category) {
+                .Ok(items) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.SearchResults { items: items })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .LoadIndexers => {
+            match try client.load_indexers() {
+                .Ok(items) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.IndexersLoaded { items: items })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .AddIndexer { entry } => {
+            match try client.add_indexer(entry) {
+                .Ok(()) => {
+                    match try client.load_indexers() {
+                        .Ok(items) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.IndexersLoaded {
+                                items: items,
+                            })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "Indexer saved.",
+                                refresh: false,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .DeleteIndexer { id } => {
+            match try client.delete_indexer(id) {
+                .Ok(()) => {
+                    match try client.load_indexers() {
+                        .Ok(items) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.IndexersLoaded {
+                                items: items,
+                            })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "Indexer deleted.",
+                                refresh: false,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .LoadRss => {
+            match try client.load_rss() {
+                .Ok(rss) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.RssLoaded { rss: rss })
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .AddRssFeed { feed } => {
+            match try client.add_rss_feed(feed) {
+                .Ok(()) => {
+                    match try client.load_rss() {
+                        .Ok(rss) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.RssLoaded { rss: rss })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "RSS feed saved.",
+                                refresh: false,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .AddRssRule { rule } => {
+            match try client.add_rss_rule(rule) {
+                .Ok(()) => {
+                    match try client.load_rss() {
+                        .Ok(rss) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.RssLoaded { rss: rss })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "RSS rule saved.",
+                                refresh: false,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .DeleteRss { kind, id } => {
+            match try client.delete_rss(kind, id) {
+                .Ok(()) => {
+                    match try client.load_rss() {
+                        .Ok(rss) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.RssLoaded { rss: rss })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "RSS entry deleted.",
+                                refresh: false,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .PollRss => {
+            match try client.poll_rss() {
+                .Ok((feeds_polled, added)) => {
+                    match try client.load_rss() {
+                        .Ok(rss) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.RssLoaded { rss: rss })
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionOk {
+                                message: "RSS poll complete (${feeds_polled} feed(s), ${added} added).",
+                                refresh: true,
+                            })
+                        },
+                        .Err(err) => {
+                            events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                                message: error_text(err),
+                            })
+                        },
+                    }
+                },
+                .Err(err) => {
+                    events.push(bitblood_desktop.models.WorkerEvent.ActionErr {
+                        message: error_text(err),
+                    })
+                },
+            }
+        },
+        .Shutdown => (),
+    }
+    stamp_events(events, epoch)
+}
+
+// ============================================================================
+// Background Worker Loop & UI Drain
+// ============================================================================
+
+pub fn run_worker_loop(
+    profile: bitblood_desktop.models.ConnectionProfile,
+    cmd_rx: std.sync.Receiver<bitblood_desktop.models.WorkerCommand>,
+    evt_tx: std.sync.Sink<bitblood_desktop.models.WorkerEvent>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { http.Client, std.sys.Fs } {
+    defer std.sync.Shared.release_atomic(move stop_flag)
+    let client = bitblood_desktop.client.DaemonClient.new(profile)
+    loop {
+        let cmd_opt: Option<bitblood_desktop.models.WorkerCommand> = try {
+            .Some(cmd_rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(first_cmd) = cmd_opt else { break }
+        let batch: Vec<bitblood_desktop.models.WorkerCommand> = []
+        batch.push(move first_cmd)
+        loop {
+            match cmd_rx.try_recv() {
+                .Ok(next) => batch.push(move next),
+                .Err(_) => break,
+            }
+        }
+        let stopped = std.sync.Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+        let has_refresh = false
+        let refresh_force = false
+        let refresh_inspected: Option<u64> = .None
+        let refresh_epoch = 0u64
+        let saw_shutdown = for item in move batch {
+            match move item {
+                .Shutdown => break true,
+                .Refresh { force_full, inspected_id, conn_epoch } => {
+                    let stopping_now = std.sync.Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+                    if stopped || stopping_now {
+                        continue
+                    }
+                    if has_refresh {
+                        if force_full { refresh_force = true }
+                        if inspected_id is .Some(id) { refresh_inspected = .Some(id) }
+                        if conn_epoch > refresh_epoch { refresh_epoch = conn_epoch }
+                    } else {
+                        has_refresh = true
+                        refresh_force = force_full
+                        refresh_inspected = inspected_id
+                        refresh_epoch = conn_epoch
+                    }
+                },
+                other => {
+                    if has_refresh {
+                        let stopping_now = std.sync.Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+                        if !stopped && !stopping_now {
+                            let rcmd = bitblood_desktop.models.WorkerCommand.Refresh {
+                                force_full: refresh_force,
+                                inspected_id: refresh_inspected,
+                                conn_epoch: refresh_epoch,
+                            }
+                            let rev = handle_command(mut client, move rcmd)
+                            for ev in move rev {
+                                let _ = evt_tx.send(move ev)
+                            }
+                        }
+                        has_refresh = false
+                        refresh_force = false
+                        refresh_inspected = .None
+                        refresh_epoch = 0u64
+                    }
+                    let events = handle_command(mut client, move other)
+                    for ev in move events {
+                        let _ = evt_tx.send(move ev)
+                    }
+                },
+            }
+        } else {
+            false
+        }
+        if has_refresh && !saw_shutdown {
+            let stopping_now = std.sync.Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+            if !stopped && !stopping_now {
+                let rcmd = bitblood_desktop.models.WorkerCommand.Refresh {
+                    force_full: refresh_force,
+                    inspected_id: refresh_inspected,
+                    conn_epoch: refresh_epoch,
+                }
+                let rev = handle_command(mut client, move rcmd)
+                for ev in move rev {
+                    let _ = evt_tx.send(move ev)
+                }
+            }
+        }
+        if saw_shutdown {
+            break
+        }
+    }
+}
+
+pub fn drain_events(
+    evt_rx: std.sync.Receiver<bitblood_desktop.models.WorkerEvent>,
+) -> Vec<bitblood_desktop.models.WorkerEvent> {
+    let out: Vec<bitblood_desktop.models.WorkerEvent> = []
+    loop {
+        match evt_rx.try_recv() {
+            .Ok(ev) => out.push(move ev),
+            .Err(_) => break,
+        }
+    }
+    out
+}

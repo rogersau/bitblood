@@ -1,0 +1,1424 @@
+namespace bitblood_desktop.views_modals
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+priv fn ui_theme(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme {
+        ui.tokens.Theme.Dark => ui.Theme.dark(),
+        ui.tokens.Theme.Light => ui.Theme.light(),
+    }
+}
+
+priv fn btn_style(kind: ui.kit.ButtonKind) -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: kind }
+}
+
+priv fn btn_style_sm(kind: ui.kit.ButtonKind) -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: kind, size: ui.kit.ButtonSize.Sm }
+}
+
+priv fn btn_primary() -> ui.kit.ButtonStyle {
+    btn_style(ui.kit.ButtonKind.Primary)
+}
+
+priv fn btn_secondary() -> ui.kit.ButtonStyle {
+    btn_style(ui.kit.ButtonKind.Secondary)
+}
+
+priv fn btn_danger() -> ui.kit.ButtonStyle {
+    btn_style(ui.kit.ButtonKind.Danger)
+}
+
+priv fn btn_sm_primary() -> ui.kit.ButtonStyle {
+    btn_style_sm(ui.kit.ButtonKind.Primary)
+}
+
+priv fn btn_sm_ghost() -> ui.kit.ButtonStyle {
+    btn_style_sm(ui.kit.ButtonKind.Ghost)
+}
+
+priv fn btn_sm_danger() -> ui.kit.ButtonStyle {
+    btn_style_sm(ui.kit.ButtonKind.Danger)
+}
+
+priv fn text_style(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    size_pt: f32,
+    face: u8,
+    ink: ui.Color,
+) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(size_pt, face)
+        color: .Some(ink)
+    })
+}
+
+priv fn modal_field(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    key: str,
+    label: str,
+    f: ui.TextField,
+    id: bitblood_desktop.state.FieldId,
+    theme: ui.tokens.Theme,
+) {
+    ui.kit.field(mut v, key, label, f, theme, { move change =>
+        bitblood_desktop.state.Msg.FieldChanged { id: id, change: move change }
+    })
+}
+
+priv fn setting_checkbox(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    flag_key: str,
+    theme: ui.tokens.Theme,
+) {
+    ui.kit.checkbox(
+        mut v,
+        key,
+        label,
+        if checked { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+        bitblood_desktop.state.Msg.ToggleSettingFlag { key: flag_key.clone() },
+        theme,
+    )
+}
+
+priv fn settings_section(
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    key: str,
+    title: str,
+    theme: ui.tokens.Theme,
+) {
+    ui.kit.section_heading(mut v, "${key}_heading", title, theme)
+    ui.kit.divider_h(mut v, "${key}_divider", theme)
+}
+
+priv fn day_checkbox(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    key: str,
+    label: str,
+    bit_index: u64,
+    theme: ui.tokens.Theme,
+) {
+    let mask = 1u64 << bit_index
+    let checked = (state.settings_draft.alt_speed_time_day & mask) != 0
+    ui.kit.checkbox(
+        mut v,
+        key,
+        label,
+        if checked { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+        bitblood_desktop.state.Msg.ToggleSettingDayBit { bit: bit_index },
+        theme,
+    )
+}
+
+priv fn peer_count_str(value: i64) -> str {
+    if value < 0 {
+        "-"
+    } else {
+        "${value}"
+    }
+}
+
+priv fn str_or_dash(value: str) -> str {
+    if value.is_empty() {
+        "-"
+    } else {
+        value.clone()
+    }
+}
+
+// ============================================================================
+// Public Entry
+// ============================================================================
+
+pub fn draw_modals(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    match state.modal {
+        .Closed => (),
+        .Connection => draw_connection_modal(state, mut v),
+        .AddTorrent => draw_add_torrent_modal(state, mut v),
+        .Settings => draw_settings_modal(state, mut v),
+        .CreateTorrent => draw_create_torrent_modal(state, mut v),
+        .SearchRss => draw_search_rss_modal(state, mut v),
+        .ConfirmDelete { ids, label } => draw_confirm_delete_modal(state, mut v, ids, label),
+    }
+}
+
+// ============================================================================
+// 1. Connection Dialog
+// ============================================================================
+
+priv fn draw_connection_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    ui.kit.dialog(
+        mut v,
+        "connection_dialog",
+        true,
+        "Connection",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        modal_field(
+            mut v,
+            "conn_url",
+            "Daemon URL",
+            state.conn_draft.url,
+            bitblood_desktop.state.FieldId.ConnUrl,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "conn_rpc_path",
+            "RPC Path",
+            state.conn_draft.rpc_path,
+            bitblood_desktop.state.FieldId.ConnRpcPath,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "conn_user",
+            "Username",
+            state.conn_draft.username,
+            bitblood_desktop.state.FieldId.ConnUser,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "conn_pass",
+            "Password",
+            state.conn_draft.password,
+            bitblood_desktop.state.FieldId.ConnPass,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "conn_api_key",
+            "API Key",
+            state.conn_draft.api_key,
+            bitblood_desktop.state.FieldId.ConnApiKey,
+            theme,
+        )
+        v.row("connection_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "connection_cancel",
+                "Cancel",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "connection_submit",
+                "Connect & Save",
+                btn_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitConnection,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 2. Add Torrent Dialog
+// ============================================================================
+
+priv fn draw_add_torrent_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let t = ui_theme(theme)
+    ui.kit.dialog(
+        mut v,
+        "add_torrent_dialog",
+        true,
+        "Add Torrent",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        modal_field(
+            mut v,
+            "add_uri",
+            "Magnet URI or HTTP(S) .torrent URL",
+            state.add_draft.uri,
+            bitblood_desktop.state.FieldId.AddUri,
+            theme,
+        )
+        v.row("add_file_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "pick_torrent_files",
+                "Choose .torrent File(s)...",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.PickTorrentFiles,
+            )
+            if !state.add_draft.torrent_paths.is_empty() {
+                v.spacer("add_file_spacer", .Fill, .Fixed { pt: 0.0 })
+                ui.kit.button(
+                    mut v,
+                    "clear_torrent_files",
+                    "Clear",
+                    btn_sm_ghost(),
+                    theme,
+                    bitblood_desktop.state.Msg.ClearPickedTorrentFiles,
+                )
+            }
+        }
+        if !state.add_draft.torrent_paths.is_empty() {
+            let path_style = text_style(mut v, 12.0, ui.FACE_MONO, t.muted)
+            v.col("picked_torrent_files", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for i in 0..state.add_draft.torrent_paths.len() {
+                    let path = state.add_draft.torrent_paths[i]
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.text("path", path, path_style)
+                    }
+                }
+            }
+        }
+        modal_field(
+            mut v,
+            "add_dir",
+            "Download Directory (optional)",
+            state.add_draft.download_dir,
+            bitblood_desktop.state.FieldId.AddDir,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "add_labels",
+            "Labels (comma-separated)",
+            state.add_draft.labels,
+            bitblood_desktop.state.FieldId.AddLabels,
+            theme,
+        )
+        ui.kit.checkbox(
+            mut v,
+            "add_start_paused",
+            "Start Paused",
+            if state.add_draft.paused { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+            bitblood_desktop.state.Msg.ToggleAddPaused,
+            theme,
+        )
+        v.row("add_torrent_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "add_torrent_cancel",
+                "Cancel",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "add_torrent_submit",
+                "Add Torrent",
+                btn_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitAddTorrent,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 3. Settings Dialog
+// ============================================================================
+
+priv fn draw_settings_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    ui.kit.dialog(
+        mut v,
+        "settings_dialog",
+        true,
+        "Daemon Settings",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 10.0 }) { mut v =>
+            // Paths & General
+            settings_section(mut v, "settings_paths", "Paths & General", theme)
+            modal_field(
+                mut v,
+                "set_download_dir",
+                "Download Directory",
+                state.settings_draft.download_dir,
+                bitblood_desktop.state.FieldId.SetDlDir,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_incomplete_dir",
+                "Incomplete Directory",
+                state.settings_draft.incomplete_dir,
+                bitblood_desktop.state.FieldId.SetIncDir,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_incomplete_dir_enabled",
+                "Incomplete Dir Enabled",
+                state.settings_draft.incomplete_dir_enabled,
+                "incomplete_dir_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_rename_partial",
+                "Rename Partial Files",
+                state.settings_draft.rename_partial_files,
+                "rename_partial_files",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_start_added",
+                "Start Added Torrents",
+                state.settings_draft.start_added_torrents,
+                "start_added_torrents",
+                theme,
+            )
+
+            // Speed Limits
+            settings_section(mut v, "settings_speed", "Speed Limits", theme)
+            setting_checkbox(
+                mut v,
+                "set_dl_limit_enabled",
+                "DL Limit Enabled",
+                state.settings_draft.speed_limit_down_enabled,
+                "speed_limit_down_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_dl_limit",
+                "Download Limit (KB/s)",
+                state.settings_draft.speed_limit_down,
+                bitblood_desktop.state.FieldId.SetDlLim,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_ul_limit_enabled",
+                "UL Limit Enabled",
+                state.settings_draft.speed_limit_up_enabled,
+                "speed_limit_up_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_ul_limit",
+                "Upload Limit (KB/s)",
+                state.settings_draft.speed_limit_up,
+                bitblood_desktop.state.FieldId.SetUlLim,
+                theme,
+            )
+
+            // Alt-Speed & Schedule
+            settings_section(mut v, "settings_alt", "Alt-Speed (Turtle) & Schedule", theme)
+            setting_checkbox(
+                mut v,
+                "set_alt_speed_enabled",
+                "Alt-Speed Enabled",
+                state.settings_draft.alt_speed_enabled,
+                "alt_speed_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_alt_dl",
+                "Alt Download Limit (KB/s)",
+                state.settings_draft.alt_speed_down,
+                bitblood_desktop.state.FieldId.SetAltDl,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_alt_ul",
+                "Alt Upload Limit (KB/s)",
+                state.settings_draft.alt_speed_up,
+                bitblood_desktop.state.FieldId.SetAltUl,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_alt_schedule_enabled",
+                "Schedule Enabled",
+                state.settings_draft.alt_speed_time_enabled,
+                "alt_speed_time_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_alt_begin",
+                "Begin Time (HH:MM)",
+                state.settings_draft.alt_speed_time_begin,
+                bitblood_desktop.state.FieldId.SetAltBegin,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_alt_end",
+                "End Time (HH:MM)",
+                state.settings_draft.alt_speed_time_end,
+                bitblood_desktop.state.FieldId.SetAltEnd,
+                theme,
+            )
+            v.row("set_alt_days_1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                day_checkbox(state, mut v, "day_sun", "Sun", 0, theme)
+                day_checkbox(state, mut v, "day_mon", "Mon", 1, theme)
+                day_checkbox(state, mut v, "day_tue", "Tue", 2, theme)
+                day_checkbox(state, mut v, "day_wed", "Wed", 3, theme)
+            }
+            v.row("set_alt_days_2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                day_checkbox(state, mut v, "day_thu", "Thu", 4, theme)
+                day_checkbox(state, mut v, "day_fri", "Fri", 5, theme)
+                day_checkbox(state, mut v, "day_sat", "Sat", 6, theme)
+            }
+
+            // Queue & Seeding
+            settings_section(mut v, "settings_queue", "Queue & Seeding", theme)
+            setting_checkbox(
+                mut v,
+                "set_queue_enabled",
+                "Queue Enabled",
+                state.settings_draft.download_queue_enabled,
+                "download_queue_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_queue_size",
+                "Queue Size",
+                state.settings_draft.download_queue_size,
+                bitblood_desktop.state.FieldId.SetQueueSize,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_seed_ratio_limited",
+                "Seed Ratio Limited",
+                state.settings_draft.seed_ratio_limited,
+                "seed_ratio_limited",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_seed_ratio_limit",
+                "Seed Ratio Limit",
+                state.settings_draft.seed_ratio_limit,
+                bitblood_desktop.state.FieldId.SetRatioLim,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_idle_seeding_enabled",
+                "Idle Seeding Enabled",
+                state.settings_draft.idle_seeding_limit_enabled,
+                "idle_seeding_limit_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_idle_seeding_limit",
+                "Idle Seeding Limit (minutes)",
+                state.settings_draft.idle_seeding_limit,
+                bitblood_desktop.state.FieldId.SetIdleLim,
+                theme,
+            )
+
+            // Peers & Network
+            settings_section(mut v, "settings_peers", "Peers & Network", theme)
+            modal_field(
+                mut v,
+                "set_peer_port",
+                "Peer Port",
+                state.settings_draft.peer_port,
+                bitblood_desktop.state.FieldId.SetPeerPort,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_peer_global",
+                "Global Peer Limit",
+                state.settings_draft.peer_limit_global,
+                bitblood_desktop.state.FieldId.SetPeerGlobal,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_peer_per_torrent",
+                "Per-Torrent Peer Limit",
+                state.settings_draft.peer_limit_per_torrent,
+                bitblood_desktop.state.FieldId.SetPeerPer,
+                theme,
+            )
+            ui.kit.section_heading(mut v, "set_encryption_heading", "Encryption", theme)
+            ui.kit.segments(
+                mut v,
+                "set_encryption",
+                ["Tolerated", "Preferred", "Required"],
+                state.settings_draft.encryption_index,
+                240.0,
+                theme,
+                { idx => bitblood_desktop.state.Msg.SetSettingEncryption { index: idx } },
+            )
+            setting_checkbox(
+                mut v,
+                "set_dht",
+                "DHT",
+                state.settings_draft.dht_enabled,
+                "dht_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_pex",
+                "PEX",
+                state.settings_draft.pex_enabled,
+                "pex_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_lpd",
+                "LPD",
+                state.settings_draft.lpd_enabled,
+                "lpd_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_port_forwarding",
+                "Port Forwarding",
+                state.settings_draft.port_forwarding_enabled,
+                "port_forwarding_enabled",
+                theme,
+            )
+
+            // Privacy & Proxy
+            settings_section(mut v, "settings_privacy", "Privacy & Proxy", theme)
+            modal_field(
+                mut v,
+                "set_bind_interface",
+                "Bind Interface",
+                state.settings_draft.bind_interface,
+                bitblood_desktop.state.FieldId.SetBindInterface,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_socks5_enabled",
+                "SOCKS5 Enabled",
+                state.settings_draft.socks5_enabled,
+                "socks5_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_socks5_host",
+                "SOCKS5 Host",
+                state.settings_draft.socks5_host,
+                bitblood_desktop.state.FieldId.SetSocks5Host,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_socks5_port",
+                "SOCKS5 Port",
+                state.settings_draft.socks5_port,
+                bitblood_desktop.state.FieldId.SetSocks5Port,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_socks5_user",
+                "SOCKS5 Username",
+                state.settings_draft.socks5_username,
+                bitblood_desktop.state.FieldId.SetSocks5User,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_socks5_pass",
+                "SOCKS5 Password",
+                state.settings_draft.socks5_password,
+                bitblood_desktop.state.FieldId.SetSocks5Pass,
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_blocklist_enabled",
+                "Blocklist Enabled",
+                state.settings_draft.blocklist_enabled,
+                "blocklist_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_blocklist_url",
+                "Blocklist URL",
+                state.settings_draft.blocklist_url,
+                bitblood_desktop.state.FieldId.SetBlocklistUrl,
+                theme,
+            )
+
+            // Integrations & Automation
+            settings_section(mut v, "settings_integrations", "Integrations & Automation", theme)
+            setting_checkbox(
+                mut v,
+                "set_streaming_enabled",
+                "Streaming Enabled",
+                state.settings_draft.streaming_enabled,
+                "streaming_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_qbit_api_enabled",
+                "qBit API Enabled",
+                state.settings_draft.qbit_api_enabled,
+                "qbit_api_enabled",
+                theme,
+            )
+            setting_checkbox(
+                mut v,
+                "set_script_enabled",
+                "Torrent-Done Script Enabled",
+                state.settings_draft.script_torrent_done_enabled,
+                "script_torrent_done_enabled",
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_script_path",
+                "Completion Script Path",
+                state.settings_draft.script_torrent_done_filename,
+                bitblood_desktop.state.FieldId.SetScriptPath,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "set_webhook_url",
+                "Webhook URL",
+                state.settings_draft.webhook_url,
+                bitblood_desktop.state.FieldId.SetWebhookUrl,
+                theme,
+            )
+        }
+        v.row("settings_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "settings_cancel",
+                "Cancel",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "settings_save",
+                "Save Settings",
+                btn_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitSettings,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 4. Create .torrent Dialog
+// ============================================================================
+
+priv fn draw_create_torrent_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    ui.kit.dialog(
+        mut v,
+        "create_torrent_dialog",
+        true,
+        "Create .torrent",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        v.scroll("create_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 8.0 }) { mut v =>
+            modal_field(
+                mut v,
+                "create_source",
+                "Source File or Directory Path",
+                state.create_draft.source_path,
+                bitblood_desktop.state.FieldId.CreateSource,
+                theme,
+            )
+            v.row("create_source_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "create_pick_file",
+                    "Pick File",
+                    btn_secondary(),
+                    theme,
+                    bitblood_desktop.state.Msg.PickCreateSource { directory: false },
+                )
+                ui.kit.button(
+                    mut v,
+                    "create_pick_folder",
+                    "Pick Folder",
+                    btn_secondary(),
+                    theme,
+                    bitblood_desktop.state.Msg.PickCreateSource { directory: true },
+                )
+            }
+            modal_field(
+                mut v,
+                "create_output",
+                "Output .torrent Path",
+                state.create_draft.output_path,
+                bitblood_desktop.state.FieldId.CreateOutput,
+                theme,
+            )
+            v.row("create_output_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "create_pick_output",
+                    "Choose Output...",
+                    btn_secondary(),
+                    theme,
+                    bitblood_desktop.state.Msg.PickCreateOutput,
+                )
+            }
+            ui.kit.section_heading(mut v, "create_format_heading", "Torrent Format", theme)
+            ui.kit.segments(
+                mut v,
+                "create_format",
+                ["v1", "v2", "hybrid"],
+                state.create_draft.format_index,
+                220.0,
+                theme,
+                { idx => bitblood_desktop.state.Msg.SetCreateFormat { index: idx } },
+            )
+            modal_field(
+                mut v,
+                "create_piece_size",
+                "Piece Size (bytes, 0 = auto)",
+                state.create_draft.piece_size,
+                bitblood_desktop.state.FieldId.CreatePieceSize,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "create_trackers",
+                "Trackers (one per line)",
+                state.create_draft.trackers,
+                bitblood_desktop.state.FieldId.CreateTrackers,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "create_webseeds",
+                "WebSeeds (one per line)",
+                state.create_draft.webseeds,
+                bitblood_desktop.state.FieldId.CreateWebseeds,
+                theme,
+            )
+            modal_field(
+                mut v,
+                "create_comment",
+                "Comment",
+                state.create_draft.comment,
+                bitblood_desktop.state.FieldId.CreateComment,
+                theme,
+            )
+            ui.kit.checkbox(
+                mut v,
+                "create_private",
+                "Private torrent",
+                if state.create_draft.is_private { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+                bitblood_desktop.state.Msg.ToggleCreatePrivate,
+                theme,
+            )
+        }
+        v.row("create_torrent_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "create_torrent_cancel",
+                "Cancel",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "create_torrent_submit",
+                "Create .torrent",
+                btn_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitCreateTorrent,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 5. Search & RSS Dialog
+// ============================================================================
+
+priv fn draw_search_rss_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let active_tab = match state.search_rss_tab {
+        .Search => 0,
+        .Indexers => 1,
+        .Rss => 2,
+    }
+    ui.kit.dialog(
+        mut v,
+        "search_rss_dialog",
+        true,
+        "Search & RSS",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        ui.kit.tabs(
+            mut v,
+            "search_rss_tabs",
+            [
+                "Search",
+                "Indexers (${state.indexers.len()})",
+                "RSS (${state.rss.feeds.len()}/${state.rss.rules.len()})",
+            ],
+            active_tab,
+            .Underline,
+            theme,
+            { idx => bitblood_desktop.state.Msg.SetSearchRssTab { index: idx } },
+        )
+        v.scroll("search_rss_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 10.0 }) { mut v =>
+            match state.search_rss_tab {
+                .Search => draw_search_tab(state, mut v),
+                .Indexers => draw_indexers_tab(state, mut v),
+                .Rss => draw_rss_tab(state, mut v),
+            }
+        }
+        v.row("search_rss_footer", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "search_rss_close",
+                "Close",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+        }
+    }
+}
+
+priv fn draw_search_tab(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let t = ui_theme(theme)
+    modal_field(
+        mut v,
+        "search_query",
+        "Query",
+        state.search_rss_draft.search_query,
+        bitblood_desktop.state.FieldId.SearchQuery,
+        theme,
+    )
+    modal_field(
+        mut v,
+        "search_category",
+        "Category (optional)",
+        state.search_rss_draft.search_category,
+        bitblood_desktop.state.FieldId.SearchCategory,
+        theme,
+    )
+    v.row("search_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        ui.kit.button(
+            mut v,
+            "run_search",
+            "Search",
+            btn_primary(),
+            theme,
+            bitblood_desktop.state.Msg.RunSearch,
+        )
+    }
+    if state.search_results.is_empty() {
+        v.col("search_empty_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            if state.search_rss_draft.searching {
+                ui.kit.empty_state(
+                    mut v,
+                    "search_empty_state",
+                    "⌕",
+                    "Searching...",
+                    "Querying configured indexers.",
+                    "",
+                    theme,
+                    .None,
+                )
+            } else {
+                ui.kit.empty_state(
+                    mut v,
+                    "search_empty_state",
+                    "⌕",
+                    "No results",
+                    "Enter a query and click Search.",
+                    "",
+                    theme,
+                    .None,
+                )
+            }
+        }
+    } else {
+        let result_title_style = text_style(mut v, 13.0, ui.FACE_MEDIUM, t.text)
+        let result_meta_style = text_style(mut v, 11.5, ui.FACE_REGULAR, t.muted)
+        for i in 0..state.search_results.len() {
+            let item = state.search_results[i]
+            let meta = "${bitblood_desktop.models.fmt_bytes(item.size_bytes)}  •  S/P ${peer_count_str(item.seeders)} / ${peer_count_str(item.peers)}  •  ${str_or_dash(item.indexer_name)}"
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.col("result_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text(
+                        "result_title",
+                        if item.title.is_empty() { "Untitled" } else { item.title },
+                        result_title_style,
+                    )
+                    v.text("result_meta", meta, result_meta_style)
+                }
+                ui.kit.button(
+                    mut v,
+                    "result_download",
+                    "Download",
+                    btn_sm_primary(),
+                    theme,
+                    bitblood_desktop.state.Msg.DownloadSearchResult { index: i },
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_indexers_tab(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let t = ui_theme(theme)
+    ui.kit.card_toned(mut v, "add_indexer_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "add_indexer_heading", "Add Indexer", theme)
+        modal_field(
+            mut v,
+            "idx_name",
+            "Name",
+            state.search_rss_draft.idx_name,
+            bitblood_desktop.state.FieldId.IdxName,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "idx_url",
+            "URL",
+            state.search_rss_draft.idx_url,
+            bitblood_desktop.state.FieldId.IdxUrl,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "idx_api_key",
+            "API Key",
+            state.search_rss_draft.idx_api_key,
+            bitblood_desktop.state.FieldId.IdxApiKey,
+            theme,
+        )
+        ui.kit.section_heading(mut v, "idx_kind_heading", "Kind", theme)
+        ui.kit.segments(
+            mut v,
+            "idx_kind",
+            ["Torznab", "Newznab"],
+            state.search_rss_draft.idx_kind_index,
+            220.0,
+            theme,
+            { idx => bitblood_desktop.state.Msg.SetIndexerKind { index: idx } },
+        )
+        v.row("add_indexer_actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "add_indexer_submit",
+                "Add Indexer",
+                btn_sm_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitAddIndexer,
+            )
+        }
+    }
+    ui.kit.section_heading(mut v, "configured_indexers_heading", "Configured Indexers", theme)
+    ui.kit.divider_h(mut v, "configured_indexers_divider", theme)
+    if state.indexers.is_empty() {
+        v.col("indexers_empty_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.empty_state(
+                mut v,
+                "indexers_empty_state",
+                "⬡",
+                "No indexers configured yet.",
+                "Add a Torznab or Newznab endpoint above.",
+                "",
+                theme,
+                .None,
+            )
+        }
+    } else {
+        let ix_name_style = text_style(mut v, 13.0, ui.FACE_MEDIUM, t.text)
+        let ix_meta_style = text_style(mut v, 11.5, ui.FACE_REGULAR, t.muted)
+        for i in 0..state.indexers.len() {
+            let ix = state.indexers[i]
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.card_toned(mut v, "indexer_card", .Outlined, theme) { mut v =>
+                    v.row("indexer_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.col("indexer_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.row("indexer_title_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text(
+                                    "indexer_name",
+                                    if ix.name.is_empty() { ix.id } else { ix.name },
+                                    ix_name_style,
+                                )
+                                ui.kit.badge(mut v, "indexer_kind", ix.kind, ui.kit.BadgeTone.Accent, theme)
+                            }
+                            v.text("indexer_url", ix.url, ix_meta_style)
+                        }
+                        ui.kit.button(
+                            mut v,
+                            "indexer_delete",
+                            "Delete",
+                            btn_sm_danger(),
+                            theme,
+                            bitblood_desktop.state.Msg.DeleteIndexer { id: ix.id.clone() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rss_tab(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    let theme = state.theme
+    let t = ui_theme(theme)
+    let poll_label = if state.search_rss_draft.polling_rss { "Polling..." } else { "Poll RSS Now" }
+    v.row("rss_top_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        ui.kit.button(
+            mut v,
+            "poll_rss_now",
+            poll_label,
+            btn_primary(),
+            theme,
+            bitblood_desktop.state.Msg.PollRssNow,
+        )
+    }
+
+    // Add Feed Card
+    ui.kit.card_toned(mut v, "add_rss_feed_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "add_rss_feed_heading", "Add Feed", theme)
+        modal_field(
+            mut v,
+            "rss_feed_name",
+            "Feed Name",
+            state.search_rss_draft.rss_feed_name,
+            bitblood_desktop.state.FieldId.RssFeedName,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_feed_url",
+            "Feed URL",
+            state.search_rss_draft.rss_feed_url,
+            bitblood_desktop.state.FieldId.RssFeedUrl,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_feed_interval",
+            "Poll Interval (sec)",
+            state.search_rss_draft.rss_feed_interval,
+            bitblood_desktop.state.FieldId.RssFeedInterval,
+            theme,
+        )
+        v.row("add_rss_feed_actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "add_rss_feed_submit",
+                "Add Feed",
+                btn_sm_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitAddRssFeed,
+            )
+        }
+    }
+
+    // Feeds List
+    ui.kit.section_heading(mut v, "rss_feeds_heading", "RSS Feeds", theme)
+    ui.kit.divider_h(mut v, "rss_feeds_divider", theme)
+    if state.rss.feeds.is_empty() {
+        v.col("rss_feeds_empty_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.empty_state(
+                mut v,
+                "rss_feeds_empty_state",
+                "◎",
+                "No RSS feeds configured.",
+                "Add a feed above to start polling.",
+                "",
+                theme,
+                .None,
+            )
+        }
+    } else {
+        let feed_name_style = text_style(mut v, 13.0, ui.FACE_MEDIUM, t.text)
+        let feed_meta_style = text_style(mut v, 11.5, ui.FACE_REGULAR, t.muted)
+        v.col("rss_feeds_list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            for i in 0..state.rss.feeds.len() {
+                let feed = state.rss.feeds[i]
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.card_toned(mut v, "rss_feed_card", .Outlined, theme) { mut v =>
+                        v.row("rss_feed_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.col("rss_feed_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.row("rss_feed_title_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    v.text(
+                                        "rss_feed_name",
+                                        if feed.name.is_empty() { feed.id } else { feed.name },
+                                        feed_name_style,
+                                    )
+                                    if !feed.last_error.is_empty() {
+                                        ui.kit.badge(mut v, "rss_feed_status", "Error", ui.kit.BadgeTone.Danger, theme)
+                                    } else if !feed.enabled {
+                                        ui.kit.badge(mut v, "rss_feed_status", "Disabled", ui.kit.BadgeTone.Warn, theme)
+                                    } else {
+                                        ui.kit.badge(mut v, "rss_feed_status", "OK", ui.kit.BadgeTone.Ok, theme)
+                                    }
+                                }
+                                v.text("rss_feed_meta", "${feed.url}  •  ${feed.interval_secs}s", feed_meta_style)
+                                if !feed.last_error.is_empty() {
+                                    v.text("rss_feed_error", feed.last_error, feed_meta_style)
+                                }
+                            }
+                            ui.kit.button(
+                                mut v,
+                                "rss_feed_delete",
+                                "Delete",
+                                btn_sm_danger(),
+                                theme,
+                                bitblood_desktop.state.Msg.DeleteRss {
+                                    kind: "feed",
+                                    id: feed.id.clone(),
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add Rule Card
+    ui.kit.card_toned(mut v, "add_rss_rule_card", .Outlined, theme) { mut v =>
+        ui.kit.section_heading(mut v, "add_rss_rule_heading", "Add Rule", theme)
+        modal_field(
+            mut v,
+            "rss_rule_name",
+            "Rule Name",
+            state.search_rss_draft.rss_rule_name,
+            bitblood_desktop.state.FieldId.RssRuleName,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_rule_must",
+            "Must Contain",
+            state.search_rss_draft.rss_rule_must,
+            bitblood_desktop.state.FieldId.RssRuleMust,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_rule_must_not",
+            "Must Not Contain",
+            state.search_rss_draft.rss_rule_must_not,
+            bitblood_desktop.state.FieldId.RssRuleMustNot,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_rule_label",
+            "Assign Label",
+            state.search_rss_draft.rss_rule_label,
+            bitblood_desktop.state.FieldId.RssRuleLabel,
+            theme,
+        )
+        modal_field(
+            mut v,
+            "rss_rule_dir",
+            "Download Directory (optional)",
+            state.search_rss_draft.rss_rule_dir,
+            bitblood_desktop.state.FieldId.RssRuleDir,
+            theme,
+        )
+        ui.kit.checkbox(
+            mut v,
+            "rss_rule_glob",
+            "Glob wildcards (* / ?)",
+            if state.search_rss_draft.rss_rule_glob { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+            bitblood_desktop.state.Msg.ToggleRssRuleGlob,
+            theme,
+        )
+        ui.kit.checkbox(
+            mut v,
+            "rss_rule_paused",
+            "Start Paused",
+            if state.search_rss_draft.rss_rule_paused { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked },
+            bitblood_desktop.state.Msg.ToggleRssRulePaused,
+            theme,
+        )
+        v.row("add_rss_rule_actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "add_rss_rule_submit",
+                "Add Rule",
+                btn_sm_primary(),
+                theme,
+                bitblood_desktop.state.Msg.SubmitAddRssRule,
+            )
+        }
+    }
+
+    // Rules List
+    ui.kit.section_heading(mut v, "rss_rules_heading", "Auto-Download Rules", theme)
+    ui.kit.divider_h(mut v, "rss_rules_divider", theme)
+    if state.rss.rules.is_empty() {
+        v.col("rss_rules_empty_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.empty_state(
+                mut v,
+                "rss_rules_empty_state",
+                "☰",
+                "No rules configured.",
+                "Add a rule above to auto-download matching items.",
+                "",
+                theme,
+                .None,
+            )
+        }
+    } else {
+        let rule_name_style = text_style(mut v, 13.0, ui.FACE_MEDIUM, t.text)
+        let rule_meta_style = text_style(mut v, 11.5, ui.FACE_REGULAR, t.muted)
+        v.col("rss_rules_list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            for i in 0..state.rss.rules.len() {
+                let rule = state.rss.rules[i]
+                let filter_line = if rule.must_not_contain.is_empty() {
+                    "Must: ${str_or_dash(rule.must_contain)}"
+                } else {
+                    "Must: ${str_or_dash(rule.must_contain)}  •  Not: ${rule.must_not_contain}"
+                }
+                let mode = if rule.use_glob {
+                    if rule.paused { "Glob / Paused" } else { "Glob" }
+                } else if rule.paused {
+                    "Substr / Paused"
+                } else {
+                    "Substr"
+                }
+                let detail_line = "${filter_line}  •  Label: ${str_or_dash(rule.label)}  •  ${mode}"
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.card_toned(mut v, "rss_rule_card", .Outlined, theme) { mut v =>
+                        v.row("rss_rule_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.col("rss_rule_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text(
+                                    "rss_rule_name",
+                                    if rule.name.is_empty() { rule.id } else { rule.name },
+                                    rule_name_style,
+                                )
+                                v.text("rss_rule_detail", detail_line, rule_meta_style)
+                            }
+                            ui.kit.button(
+                                mut v,
+                                "rss_rule_delete",
+                                "Delete",
+                                btn_sm_danger(),
+                                theme,
+                                bitblood_desktop.state.Msg.DeleteRss {
+                                    kind: "rule",
+                                    id: rule.id.clone(),
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Confirm Delete Dialog
+// ============================================================================
+
+priv fn draw_confirm_delete_modal(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+    ids: Vec<u64>,
+    label: str,
+) {
+    let theme = state.theme
+    ui.kit.dialog(
+        mut v,
+        "confirm_delete_dialog",
+        true,
+        "Confirm Delete",
+        theme,
+        bitblood_desktop.state.Msg.CloseModal,
+    ) { mut v =>
+        let message = "Permanently delete \"${label}\" (${ids.len()} torrent(s)) and all local downloaded data on disk. This cannot be undone."
+        ui.kit.callout(
+            mut v,
+            "confirm_delete_callout",
+            ui.kit.FeedbackTone.Danger,
+            "Permanent Deletion",
+            message,
+            theme,
+        )
+        v.row("confirm_delete_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "confirm_delete_cancel",
+                "Cancel",
+                btn_secondary(),
+                theme,
+                bitblood_desktop.state.Msg.CloseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "confirm_delete_submit",
+                "Delete Data Permanently",
+                btn_danger(),
+                theme,
+                bitblood_desktop.state.Msg.ConfirmDeleteAction,
+            )
+        }
+    }
+}

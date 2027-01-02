@@ -90,9 +90,8 @@ test "DHT loopback ping, get_peers, announce_peer token validation, rotating sec
             assert false
         }
 
-        // Subsequent get_peers returns the announced peer!
-        let gp2_pkt = bitblood_proto.dht.encode_get_peers(b"g2", node_a.table.self_id, ih)
-        let _ = std.sys.Net.send_to(node_a.sock, b_addr, gp2_pkt)?
+        // Subsequent tracked get_peers returns the announced peer!
+        let _ = node_a.send_get_peers(b_addr, ih)?
         let _ = node_b.pump_for(30, .None)
 
         let found = node_a.pump_for(30, .None)
@@ -196,26 +195,22 @@ test "DHT peer_store caps and TTL expiration" {
     }
 }
 
-priv fn send_delayed_dht_reply(
+priv fn send_delayed_dht_reply_from(
+    sock: std.os.Fd,
     target_port: u16,
+    tx_id: [u8; 4],
     remote_id: [u8; 20],
     expected_peer: bitblood_proto.wire.PeerAddr,
 ) needs { std.sys.Net, std.sys.Clock } {
     std.sys.Clock.sleep(std.time.Duration { ns: 90000000 }) // 90ms (> 50ms slice)
-    let s = try {
-        std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
-    } catch {
-        _ => return,
-    }
-    defer std.sys.Net.close_quiet(move s)
     let reply = bitblood_proto.dht.encode_values_reply(
-        b"d1",
+        tx_id,
         remote_id,
         [expected_peer],
         b"tok",
     )
     try {
-        let _ = std.sys.Net.send_to(s, std.sys.SocketAddr.localhost(target_port), reply)?
+        let _ = std.sys.Net.send_to(sock, std.sys.SocketAddr.localhost(target_port), reply)?
     } catch {
         _ => (),
     }
@@ -226,17 +221,23 @@ test "DHT pump_for waits past 50ms idle slice for RTT > 50ms replies" {
         let node = bitblood.dht.DhtNode.bind(0u16)?
         defer bitblood.dht.DhtNode.close(move node)
 
+        let responder_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move responder_sock)
+        let responder_port = std.sys.Net.local_port(responder_sock)?
+        let responder_addr = std.sys.SocketAddr.localhost(responder_port)
+
         let target_port = node.port
         let expected_peer = bitblood_proto.wire.PeerAddr {
             ip: [198u8, 51u8, 100u8, 7u8],
             port: 51413u16,
         }
         let remote_id: [u8; 20] = [0x44u8; 20]
+        let tx = node.send_get_peers(responder_addr, [0x44u8; 20])?
 
         let found: Vec<bitblood_proto.wire.PeerAddr> = []
         scope {
             let sender = fork {
-                send_delayed_dht_reply(target_port, remote_id, expected_peer)
+                send_delayed_dht_reply_from(responder_sock, target_port, tx, remote_id, expected_peer)
             }
 
             found = node.pump_for(300, .None)
@@ -384,13 +385,11 @@ test "DHT BEP 32 dual-stack find_node want=[n4,n6] loopback" {
         assert node_b.table6.insert(sample_v6)
 
         let b_addr = std.sys.SocketAddr.localhost(node_b.port)
-        let q = bitblood_proto.dht.encode_find_node_with_want(
-            b"d6",
-            node_a.table.self_id,
+        let _ = node_a.send_find_node_with_want(
+            b_addr,
             [0x61u8; 20],
             [bitblood_proto.dht.WANT_V4, bitblood_proto.dht.WANT_V6],
-        )
-        let _ = std.sys.Net.send_to(node_a.sock, b_addr, q)?
+        )?
         let _ = node_b.pump_for(40, .None)
 
         // Pumping the response on node_a should ingest both IPv4 nodes and IPv6 nodes6!
@@ -828,7 +827,7 @@ test "UPnP-IGD SSDP/XML/SOAP parsers and live loopback SSDP + HTTP mock server" 
         assert bitblood.nat.resolve_url("http://192.168.1.1:5000/root.xml", "http://192.168.1.1:5001/upnp")? == "http://192.168.1.1:5001/upnp"
 
         let ppp_xml = "<root><URLBase>http://192.168.1.1:49152</URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/upnp/control/WANPPPConn1</controlURL></service></serviceList></root>"
-        let ppp_svc = bitblood.nat.parse_igd_control_url(ppp_xml, "http://192.168.1.1:80/igd.xml")?
+        let ppp_svc = bitblood.nat.parse_igd_control_url(ppp_xml, "http://192.168.1.1:49152/igd.xml")?
         assert ppp_svc.service_type == bitblood.nat.UPNP_SVC_WANPPP_V1
         assert ppp_svc.control_url == "http://192.168.1.1:49152/upnp/control/WANPPPConn1"
 
@@ -944,4 +943,106 @@ test "UPnP-IGD SSDP/XML/SOAP parsers and live loopback SSDP + HTTP mock server" 
         assert added_len == 1
         assert deleted_len == 1
     }
+}
+
+test "DHT drops unsolicited and spoofed-source KRPC responses (Net-H5) and preserves SecureMap peer_store" {
+    provide { std.sys.Host } {
+        let node = bitblood.dht.DhtNode.bind(0u16)?
+        defer bitblood.dht.DhtNode.close(move node)
+
+        let attacker = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move attacker)
+        let real_peer = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move real_peer)
+        let real_port = std.sys.Net.local_port(real_peer)?
+
+        let poison_peer = bitblood_proto.wire.PeerAddr {
+            ip: [198u8, 51u8, 100u8, 99u8],
+            port: 6881u16,
+        }
+        let target_addr = std.sys.SocketAddr.localhost(node.port)
+
+        // 1. Completely unsolicited response (unknown tx_id) MUST be dropped!
+        let unsolicited = bitblood_proto.dht.encode_values_reply(
+            b"evil",
+            [0x99u8; 20],
+            [poison_peer],
+            b"tok",
+        )
+        let _ = std.sys.Net.send_to(attacker, target_addr, unsolicited)?
+
+        // 2. Spoofed-source response with matching tx_id sent from attacker port (NOT real_port) MUST be dropped!
+        let real_tx = node.send_get_peers(std.sys.SocketAddr.localhost(real_port), [0x55u8; 20])?
+        let spoofed = bitblood_proto.dht.encode_values_reply(
+            real_tx,
+            [0x88u8; 20],
+            [poison_peer],
+            b"tok",
+        )
+        let _ = std.sys.Net.send_to(attacker, target_addr, spoofed)?
+
+        let found = node.pump_for(60, .None)
+        assert found.len() == 0
+        assert node.table.all_nodes().len() == 0
+
+        // 3. Genuine reply from real_peer with real_tx IS accepted!
+        let legit_peer = bitblood_proto.wire.PeerAddr {
+            ip: [203u8, 0u8, 113u8, 10u8],
+            port: 51413u16,
+        }
+        let legit = bitblood_proto.dht.encode_values_reply(
+            real_tx,
+            [0x77u8; 20],
+            [legit_peer],
+            b"tok",
+        )
+        let _ = std.sys.Net.send_to(real_peer, target_addr, legit)?
+        let found2 = node.pump_for(60, .None)
+        assert found2.len() == 1
+        assert found2[0] == legit_peer
+
+        // 4. Verify SecureMap peer_store round-trip.
+        node.store_peer_at("0123456789abcdef0123456789abcdef01234567", legit_peer, 1000)
+        assert node.get_stored_peers_at("0123456789abcdef0123456789abcdef01234567", 1500) == [legit_peer]
+    }
+}
+
+test "NAT escape_xml preserves UTF-8 and SSDP/UPnP rejects cross-origin LOCATION, URLBase, and controlURL" {
+    // 1. UTF-8 preservation in escape_xml (Skills-P0).
+    let escaped = bitblood.nat.escape_xml("BitBlood — 日本語 <&>\"'")
+    assert escaped == "BitBlood — 日本語 &lt;&amp;&gt;&quot;&apos;"
+
+    // 2. Cross-origin URLBase (different port or different host) MUST be rejected!
+    let diff_port_xml = "<root><URLBase>http://192.168.1.1:49152</URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></serviceList></root>"
+    assert (try bitblood.nat.parse_igd_control_url(diff_port_xml, "http://192.168.1.1:80/igd.xml")).is_err()
+
+    let ssrf_urlbase_xml = "<root><URLBase>http://169.254.169.254:80</URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/latest/meta-data/</controlURL></service></serviceList></root>"
+    assert (try bitblood.nat.parse_igd_control_url(ssrf_urlbase_xml, "http://192.168.1.1:80/igd.xml")).is_err()
+
+    // 3. Cross-origin controlURL pointing at cloud metadata / another host MUST be rejected!
+    let ssrf_ctrl_xml = "<root><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://169.254.169.254/latest/meta-data/</controlURL></service></serviceList></root>"
+    assert (try bitblood.nat.parse_igd_control_url(ssrf_ctrl_xml, "http://192.168.1.1:49152/igd.xml")).is_err()
+
+    // 4. SSDP LOCATION validation against responder IP (Net-M3).
+    let lan_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 1u8]))
+    assert bitblood.nat.validate_ssdp_location_for_responder("http://192.168.1.1:49152/root.xml", lan_ip, false)
+    assert !bitblood.nat.validate_ssdp_location_for_responder("http://192.168.1.2:49152/root.xml", lan_ip, false)
+    assert !bitblood.nat.validate_ssdp_location_for_responder("http://169.254.169.254/latest/meta-data/", lan_ip, false)
+    assert !bitblood.nat.validate_ssdp_location_for_responder("http://8.8.8.8:80/root.xml", lan_ip, false)
+    let lo_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+    assert !bitblood.nat.validate_ssdp_location_for_responder("http://127.0.0.1:8080/root.xml", lo_ip, false)
+    assert bitblood.nat.validate_ssdp_location_for_responder("http://127.0.0.1:8080/root.xml", lo_ip, true)
+
+    // 5. NAT-PMP lease_secs == 0 is treated as expired by active_mapping (L7).
+    let mapper = bitblood.nat.PortMapper.new()
+    mapper.mappings.push(bitblood.nat.MappedPort {
+        backend: bitblood.nat.MapperBackend.NatPmp,
+        protocol: bitblood.nat.NatProtocol.Tcp,
+        internal_port: 6881u16,
+        external_port: 6881u16,
+        lease_secs: 0u32,
+        external_ip: .None,
+        mapped_at_ms: 1000,
+    })
+    assert mapper.active_mapping(6881u16, bitblood.nat.NatProtocol.Tcp, 1000).is_none()
 }

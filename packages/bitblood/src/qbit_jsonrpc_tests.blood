@@ -153,7 +153,7 @@ test "qBittorrent Web API v2 auth, SID cookie, logout, and auth-disabled mode" {
             assert bad_login.text()? == "Fails."
             assert bad_login.header("Set-Cookie").is_none()
 
-            // 3. Valid login returns 200 Ok. + Set-Cookie: SID=...; Path=/; HttpOnly; SameSite=Lax
+            // 3. Valid login returns 200 Ok. + Set-Cookie: SID=...; Path=/; HttpOnly; SameSite=Strict
             let ok_login = http.Client.post(
                 "http://127.0.0.1:${port}/api/v2/auth/login",
                 http.ClientBody.Text { data: "username=admin&password=hunter2" },
@@ -165,7 +165,7 @@ test "qBittorrent Web API v2 auth, SID cookie, logout, and auth-disabled mode" {
             assert set_cookie.starts_with("SID=")
             assert set_cookie.contains("Path=/")
             assert set_cookie.contains("HttpOnly")
-            assert set_cookie.contains("SameSite=Lax")
+            assert set_cookie.contains("SameSite=Strict")
             let sid = extract_sid_from_set_cookie(set_cookie)
             assert sid.len() >= 32
 
@@ -942,5 +942,328 @@ test "qBittorrent /api/v2/sync/maindata incremental rid deltas and torrents_remo
             assert md_full_after.get("torrents")?.get(h1)?.get("category")?.as_str() == .Some("linux")
             assert md_full_after.get("torrents")?.get(h1)?.get("tags")?.as_str() == .Some("iso")
         }
+    }
+}
+
+test "qBittorrent security & correctness regressions: multi-user RBAC, CSRF 405, empty password, overflow safety, host whitelist, maindata removals, multipart & JSON-RPC 2.0" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_qbit_sec_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cfg_dir = tmp.join("cfg")?
+        let dl_dir = tmp.join("dl")?
+        let alice_dir = tmp.join("dl/alice")?
+        let bob_dir = tmp.join("dl/bob")?
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(alice_dir)?
+        std.sys.Fs.make_dir_all(bob_dir)?
+
+        // 1. Single-user empty password must be rejected when rpc_authentication_required == true
+        let empty_pw_cfg = bitblood.config.DaemonConfig {
+            config_dir: cfg_dir.clone(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            rpc_authentication_required: true,
+            rpc_username: "admin",
+            rpc_password: "",
+        }
+        let eng_empty = bitblood.engine.EngineState.new(empty_pw_cfg, "")
+        let shared_empty = std.sync.Shared.new_mutex(move eng_empty)
+        defer std.sync.Shared.release_mutex(move shared_empty)
+        let sess_empty = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move sess_empty)
+
+        let lsn_empty = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn_empty)
+        let port_empty = std.sys.Net.local_port(lsn_empty)?
+        let stop_empty = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop_empty)
+
+        scope {
+            let srv = fork {
+                let e = shared_empty.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let s = sess_empty.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop_empty.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, s) } {
+                    try {
+                        http.serve_on(lsn_empty, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop_empty) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            let r_empty = http.Client.post(
+                "http://127.0.0.1:${port_empty}/api/v2/auth/login",
+                http.ClientBody.Text { data: "username=admin&password=" },
+                http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] },
+            )?
+            assert r_empty.text()? == "Fails."
+            assert r_empty.header("Set-Cookie").is_none()
+        }
+
+        // 2. Multi-user auth, RBAC, allowed_root, CSRF 405/Origin, overflow safety, finalized files progress, categories_removed
+        let astore = bitblood.auth.AuthStore.default()
+        let _ = astore.add_user("admin", "admin-pw", bitblood.auth.UserRole.Admin, "")?
+        let _ = astore.add_user("alice", "alice-pw", bitblood.auth.UserRole.User, alice_dir.clone())?
+        let _ = astore.add_user("viewer", "viewer-pw", bitblood.auth.UserRole.ReadOnly, "")?
+        let (_, alice_key) = astore.create_api_key("alice", "qbit-key")?
+        bitblood.auth.save_auth_store(cfg_dir, astore)?
+
+        let media_bytes = Vec.filled(16384, 0x55u8)
+        std.sys.Fs.write(std.path.join(dl_dir, "done.bin"), media_bytes.clone())?
+        let done_raw = bitblood_proto.metainfo.build_single_file_torrent("done.bin", media_bytes, 16384, .None)
+
+        let mu_cfg = bitblood.config.DaemonConfig {
+            config_dir: cfg_dir.clone(),
+            download_dir: dl_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            rpc_authentication_required: true,
+            multi_user_enabled: true,
+            rpc_host_whitelist_enabled: true,
+        }
+        let eng = bitblood.engine.EngineState.new(mu_cfg, "")
+        let added_done = eng.add_torrent_bytes(done_raw, .None, false, [])?
+        assert eng.torrents[0].finalized
+        let done_hash = added_done.hash_string.clone()
+
+        let shared_eng = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared_eng)
+        let shared_sess = std.sync.Shared.new_mutex(bitblood.qbit_api.QbitSessionStore.new())
+        defer std.sync.Shared.release_mutex(move shared_sess)
+
+        // Direct request test: missing Host header (HTTP/1.0) must be rejected with 421 when rpc_host_whitelist_enabled == true!
+        let rx_no_host = std.bytes.Bytes.new()
+        rx_no_host.push_str("GET /api/v2/app/version HTTP/1.0\r\n\r\n")
+        let scan0: u64 = 0
+        if http.next_request(rx_no_host.view_of(), mut scan0, rx_no_host.len()) is http.Parsed.Whole { req: wire_nh } {
+            let req_nh = http.Request.from_wire(wire_nh, move rx_no_host)
+            let resp_nh = bitblood.qbit_api.handle_qbit_request(
+                shared_eng,
+                shared_sess,
+                http.Method.Get,
+                "/api/v2/app/version",
+                "",
+                req_nh,
+            )
+            assert resp_nh.status == 421u16
+        } else {
+            assert false
+        }
+
+        // Direct multipart parser regression: trailing LWS after `--boundary` & quoted `;` in filename="a;b.torrent"
+        let mp_lws = "--bnd   \r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a;b.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\nDATA\r\n--bnd--  \r\n"
+        let parts = bitblood.qbit_api.parse_multipart_form(std.bytes.of_str(mp_lws), "bnd")
+        assert parts.len() == 1
+        assert parts[0].name == "torrents"
+        assert parts[0].filename == .Some("a;b.torrent")
+        assert parts[0].data == std.bytes.of_str("DATA")
+
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv = fork {
+                let e = shared_eng.share()
+                defer std.sync.Shared.release_mutex(move e)
+                let s = shared_sess.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { bitblood.qbit_api.QbitApp(e, s) } {
+                    try {
+                        http.serve_on(lsn, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+
+            // GET on auth/login must fail with 405 Method Not Allowed
+            let get_login = http.Client.get("http://127.0.0.1:${port}/api/v2/auth/login?username=admin&password=admin-pw")?
+            assert get_login.status == 405u16
+
+            // Login as admin, alice, and viewer via AuthStore
+            let r_adm = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/auth/login",
+                http.ClientBody.Text { data: "username=admin&password=admin-pw" },
+                http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] },
+            )?
+            assert r_adm.text()? == "Ok."
+            let adm_sid = extract_sid_from_set_cookie(r_adm.header("Set-Cookie") ?? "")
+
+            let r_view = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/auth/login",
+                http.ClientBody.Text { data: "username=viewer&password=viewer-pw" },
+                http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] },
+            )?
+            assert r_view.text()? == "Ok."
+            let view_sid = extract_sid_from_set_cookie(r_view.header("Set-Cookie") ?? "")
+
+            let adm_opts = http.RequestOptions { headers: [("Cookie", "SID=${adm_sid}"), ("Content-Type", "application/x-www-form-urlencoded")] }
+            let view_opts = http.RequestOptions { headers: [("Cookie", "SID=${view_sid}"), ("Content-Type", "application/x-www-form-urlencoded")] }
+            let alice_key_opts = http.RequestOptions { headers: [("X-Api-Key", alice_key), ("Content-Type", "application/x-www-form-urlencoded")] }
+
+            // GET on mutating endpoints must fail with 405 Method Not Allowed (C-2)
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/pause?hashes=all", adm_opts)?.status == 405u16
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/delete?hashes=all", adm_opts)?.status == 405u16
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/app/setPreferences?json=%7B%7D", adm_opts)?.status == 405u16
+
+            // Cross-origin Origin header rejected with 403 on mutating POST
+            let evil_origin_opts = http.RequestOptions {
+                headers: [("Cookie", "SID=${adm_sid}"), ("Origin", "https://evil.example"), ("Content-Type", "application/x-www-form-urlencoded")],
+            }
+            let r_csrf = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/pause",
+                http.ClientBody.Text { data: "hashes=${done_hash}" },
+                evil_origin_opts,
+            )?
+            assert r_csrf.status == 403u16
+
+            // RBAC: ReadOnly viewer can read torrents/info but is 403 on pause & setPreferences
+            assert http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/info", view_opts)?.status == 200u16
+            let r_view_pause = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/pause",
+                http.ClientBody.Text { data: "hashes=${done_hash}" },
+                view_opts,
+            )?
+            assert r_view_pause.status == 403u16
+
+            // RBAC: User (alice via X-Api-Key) cannot call AdminConfig (setPreferences, createCategory)
+            let r_alice_pref = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/app/setPreferences",
+                http.ClientBody.Text { data: "json=%7B%22dl_limit%22%3A10000%7D" },
+                alice_key_opts,
+            )?
+            assert r_alice_pref.status == 403u16
+
+            // Per-user allowed_root: alice cannot add a torrent into bob_dir (403), but CAN into alice_dir (200)
+            let mag_a = "magnet%3A%3Fxt%3Durn%3Abtih%3A1111111111111111111111111111111111111111"
+            let r_alice_bob = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/add",
+                http.ClientBody.Text { data: "urls=${mag_a}&savepath=${bob_dir}" },
+                alice_key_opts,
+            )?
+            assert r_alice_bob.status == 403u16
+            let r_alice_ok = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/add",
+                http.ClientBody.Text { data: "urls=${mag_a}&savepath=${alice_dir}" },
+                alice_key_opts,
+            )?
+            assert r_alice_ok.status == 200u16
+
+            // Overflow safety: offset=i64::MIN and alt_dl_limit=u64::MAX must NOT trap!
+            let r_min_off = http.Client.get(
+                "http://127.0.0.1:${port}/api/v2/torrents/info?offset=-9223372036854775808",
+                adm_opts,
+            )?
+            assert r_min_off.status == 200u16
+            let r_max_lim = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/app/setPreferences",
+                http.ClientBody.Text { data: "json=%7B%22alt_dl_limit%22%3A18446744073709551615%2C%22max_active_downloads%22%3A999999999%7D" },
+                adm_opts,
+            )?
+            assert r_max_lim.status == 200u16
+
+            // Finalized torrent reports progress: 1.0 in torrents/files (M-7)
+            let files_done = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/torrents/files?hash=${done_hash}", adm_opts)?.text()?,
+            )?
+            assert files_done.len() == 1
+            let fp = files_done.at(0)?.get("progress")?.as_f64() ?? 0.0
+            assert fp > 0.99
+
+            // Incremental sync/maindata emits categories_removed and tags_removed (M-7)
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/createCategory",
+                http.ClientBody.Text { data: "category=tempcat&savePath=${dl_dir}" },
+                adm_opts,
+            )?
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/createTags",
+                http.ClientBody.Text { data: "tags=temptag" },
+                adm_opts,
+            )?
+            let md_init = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=0", adm_opts)?.text()?,
+            )?
+            let rid_a = md_init.get("rid")?.as_i64() ?? 0
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/removeCategories",
+                http.ClientBody.Text { data: "categories=tempcat" },
+                adm_opts,
+            )?
+            let _ = http.Client.post(
+                "http://127.0.0.1:${port}/api/v2/torrents/deleteTags",
+                http.ClientBody.Text { data: "tags=temptag" },
+                adm_opts,
+            )?
+            let md_rm = std.json.decode<std.json.Value>(
+                http.Client.get("http://127.0.0.1:${port}/api/v2/sync/maindata?rid=${rid_a}", adm_opts)?.text()?,
+            )?
+            assert md_rm.get("categories_removed")?.len() == 1
+            assert md_rm.get("categories_removed")?.at(0)?.as_str() == .Some("tempcat")
+            assert md_rm.get("tags_removed")?.len() == 1
+            assert md_rm.get("tags_removed")?.at(0)?.as_str() == .Some("temptag")
+        }
+
+        // 3. JSON-RPC 2.0 notification with invalid params suppresses error response; TG2_* snake_case fields translate
+        let notif_bad = bitblood.jsonrpc2.dispatch_rpc_body(
+            shared_eng,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_get\",\"params\":[1,2]}",
+        )
+        assert notif_bad.is_empty()
+
+        let tg2_resp = std.json.decode<std.json.Value>(
+            bitblood.jsonrpc2.dispatch_rpc_body(
+                shared_eng,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"torrent_get\",\"params\":{\"fields\":[\"id\",\"date_created\",\"file_count\",\"percent_complete\",\"recheck_progress\",\"tracker_list\"]},\"id\":99}",
+            ),
+        )?
+        let t0 = tg2_resp.get("result")?.get("torrents")?.at(0)?
+        assert t0.get_view("file_count").is_some()
+        assert t0.get_view("percent_complete").is_some()
+        assert t0.get_view("date_created").is_some()
     }
 }

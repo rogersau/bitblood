@@ -2,6 +2,7 @@ namespace bitblood.creator
 
 pub const MIN_AUTO_PIECE_LENGTH: u64 = 16384    // 16 KiB
 pub const MAX_AUTO_PIECE_LENGTH: u64 = 16777216 // 16 MiB
+pub const MAX_PIECE_LENGTH: u64 = 67108864      // 64 MiB
 pub const MAX_WALK_DEPTH: u64 = 64
 
 @derive(Eq, Show)
@@ -22,7 +23,7 @@ pub struct CreateTorrentOptions {
     pub trackers: Vec<str> = [],
     pub web_seeds: Vec<str> = [],
     pub comment: str = "",
-    pub created_by: str = "BitBlood/0.1.1",
+    pub created_by: str = "BitBlood/0.1.2",
     pub creation_date: Option<i64> = .None,
     pub private: bool = false,
     pub format: bitblood_proto.metainfo.TorrentFormat = bitblood_proto.metainfo.TorrentFormat.V1,
@@ -186,13 +187,13 @@ pub fn create_torrent_bytes(
     let need_v2 = opts.format == bitblood_proto.metainfo.TorrentFormat.V2
         || opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
 
-    if piece_length == 0 {
-        fail CreatorError.InvalidOption { reason: "piece_length must be > 0" }
+    if piece_length < MIN_AUTO_PIECE_LENGTH || piece_length > MAX_PIECE_LENGTH {
+        fail CreatorError.InvalidOption {
+            reason: "piece_length must be between 16384 and 67108864 bytes",
+        }
     }
     if need_v2 {
-        if piece_length < bitblood_proto.merkle.BLOCK_SIZE
-            || !bitblood_proto.merkle.is_power_of_two(piece_length)
-        {
+        if !bitblood_proto.merkle.is_power_of_two(piece_length) {
             fail CreatorError.InvalidOption {
                 reason: "BEP 52 piece_length must be a power of two >= 16384",
             }
@@ -254,6 +255,11 @@ pub fn create_torrent_bytes(
         }
 
         let actual_len = offset
+        if actual_len != wf.length {
+            fail CreatorError.InvalidOption {
+                reason: "source file size changed concurrently during hashing: '${wf.full_path}'",
+            }
+        }
         let root_opt: Option<[u8; 32]> = if need_v2 && actual_len > 0 {
             let root = bitblood_proto.merkle.merkle_root_from_leaves(leaves)
             if actual_len > piece_length {
@@ -546,13 +552,13 @@ pub fn create_torrent_bytes_parallel(
     let need_v2 = opts.format == bitblood_proto.metainfo.TorrentFormat.V2
         || opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
 
-    if piece_length == 0 {
-        fail CreatorError.InvalidOption { reason: "piece_length must be > 0" }
+    if piece_length < MIN_AUTO_PIECE_LENGTH || piece_length > MAX_PIECE_LENGTH {
+        fail CreatorError.InvalidOption {
+            reason: "piece_length must be between 16384 and 67108864 bytes",
+        }
     }
     if need_v2 {
-        if piece_length < bitblood_proto.merkle.BLOCK_SIZE
-            || !bitblood_proto.merkle.is_power_of_two(piece_length)
-        {
+        if !bitblood_proto.merkle.is_power_of_two(piece_length) {
             fail CreatorError.InvalidOption {
                 reason: "BEP 52 piece_length must be a power of two >= 16384",
             }
@@ -587,6 +593,12 @@ pub fn create_torrent_bytes_parallel(
             }
         }
         let actual_len = st_fd.len
+        if actual_len != wf.length {
+            std.sys.Fs.close_quiet(move fd)
+            fail CreatorError.InvalidOption {
+                reason: "source file size changed concurrently during hashing: '${wf.full_path}'",
+            }
+        }
         let is_hybrid_pad_needed = opts.format == bitblood_proto.metainfo.TorrentFormat.Hybrid
             && is_multi_file
             && actual_len > 0
@@ -617,10 +629,10 @@ pub fn create_torrent_bytes_parallel(
 
         let mmap_opt: Option<std.ReadMap> = try {
             let rm = std.sys.Fs.mmap_ro_fd(fd)?
-            let _ = try rm.advise(std.sys.AccessAdvice.Sequential)
+            try { rm.advise(std.sys.AccessAdvice.Sequential)? } catch { std.os.Errno { .. } => () }
             .Some(move rm)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         std.sys.Fs.close_quiet(move fd)
 
@@ -630,6 +642,12 @@ pub fn create_torrent_bytes_parallel(
 
         let data_view = rm.view_of()
         let file_len = data_view.len()
+        if file_len != actual_len || file_len == 0 {
+            try { std.ReadMap.close(move rm)? } catch { std.os.Errno { .. } => () }
+            fail CreatorError.InvalidOption {
+                reason: "source file size changed concurrently during hashing: '${wf.full_path}'",
+            }
+        }
         let piece_count = (file_len + piece_length - 1) / piece_length
         let blocks_per_piece = piece_length / bitblood_proto.merkle.BLOCK_SIZE
 
@@ -690,7 +708,7 @@ pub fn create_torrent_bytes_parallel(
             }
         }
 
-        let _ = try std.ReadMap.close(move rm)
+        try { std.ReadMap.close(move rm)? } catch { std.os.Errno { .. } => () }
 
         if need_v1 {
             for p in 0..piece_count {
@@ -710,7 +728,7 @@ pub fn create_torrent_bytes_parallel(
             }
         }
 
-        let root_opt: Option<[u8; 32]> = if need_v2 {
+        let root_opt: Option<[u8; 32]> = if need_v2 && results.len() > 0 {
             if file_len <= piece_length {
                 .Some(results[0].1)
             } else {

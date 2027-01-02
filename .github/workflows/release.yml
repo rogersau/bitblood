@@ -11,17 +11,21 @@ on:
         required: false
         default: "false"
 
-permissions:
-  contents: write
-  packages: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.29"
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_CC: "clang-18"
 
 jobs:
   binaries:
     name: Native Linux x86_64 binaries
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,7 +33,10 @@ jobs:
       - name: Install native linker toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld ca-certificates curl
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 ca-certificates curl
+          sudo ln -sf /usr/bin/clang-18 /usr/bin/clang
+          sudo ln -sf /usr/bin/lld-18 /usr/bin/lld
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -50,15 +57,17 @@ jobs:
           blood build --frozen --release --opt s -o dist/bloodvpn-linux-x86_64 bloodvpn.main
           chmod 0755 dist/bitblood-linux-x86_64 dist/bloodvpn-linux-x86_64
 
-          curl -fsSL https://raw.githubusercontent.com/pia-foss/manual-connections/master/ca.rsa.4096.crt \
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://raw.githubusercontent.com/pia-foss/manual-connections/fc2dd73a1ccfb5458c56a005b4592476d12f4875/ca.rsa.4096.crt \
             -o stage-vpn/pia-ca.crt
+          echo "32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab  stage-vpn/pia-ca.crt" | sha256sum -c -
 
           cp dist/bitblood-linux-x86_64 stage-bt/bitblood
           cp LICENSE README.md stage-bt/
           tar -czf dist/bitblood-linux-x86_64.tar.gz -C stage-bt .
 
           cp dist/bloodvpn-linux-x86_64 stage-vpn/bloodvpn
-          cp LICENSE stage-vpn/
+          cp LICENSE README.md stage-vpn/
           tar -czf dist/bloodvpn-linux-x86_64.tar.gz -C stage-vpn .
 
           cp dist/bitblood-linux-x86_64 stage-all/bitblood
@@ -92,8 +101,12 @@ jobs:
   docker:
     name: GHCR Docker (${{ matrix.variant }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [binaries]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.push_docker == 'true'
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -123,13 +136,20 @@ jobs:
 
       - name: Compute image tags
         id: meta
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}"
-          TAGS="${IMAGE}:${{ matrix.latest_tag }}"
+          DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+          TAGS=""
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/}"
-            TAGS="${TAGS},${IMAGE}:${VER}${{ matrix.version_suffix }}"
+            TAGS="${IMAGE}:${VER}${{ matrix.version_suffix }},${IMAGE}:${{ matrix.latest_tag }}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            TAGS="${IMAGE}:${{ matrix.latest_tag }}"
+          else
+            TAGS="${IMAGE}:${GITHUB_SHA}${{ matrix.version_suffix }}"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "Publishing tags: ${TAGS}"
@@ -142,6 +162,7 @@ jobs:
           target: ${{ matrix.variant }}
           platforms: linux/amd64
           push: true
+          build-args: BLOOD_VERSION=${{ env.BLOOD_VERSION }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha,scope=${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}

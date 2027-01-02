@@ -2,6 +2,7 @@ namespace bitblood.webseed
 
 pub const DEFAULT_WEBSEED_TIMEOUT_MS: u64 = 15000
 pub const MAX_WEBSEED_PIECE_BYTES: u64 = 33554432 // 32 MiB cap per piece
+pub const MAX_WEBSEED_SPANS_PER_PIECE: u64 = 64
 
 @derive(Eq, Show)
 pub enum WebSeedError {
@@ -14,6 +15,7 @@ pub enum WebSeedError {
     UnsupportedFormat { reason: str },
 }
 
+@derive(Copy, Eq, Show)
 priv struct PieceFileSpan {
     file_index: u64,
     file_offset: u64,
@@ -78,19 +80,19 @@ pub fn fetch_piece_from_meta_webseeds(
     meta: bitblood_proto.metainfo.Metainfo,
     piece_index: u64,
     timeout_ms: u64,
-) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { WebSeedError } {
     fetch_piece_from_webseed(meta.url_list, meta, piece_index, timeout_ms)?
 }
 
 /// Fetch `piece_index` via BEP 19 HTTP `Range: bytes=start-end` requests across the file spans
-/// covering the piece, enforcing size cap + timeout, and verifying SHA-1 (v1/hybrid) and/or
-/// SHA-256 Merkle root/piece layer (v2/hybrid) before returning the verified piece bytes.
+/// covering the piece, enforcing a single overall deadline, max span count, size cap,
+/// and verifying SHA-1 (v1/hybrid) and/or SHA-256 Merkle root/piece layer (v2/hybrid).
 pub fn fetch_piece_from_webseed(
     url_list: [str],
     meta: bitblood_proto.metainfo.Metainfo,
     piece_index: u64,
     timeout_ms: u64,
-) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { WebSeedError } {
     let piece_count = meta.piece_count()
     if piece_index >= piece_count {
         fail WebSeedError.InvalidPiece {
@@ -122,12 +124,26 @@ pub fn fetch_piece_from_webseed(
     }
 
     let spans = compute_piece_spans(meta, piece_index, want_size)
+    if spans.len() > MAX_WEBSEED_SPANS_PER_PIECE {
+        fail WebSeedError.UnsupportedFormat {
+            reason: "piece spans ${spans.len()} files, exceeding limit of ${MAX_WEBSEED_SPANS_PER_PIECE}",
+        }
+    }
     let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_WEBSEED_TIMEOUT_MS }
+    let deadline_ms = now_mono_ms() + eff_ms
 
     let last_err: WebSeedError = WebSeedError.NoWebSeeds
     for s_idx in 0..seeds.len() {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail WebSeedError.Http {
+                url: seeds[s_idx].clone(),
+                status: 0u16,
+                reason: "webseed fetch exceeded overall deadline",
+            }
+        }
         let seed_url = seeds[s_idx]
-        let attempt = try fetch_piece_from_single_seed(seed_url, meta, spans, piece_index, want_size, eff_ms)
+        let attempt = try fetch_piece_from_single_seed(seed_url, meta, spans, piece_index, want_size, deadline_ms)
         match move attempt {
             .Ok(verified_bytes) => return verified_bytes,
             .Err(err) => {
@@ -144,8 +160,8 @@ priv fn fetch_piece_from_single_seed(
     spans: [PieceFileSpan],
     piece_index: u64,
     want_size: u64,
-    timeout_ms: u64,
-) -> Vec<u8> needs { http.Client } fails { WebSeedError } {
+    deadline_ms: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { WebSeedError } {
     let piece_buf = std.bytes.Bytes.with_capacity(want_size)
     let single_seed: Vec<str> = [seed_url.clone()]
 
@@ -161,6 +177,16 @@ priv fn fetch_piece_from_single_seed(
             continue
         }
 
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail WebSeedError.Http {
+                url: seed_url.clone(),
+                status: 0u16,
+                reason: "webseed fetch exceeded overall deadline",
+            }
+        }
+        let rem_ms = deadline_ms - now
+
         let urls = build_webseed_urls(single_seed, meta, sp.file_index)
         if urls.len() == 0 {
             fail WebSeedError.Http {
@@ -174,12 +200,12 @@ priv fn fetch_piece_from_single_seed(
         let range_end = sp.file_offset + sp.length - 1
         let range_hdr = "bytes=${range_start}-${range_end}"
 
-        let req0 = http.ClientRequest.get(target_url.clone())
+        let req0 = http.ClientRequest.get(target_url)
             .with_timeout(http.ClientTimeout {
-                connect_ms: timeout_ms,
-                headers_ms: timeout_ms,
-                total_ms: timeout_ms,
-                idle_ms: timeout_ms,
+                connect_ms: rem_ms,
+                headers_ms: rem_ms,
+                total_ms: rem_ms,
+                idle_ms: rem_ms,
             })
             .with_max_response_bytes(sp.length)
         let req = try {
@@ -276,10 +302,14 @@ pub fn verify_fetched_piece(
             if !std.crypto.ct_eq(actual_v1, meta.pieces[piece_index]) {
                 return false
             }
-            // Also verify BEP 52 SHA-256 Merkle hash over the non-padding portion of this piece.
-            if meta.v2_piece_hash(piece_index) is .Some((expected_v2, file_len)) {
-                let real_len = non_padding_piece_len(meta, piece_index, piece_bytes.len())
-                if real_len == 0 || real_len > piece_bytes.len() {
+            // Also verify BEP 52 SHA-256 Merkle hash over the non-padding portion of this piece
+            // (fail closed if a non-padding Hybrid piece lacks its v2_piece_hash!).
+            let real_len = non_padding_piece_len(meta, piece_index, piece_bytes.len())
+            if real_len > 0 {
+                let .Some((expected_v2, file_len)) = meta.v2_piece_hash(piece_index) else {
+                    return false
+                }
+                if real_len > piece_bytes.len() {
                     return false
                 }
                 return bitblood_proto.merkle.verify_piece_data(
@@ -351,4 +381,8 @@ priv fn compute_piece_spans(
 
 priv fn percent_encode_segment(seg: str) -> str {
     bitblood_proto.magnet.percent_encode_bytes(std.bytes.of_str(seg))
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
 }

@@ -29,14 +29,21 @@ pub const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08u8
 pub const DEFAULT_SOCKS5_PORT: u16 = 1080u16
 pub const DEFAULT_SOCKS5_TIMEOUT_MS: u64 = 10000
 
-/// SOCKS5 proxy client configuration.
-@derive(Eq, Show)
+/// SOCKS5 proxy client configuration (password is redacted in `Show`).
+@derive(Eq)
 pub struct Socks5Config {
     pub enabled: bool = false,
     pub host: str = "",
     pub port: u16 = DEFAULT_SOCKS5_PORT,
     pub username: str = "",
     pub password: str = "",
+}
+
+impl std.Show for Socks5Config {
+    fn show(cfg: Socks5Config, mut s: str) {
+        let pw_disp = if cfg.password.is_empty() { "" } else { "<redacted>" }
+        s.push("Socks5Config { enabled: ${cfg.enabled}, host: \"${cfg.host}\", port: ${cfg.port}, username: \"${cfg.username}\", password: \"${pw_disp}\" }")
+    }
 }
 
 pub fn Socks5Config.default() -> Socks5Config {
@@ -142,9 +149,10 @@ pub fn map_reply_code(rep: u8) -> Option<Socks5Error> {
 // ============================================================================
 
 /// Build an RFC 1928 greeting packet (`VER | NMETHODS | METHODS...`).
+/// When credentials are configured, strictly offers ONLY `AUTH_USERPASS` (never downgrading to `AUTH_NONE`).
 pub fn build_greeting(has_credentials: bool) -> Vec<u8> {
     if has_credentials {
-        [SOCKS5_VERSION, 0x02u8, AUTH_NONE, AUTH_USERPASS].to_vec()
+        [SOCKS5_VERSION, 0x01u8, AUTH_USERPASS].to_vec()
     } else {
         [SOCKS5_VERSION, 0x01u8, AUTH_NONE].to_vec()
     }
@@ -264,7 +272,9 @@ pub fn socks5_handshake_on_fd(
     if method == AUTH_NO_ACCEPTABLE {
         fail Socks5Error.NoAcceptableAuthMethod
     } else if method == AUTH_NONE {
-        // No authentication required.
+        if has_creds {
+            fail Socks5Error.NoAcceptableAuthMethod
+        }
     } else if method == AUTH_USERPASS {
         if !has_creds {
             fail Socks5Error.NoAcceptableAuthMethod

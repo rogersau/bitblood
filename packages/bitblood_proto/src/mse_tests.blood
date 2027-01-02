@@ -196,19 +196,12 @@ test "BEP 8 rejects wrong info_hash, policy violations, and oversized padding" {
         [],
         std.bytes.of_str("hello"),
     )?
-    let wrong_res = try {
-        let _ = bitblood_proto.mse.parse_initiator_handshake(
-            hs.message,
-            s_b,
-            [wrong_ih],
-            bitblood_proto.mse.EncryptionPolicy.Preferred,
-        )?
-        true
-    } catch {
-        bitblood_proto.mse.MseError.UnknownInfoHash => false,
-        _ => true,
-    }
-    assert !wrong_res
+    assert (try bitblood_proto.mse.parse_initiator_handshake(
+        hs.message,
+        s_b,
+        [wrong_ih],
+        bitblood_proto.mse.EncryptionPolicy.Preferred,
+    )) is .Err(bitblood_proto.mse.MseError.UnknownInfoHash)
 
     // Policy Required rejects plaintext-only offer on responder side.
     let plain_offer = bitblood_proto.mse.build_initiator_handshake(
@@ -218,19 +211,12 @@ test "BEP 8 rejects wrong info_hash, policy violations, and oversized padding" {
         [],
         [],
     )?
-    let policy_rej = try {
-        let _ = bitblood_proto.mse.parse_initiator_handshake(
-            plain_offer.message,
-            s_b,
-            [real_ih],
-            bitblood_proto.mse.EncryptionPolicy.Required,
-        )?
-        true
-    } catch {
-        bitblood_proto.mse.MseError.UnsupportedCrypto { .. } => false,
-        _ => true,
-    }
-    assert !policy_rej
+    assert (try bitblood_proto.mse.parse_initiator_handshake(
+        plain_offer.message,
+        s_b,
+        [real_ih],
+        bitblood_proto.mse.EncryptionPolicy.Required,
+    )) is .Err(bitblood_proto.mse.MseError.UnsupportedCrypto { .. })
 
     // Tolerated policy accepts plaintext negotiation cleanly.
     let tol_res = bitblood_proto.mse.parse_initiator_handshake(
@@ -247,18 +233,11 @@ test "BEP 8 rejects wrong info_hash, policy violations, and oversized padding" {
         bitblood_proto.mse.CRYPTO_PLAINTEXT,
         [],
     )?
-    let downgrade_rej = try {
-        let _ = bitblood_proto.mse.parse_responder_handshake(
-            step4_plain.message,
-            plain_offer.dec_b,
-            bitblood_proto.mse.EncryptionPolicy.Required,
-        )?
-        true
-    } catch {
-        bitblood_proto.mse.MseError.PolicyViolation { selected: 1u32 } => false,
-        _ => true,
-    }
-    assert !downgrade_rej
+    assert (try bitblood_proto.mse.parse_responder_handshake(
+        step4_plain.message,
+        plain_offer.dec_b,
+        bitblood_proto.mse.EncryptionPolicy.Required,
+    )) is .Err(bitblood_proto.mse.MseError.PolicyViolation { selected: 1u32 })
 
     // Padding > 512 bytes must be rejected to bound memory/search.
     let huge_pad = Vec.filled(bitblood_proto.mse.MAX_PAD_LEN + 1, 0x00u8)

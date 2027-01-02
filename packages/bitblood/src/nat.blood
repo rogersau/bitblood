@@ -259,7 +259,7 @@ pub fn external_address_request(
     timeout_ms: u64,
 ) -> NatPmpExternalAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
     let req = encode_natpmp_external_address_request()
-    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    let resp = natpmp_udp_exchange(gateway, req, NAT_PMP_OP_EXTERNAL_ADDR, timeout_ms)?
     decode_natpmp_external_address_response(resp)?
 }
 
@@ -272,7 +272,7 @@ pub fn map_port_tcp(
     timeout_ms: u64,
 ) -> NatPmpMapping needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
     let req = encode_natpmp_map_request(NatProtocol.Tcp, internal_port, external_port, lifetime_secs)
-    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    let resp = natpmp_udp_exchange(gateway, req, NAT_PMP_OP_MAP_TCP, timeout_ms)?
     decode_natpmp_map_response(resp, NatProtocol.Tcp, internal_port)?
 }
 
@@ -285,16 +285,19 @@ pub fn map_port_udp(
     timeout_ms: u64,
 ) -> NatPmpMapping needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
     let req = encode_natpmp_map_request(NatProtocol.Udp, internal_port, external_port, lifetime_secs)
-    let resp = natpmp_udp_exchange(gateway, req, timeout_ms)?
+    let resp = natpmp_udp_exchange(gateway, req, NAT_PMP_OP_MAP_UDP, timeout_ms)?
     decode_natpmp_map_response(resp, NatProtocol.Udp, internal_port)?
 }
 
-/// Send a NAT-PMP UDP request with source-address verification and RFC 6886 exponential backoff.
+/// Send a NAT-PMP UDP request with source-address and response-opcode verification
+/// and RFC 6886 exponential backoff.
 priv fn natpmp_udp_exchange(
     gateway: std.sys.SocketAddr,
     req: [u8],
+    expected_req_opcode: u8,
     timeout_ms: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatError } {
+    let expected_resp_opcode = NAT_PMP_RESPONSE_BIT | expected_req_opcode
     let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
     let sock = try {
         std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -360,8 +363,14 @@ priv fn natpmp_udp_exchange(
             } catch {
                 err => fail NatError.Io { err: err },
             }
-            // RFC 6886 Section 3.1: discard packets not originating from the gateway address/port.
+            // RFC 6886 Section 3.1: discard packets not originating from the gateway address/port
+            // or whose response opcode does not match the request opcode.
             if !bitblood.tracker.sockaddr_eq(dinfo.addr, gateway) {
+                ignored += 1
+                continue
+            }
+            let view = buf.view_of()
+            if view.len() < 2 || view[1] != expected_resp_opcode {
                 ignored += 1
                 continue
             }
@@ -383,7 +392,7 @@ pub fn parse_proc_net_route_gateway(content: str) -> Option<[u8; 4]> {
                 let gw_opt: Option<Vec<u8>> = try {
                     .Some(std.text.from_hex(fields[2])?)
                 } catch {
-                    _ => .None,
+                    std.Malformed { .. } => .None,
                 }
                 if gw_opt is .Some(b) {
                     if b.len() == 4 {
@@ -406,7 +415,7 @@ pub fn detect_default_gateway() -> Option<[u8; 4]> needs { std.sys.Fs } {
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text("/proc/net/route")?)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
     }
     if raw_opt is .Some(content) {
         parse_proc_net_route_gateway(content)
@@ -536,6 +545,10 @@ pub fn ssdp_discover(
 
     let out: Vec<SsdpResponse> = []
     let seen_locs: Vec<str> = []
+    let allow_loopback = match target_addr.ip() {
+        std.sys.IpAddr.V4(v4) => v4.octets()[0] == 127u8,
+        _ => false,
+    }
     let deadline_ms = now_mono_ms() + eff_timeout
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     let count: u64 = 0
@@ -559,18 +572,17 @@ pub fn ssdp_discover(
         let dinfo_opt: Option<std.sys.DatagramInfo> = try {
             .Some(std.sys.Net.recv_from(sock, mut buf, 4096)?)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
-        if dinfo_opt.is_none() {
+        let .Some(dinfo) = dinfo_opt else {
             continue
         }
         count += 1
-        let parsed_opt: Option<SsdpResponse> = try {
-            .Some(parse_ssdp_response(buf.view_of())?)
-        } catch {
-            _ => .None,
-        }
+        let parsed_opt: Option<SsdpResponse> = (try parse_ssdp_response(buf.view_of())).ok()
         if parsed_opt is .Some(resp) {
+            if !validate_ssdp_location_for_responder(resp.location, dinfo.addr.ip(), allow_loopback) {
+                continue
+            }
             if !seen_locs.contains(resp.location) {
                 seen_locs.push(resp.location.clone())
                 out.push(move resp)
@@ -579,6 +591,128 @@ pub fn ssdp_discover(
     }
 
     out
+}
+
+/// Extract normalized `(scheme_lower, host_lower, effective_port)` from an HTTP(S) URL.
+/// Rejects userinfo (`@`), whitespace/control characters, empty host, or invalid ports.
+priv fn parse_http_url_origin(url: str) -> Option<(str, str, u16)> {
+    let trimmed = std.text.trim(url)
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    let (scheme, default_port, rest_start): (str, u16, u64) =
+        if trimmed.starts_with("http://") {
+            ("http", 80u16, 7)
+        } else if trimmed.starts_with("https://") {
+            ("https", 443u16, 8)
+        } else {
+            return .None
+        }
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = slice_str(trimmed, rest_start, auth_end)
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    if authority.starts_with("[") {
+        // Bracketed IPv6 literal `[::1]` or `[::1]:port`
+        let close_opt: Option<u64> = try { .Some(std.text.find(authority, "]")?) } catch { NotFound => .None }
+        let .Some(close_idx) = close_opt else { return .None }
+        let host = std.text.ascii_lower_str(slice_str(authority, 1, close_idx))
+        if host.is_empty() { return .None }
+        if close_idx + 1 == authority.len() {
+            return .Some((scheme, host, default_port))
+        }
+        if authority.byte(close_idx + 1) != ':' {
+            return .None
+        }
+        let port_str = slice_str(authority, close_idx + 2, authority.len())
+        let .Some(port) = parse_strict_port(port_str) else { return .None }
+        return .Some((scheme, host, port))
+    }
+    let colon_opt: Option<u64> = try { .Some(std.text.rfind(authority, ":")?) } catch { NotFound => .None }
+    if colon_opt is .Some(ci) {
+        let host = std.text.ascii_lower_str(slice_str(authority, 0, ci))
+        let port_str = slice_str(authority, ci + 1, authority.len())
+        if host.is_empty() || host.contains(":") { return .None }
+        let .Some(port) = parse_strict_port(port_str) else { return .None }
+        .Some((scheme, host, port))
+    } else {
+        let host = std.text.ascii_lower_str(authority)
+        if host.is_empty() { return .None }
+        .Some((scheme, host, default_port))
+    }
+}
+
+priv fn parse_strict_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 65535 {
+            return .None
+        }
+    }
+    if acc == 0 { .None } else { .Some(acc.to_u16()) }
+}
+
+priv fn is_allowed_lan_v4(ip: [u8; 4], allow_loopback: bool) -> bool {
+    let b0 = ip[0]
+    let b1 = ip[1]
+    if b0 == 10u8 { return true }
+    if b0 == 172u8 && b1 >= 16u8 && b1 <= 31u8 { return true }
+    if b0 == 192u8 && b1 == 168u8 { return true }
+    if b0 == 169u8 && b1 == 254u8 {
+        // Explicitly reject cloud metadata endpoint 169.254.169.254.
+        return !(ip[2] == 169u8 && ip[3] == 254u8)
+    }
+    if allow_loopback && b0 == 127u8 { return true }
+    false
+}
+
+/// Validate that an SSDP `LOCATION` URL points strictly to the same LAN IPv4 address as
+/// `responder_ip` (rejecting cross-origin hosts, public IPs, metadata `169.254.169.254`,
+/// and loopback unless `allow_loopback == true` for local test servers).
+pub fn validate_ssdp_location_for_responder(
+    location: str,
+    responder_ip: std.sys.IpAddr,
+    allow_loopback: bool,
+) -> bool {
+    let .Some((_, host, _)) = parse_http_url_origin(location) else {
+        return false
+    }
+    let .Some(loc_v4) = bitblood_proto.tracker.parse_ipv4(host) else {
+        return false
+    }
+    if !is_allowed_lan_v4(loc_v4, allow_loopback) {
+        return false
+    }
+    match responder_ip {
+        std.sys.IpAddr.V4(resp_v4) => loc_v4 == resp_v4.octets(),
+        _ => false,
+    }
+}
+
+/// Return `true` iff `a` and `b` share the exact same HTTP(S) origin `(scheme, host, port)`.
+pub fn same_url_origin(a: str, b: str) -> bool {
+    let .Some((sa, ha, pa)) = parse_http_url_origin(a) else { return false }
+    let .Some((sb, hb, pb)) = parse_http_url_origin(b) else { return false }
+    sa == sb && ha == hb && pa == pb
 }
 
 /// Resolve a relative or absolute UPnP `controlURL` against `base_url` (`URLBase` or SSDP `LOCATION`).
@@ -636,13 +770,24 @@ pub fn resolve_url(base_url: str, rel: str) -> str fails { NatError } {
 
 /// Parse an UPnP-IGD XML device description, finding a `WANIPConnection` (v2/v1) or
 /// `WANPPPConnection` (v1) `<service>` entry and resolving its `<controlURL>`.
+/// Enforces same-origin confinement for both `<URLBase>` and `<controlURL>` relative to `location_url`.
 pub fn parse_igd_control_url(xml: str, location_url: str) -> UpnpService fails { NatError } {
     if xml.len() == 0 || xml.len() > UPNP_MAX_XML_BYTES {
         fail NatError.NoService
     }
+    if parse_http_url_origin(location_url).is_none() {
+        fail NatError.InvalidUrl { url: location_url.clone() }
+    }
     let base_url = if extract_xml_text(xml, "URLBase") is .Some(ub) {
         let t = std.text.trim(ub)
-        if t.starts_with("http://") || t.starts_with("https://") { t } else { location_url.clone() }
+        if t.is_empty() {
+            location_url.clone()
+        } else {
+            if !same_url_origin(t, location_url) {
+                fail NatError.InvalidUrl { url: t }
+            }
+            t
+        }
     } else {
         location_url.clone()
     }
@@ -665,6 +810,9 @@ pub fn parse_igd_control_url(xml: str, location_url: str) -> UpnpService fails {
         }
         if svc_type == UPNP_SVC_WANIP_V2 || svc_type == UPNP_SVC_WANIP_V1 {
             let resolved = resolve_url(base_url, ctrl_trimmed)?
+            if !same_url_origin(resolved, location_url) {
+                fail NatError.InvalidUrl { url: resolved }
+            }
             return UpnpService {
                 service_type: svc_type,
                 control_url: resolved,
@@ -672,6 +820,9 @@ pub fn parse_igd_control_url(xml: str, location_url: str) -> UpnpService fails {
         }
         if svc_type == UPNP_SVC_WANPPP_V1 && fallback_ppp.is_none() {
             let resolved = resolve_url(base_url, ctrl_trimmed)?
+            if !same_url_origin(resolved, location_url) {
+                fail NatError.InvalidUrl { url: resolved }
+            }
             fallback_ppp = .Some(UpnpService {
                 service_type: svc_type,
                 control_url: resolved,
@@ -685,26 +836,27 @@ pub fn parse_igd_control_url(xml: str, location_url: str) -> UpnpService fails {
     fail NatError.NoService
 }
 
-/// Escape text for safe inclusion inside an XML element body.
+/// Escape text for safe inclusion inside an XML element body while preserving all valid UTF-8 bytes.
 pub fn escape_xml(s: str) -> str {
-    let b = std.text.Builder.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let ch = bs[i]
         if ch == 38u8 { // '&'
-            b.push_str("&amp;")
+            out.push_str("&amp;")
         } else if ch == 60u8 { // '<'
-            b.push_str("&lt;")
+            out.push_str("&lt;")
         } else if ch == 62u8 { // '>'
-            b.push_str("&gt;")
+            out.push_str("&gt;")
         } else if ch == 34u8 { // '"'
-            b.push_str("&quot;")
+            out.push_str("&quot;")
         } else if ch == 39u8 { // '\''
-            b.push_str("&apos;")
-        } else if ch < 128u8 {
-            b.push_byte(ch)
+            out.push_str("&apos;")
+        } else if ch >= 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            out.push_byte(ch)
         }
     }
-    b.finish()
+    out.into_str() ?? ""
 }
 
 /// Build a SOAP XML request body for UPnP `GetExternalIPAddress`.
@@ -746,7 +898,7 @@ pub fn parse_soap_fault(xml: str) -> Option<(i64, str)> {
     let code_opt = extract_xml_text(xml, "errorCode")
     let desc_opt = extract_xml_text(xml, "errorDescription")
     if code_opt is .Some(cs) {
-        let code = try { std.text.parse_i64(std.text.trim(cs))? } catch { _ => 500 }
+        let code = try { std.text.parse_i64(std.text.trim(cs))? } catch { std.Malformed { .. } | std.Overflow { .. } => 500 }
         let desc = if desc_opt is .Some(ds) { std.text.trim(ds) } else { "UPnP error" }
         return .Some((code, desc))
     }
@@ -876,7 +1028,7 @@ priv fn upnp_soap_post(
 ) -> str needs { http.Client } fails { NatError } {
     let eff_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_NAT_TIMEOUT_MS }
     let soap_action = "\"${svc.service_type}#${action}\""
-    let req0 = http.ClientRequest.post(svc.control_url.clone())
+    let req0 = http.ClientRequest.post(svc.control_url)
         .with_bytes_body(std.bytes.of_str(xml_body))
         .with_timeout(http.ClientTimeout {
             connect_ms: eff_ms,
@@ -977,11 +1129,7 @@ pub fn PortMapper.discover(
     // 1. Try NAT-PMP on default gateway:5351.
     if detect_default_gateway() is .Some(gw_ip) {
         let gw_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(gw_ip), NAT_PMP_PORT)
-        let ext_opt: Option<NatPmpExternalAddr> = try {
-            .Some(external_address_request(gw_addr, eff_ms)?)
-        } catch {
-            _ => .None,
-        }
+        let ext_opt: Option<NatPmpExternalAddr> = (try external_address_request(gw_addr, eff_ms)).ok()
         if ext_opt is .Some(ext) {
             let m = PortMapper.with_natpmp(gw_addr, eff_ms)
             m.local_ip = local_ip
@@ -994,25 +1142,13 @@ pub fn PortMapper.discover(
     let ssdp_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(SSDP_MULTICAST_IP), SSDP_PORT)
     let targets: Vec<str> = [UPNP_ST_IGD_V2, UPNP_ST_IGD_V1, UPNP_SVC_WANIP_V1]
     for t_i in 0..targets.len() {
-        let resps_opt: Option<Vec<SsdpResponse>> = try {
-            .Some(ssdp_discover(ssdp_addr, targets[t_i], eff_ms)?)
-        } catch {
-            _ => .None,
-        }
+        let resps_opt: Option<Vec<SsdpResponse>> = (try ssdp_discover(ssdp_addr, targets[t_i], eff_ms)).ok()
         if resps_opt is .Some(resps) {
             for r_i in 0..resps.len() {
-                let svc_opt: Option<UpnpService> = try {
-                    .Some(upnp_fetch_service(resps[r_i].location, eff_ms)?)
-                } catch {
-                    _ => .None,
-                }
+                let svc_opt: Option<UpnpService> = (try upnp_fetch_service(resps[r_i].location, eff_ms)).ok()
                 if svc_opt is .Some(svc) {
                     let m = PortMapper.with_upnp(svc, local_ip, eff_ms)
-                    let ext_opt: Option<[u8; 4]> = try {
-                        .Some(m.external_ip()?)
-                    } catch {
-                        _ => .None,
-                    }
+                    let ext_opt: Option<[u8; 4]> = (try m.external_ip()).ok()
                     if ext_opt is .Some(ip) {
                         m.cached_external_ip = .Some(ip)
                     }
@@ -1202,15 +1338,12 @@ pub fn PortMapper.unmap_all(
     let snapshot = mapper.mappings.clone()
     for i in 0..snapshot.len() {
         let m = snapshot[i]
-        try {
-            mapper.unmap_port_proto(m.protocol, m.internal_port, m.external_port)?
-        } catch {
-            _ => (),
-        }
+        let _ = try mapper.unmap_port_proto(m.protocol, m.internal_port, m.external_port)
     }
 }
 
 /// Return an active, unexpired mapping for `(internal_port, proto)` at `now_ms`, if present.
+/// A `lease_secs == 0` mapping is treated as expired/unmapped (RFC 6886 lifetime 0 = deleted).
 pub fn PortMapper.active_mapping(
     mapper: PortMapper,
     internal_port: u16,
@@ -1221,7 +1354,7 @@ pub fn PortMapper.active_mapping(
         let m = mapper.mappings[i]
         if m.internal_port == internal_port && m.protocol == proto {
             if m.lease_secs == 0u32 {
-                return .Some(m)
+                return .None
             }
             let expires_ms = m.mapped_at_ms + m.lease_secs.to_u64() * 1000
             if now_ms < expires_ms {
@@ -1270,12 +1403,10 @@ pub fn PortMapper.test_port(
     let nat_mapped = active_opt.is_some()
 
     let ext_ip_opt: Option<[u8; 4]> = if mapper.backend != MapperBackend.None {
-        let fetched: Option<[u8; 4]> = try {
-            .Some(mapper.external_ip()?)
-        } catch {
-            _ => mapper.cached_external_ip,
+        match try mapper.external_ip() {
+            .Ok(ip) => .Some(ip),
+            .Err(_) => mapper.cached_external_ip,
         }
-        fetched
     } else {
         mapper.cached_external_ip
     }

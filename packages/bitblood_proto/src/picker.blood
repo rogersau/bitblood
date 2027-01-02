@@ -26,7 +26,7 @@ pub fn PieceProgress.new(piece_len: u32) -> PieceProgress {
     let count = if piece_len == 0u32 {
         0u32
     } else {
-        (piece_len + BLOCK_SIZE - 1u32) / BLOCK_SIZE
+        (piece_len - 1u32) / BLOCK_SIZE + 1u32
     }
     PieceProgress {
         piece_len: piece_len,
@@ -36,13 +36,19 @@ pub fn PieceProgress.new(piece_len: u32) -> PieceProgress {
     }
 }
 
-pub fn PieceProgress.block_len(p: PieceProgress, block_idx: u32) -> u32 {
-    let offset = block_idx * BLOCK_SIZE
-    if offset >= p.piece_len {
+priv fn block_len_for(piece_len: u32, block_idx: u32) -> u32 {
+    let offset = block_idx.to_u64() * BLOCK_SIZE.to_u64()
+    let plen = piece_len.to_u64()
+    if offset >= plen {
         return 0u32
     }
-    let rem = p.piece_len - offset
-    if rem < BLOCK_SIZE { rem } else { BLOCK_SIZE }
+    let rem = plen - offset
+    let bs = BLOCK_SIZE.to_u64()
+    (if rem < bs { rem } else { bs }).to_u32()
+}
+
+pub fn PieceProgress.block_len(p: PieceProgress, block_idx: u32) -> u32 {
+    block_len_for(p.piece_len, block_idx)
 }
 
 /// Rarest-first, priority-aware, selective, sequential/first-last, endgame-capable piece & block picker.
@@ -51,6 +57,7 @@ pub struct PiecePicker {
     pub availability: Vec<u32>,
     pub piece_lengths: Vec<u32>,
     pub in_progress: Map<u32, PieceProgress>,
+    pub verifying: Set<u32> = Set.new(),
     pub wanted: Vec<bool>,
     pub priority: Vec<i8>,
     pub sequential: bool,
@@ -59,6 +66,7 @@ pub struct PiecePicker {
     pub total_length: u64 = 0,
     pub piece_length: u64 = 0,
     pub compact_seeding: bool = false,
+    pub is_v2_aligned: bool = false,
     pub pick_cursor: u64 = 0,
     pub verified_bytes_cache: u64 = 0,
     pub wanted_count_cache: u64 = 0,
@@ -75,7 +83,7 @@ pub fn PiecePicker.new(
     let count = have.piece_count
     let piece_lengths: Vec<u32> = Vec.with_capacity(count)
     for i in 0..count {
-        let sz = if total_length == 0 {
+        let sz = if total_length == 0 || piece_length == 0 {
             0u64
         } else if i + 1 < count {
             piece_length
@@ -90,6 +98,7 @@ pub fn PiecePicker.new(
         availability: Vec.filled(count, 0u32),
         piece_lengths: move piece_lengths,
         in_progress: Map.new(),
+        verifying: Set.new(),
         wanted: Vec.filled(count, true),
         priority: Vec.filled(count, PRIORITY_NORMAL),
         sequential: false,
@@ -97,6 +106,7 @@ pub fn PiecePicker.new(
         total_length: total_length,
         piece_length: piece_length,
         compact_seeding: false,
+        is_v2_aligned: false,
     }
     picker.recompute_caches()
     picker
@@ -117,6 +127,7 @@ pub fn PiecePicker.new_compact_seeding(
         availability: [],
         piece_lengths: [],
         in_progress: Map.new(),
+        verifying: Set.new(),
         wanted: [],
         priority: [],
         sequential: false,
@@ -125,12 +136,40 @@ pub fn PiecePicker.new_compact_seeding(
         total_length: total_length,
         piece_length: piece_length,
         compact_seeding: true,
+        is_v2_aligned: false,
         verified_bytes_cache: total_length,
         wanted_count_cache: count,
         have_wanted_count_cache: count,
         wanted_bytes_total_cache: total_length,
         wanted_bytes_have_cache: total_length,
     }
+}
+
+priv fn has_non_uniform_piece_lengths(p: PiecePicker) -> bool {
+    if p.is_v2_aligned {
+        return true
+    }
+    let count = p.have.piece_count
+    if p.piece_lengths.len() == 0 || p.piece_length == 0 || count == 0 {
+        return false
+    }
+    if p.piece_lengths.len() != count {
+        return true
+    }
+    for i in 0..count {
+        let uniform = if p.total_length == 0 {
+            0u64
+        } else if i + 1 < count {
+            p.piece_length
+        } else {
+            let rem = p.total_length % p.piece_length
+            if rem == 0 { p.piece_length } else { rem }
+        }
+        if p.piece_lengths[i].to_u64() != uniform {
+            return true
+        }
+    }
+    false
 }
 
 /// Compute byte length of piece `idx`, working in O(1) for both full and compact-seeding pickers.
@@ -150,19 +189,26 @@ pub fn PiecePicker.piece_len_at(p: PiecePicker, idx: u64) -> u32 {
     }
 }
 
-/// Drop per-piece `availability`, `piece_lengths`, `wanted`, `priority`, and `in_progress`
-/// allocations once a torrent is 100% complete and all-wanted (seeding).
+/// Drop per-piece `availability`, `wanted`, `priority`, `in_progress`, and (when piece lengths
+/// are uniform) `piece_lengths` allocations once a torrent is 100% complete and all-wanted.
+/// Preserves `piece_lengths` for V2-aligned multi-file torrents with non-uniform piece lengths.
 pub fn PiecePicker.enter_seeding_mode(mut p: PiecePicker) {
     if !p.have.is_complete() || !p.all_wanted {
         return
     }
     p.have.compact_if_complete()
     if !p.compact_seeding {
+        let keep_lengths = has_non_uniform_piece_lengths(p)
         p.availability = []
-        p.piece_lengths = []
+        if keep_lengths {
+            p.is_v2_aligned = true
+        } else {
+            p.piece_lengths = []
+        }
         p.wanted = []
         p.priority = []
         p.in_progress = Map.new()
+        p.verifying = Set.new()
         p.compact_seeding = true
     }
 }
@@ -189,8 +235,42 @@ pub fn PiecePicker.ensure_expanded(mut p: PiecePicker, meta: bitblood_proto.meta
     p.priority = Vec.filled(count, PRIORITY_NORMAL)
     p.total_length = meta.total_length
     p.piece_length = meta.piece_length
+    p.is_v2_aligned = meta.format == bitblood_proto.metainfo.TorrentFormat.V2 && meta.is_multi_file
     p.compact_seeding = false
     p.recompute_caches()
+}
+
+priv fn ensure_expanded_self(mut p: PiecePicker) {
+    let count = p.have.piece_count
+    if p.piece_lengths.len() < count {
+        let pls: Vec<u32> = Vec.with_capacity(count)
+        for i in 0..count {
+            pls.push(p.piece_len_at(i))
+        }
+        p.piece_lengths = move pls
+    }
+    if p.availability.len() < count {
+        let need = count - p.availability.len()
+        p.availability.reserve(need)
+        for _ in 0..need {
+            p.availability.push(0u32)
+        }
+    }
+    if p.wanted.len() < count {
+        let need = count - p.wanted.len()
+        p.wanted.reserve(need)
+        for _ in 0..need {
+            p.wanted.push(true)
+        }
+    }
+    if p.priority.len() < count {
+        let need = count - p.priority.len()
+        p.priority.reserve(need)
+        for _ in 0..need {
+            p.priority.push(PRIORITY_NORMAL)
+        }
+    }
+    p.compact_seeding = false
 }
 
 /// Recompute O(1) byte/count caches after bulk mutations to `piece_lengths`, `have`, or `wanted`.
@@ -270,8 +350,8 @@ pub fn PiecePicker.set_piece_wanted(mut p: PiecePicker, piece: u64, is_wanted: b
     if piece >= p.have.piece_count {
         return
     }
-    while p.wanted.len() < p.have.piece_count {
-        p.wanted.push(true)
+    if p.compact_seeding || p.wanted.len() < p.have.piece_count {
+        ensure_expanded_self(mut p)
     }
     let prev = p.wanted[piece]
     if prev != is_wanted {
@@ -310,15 +390,15 @@ pub fn PiecePicker.set_piece_priority(mut p: PiecePicker, piece: u64, prio: i8) 
     if piece >= p.have.piece_count {
         return
     }
-    while p.priority.len() < p.have.piece_count {
-        p.priority.push(PRIORITY_NORMAL)
+    if p.compact_seeding || p.priority.len() < p.have.piece_count {
+        ensure_expanded_self(mut p)
     }
     p.priority[piece] = clamp_priority(prio)
 }
 
 /// Derive per-piece `wanted` and `priority` vectors from metainfo file byte ranges.
 /// Boundary pieces shared across files stay wanted if ANY overlapping file is wanted,
-/// taking the maximum priority among overlapping wanted files.
+/// taking the maximum priority among overlapping wanted files. BEP 47 padding files are skipped.
 pub fn PiecePicker.apply_file_selection(
     mut p: PiecePicker,
     meta: bitblood_proto.metainfo.Metainfo,
@@ -339,20 +419,20 @@ pub fn PiecePicker.apply_file_selection(
         return
     }
 
-    // Fast path: when all non-empty files are wanted with normal priority, preserve compact
-    // seeding mode (zero per-piece vector allocations!).
-    let all_files_default = true
-    for fi in 0..meta.files.len() {
+    // Fast path: when all non-empty, non-padding files are wanted with normal priority, preserve
+    // compact seeding mode (zero per-piece vector allocations!).
+    let all_files_default = for fi in 0..meta.files.len() {
         let f = meta.files[fi]
-        if f.length == 0 {
+        if f.length == 0 || f.is_padding {
             continue
         }
         let is_w = if fi < file_wanted.len() { file_wanted[fi] } else { true }
         let f_prio = clamp_priority(if fi < file_priorities.len() { file_priorities[fi] } else { PRIORITY_NORMAL })
         if !is_w || f_prio != PRIORITY_NORMAL {
-            all_files_default = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if all_files_default {
         if p.compact_seeding {
@@ -382,7 +462,7 @@ pub fn PiecePicker.apply_file_selection(
 
     for fi in 0..meta.files.len() {
         let f = meta.files[fi]
-        if f.length == 0 {
+        if f.length == 0 || f.is_padding {
             continue
         }
         let is_w = if fi < file_wanted.len() { file_wanted[fi] } else { true }
@@ -391,7 +471,10 @@ pub fn PiecePicker.apply_file_selection(
         }
         let f_prio = clamp_priority(if fi < file_priorities.len() { file_priorities[fi] } else { PRIORITY_NORMAL })
         let first_piece = f.offset / meta.piece_length
-        let last_byte = f.offset + f.length - 1
+        if first_piece >= count {
+            continue
+        }
+        let last_byte = f.offset + (f.length - 1)
         let last_piece = std.num.min(last_byte / meta.piece_length, count - 1)
         for pi in first_piece..(last_piece + 1) {
             if !new_wanted[pi] {
@@ -555,7 +638,7 @@ priv fn pick_with_bounds(
             continue
         }
         let pid = i.to_u32()
-        if p.in_progress.contains(pid) {
+        if p.in_progress.contains(pid) || p.verifying.contains(pid) {
             continue
         }
         let score = effective_piece_score(p, i, first_w, last_w)
@@ -630,7 +713,7 @@ pub fn PiecePicker.pick_blocks(
         }
         let piece_id = active_keys[i]
         let idx = piece_id.to_u64()
-        if !p.is_piece_wanted(idx) || !peer.has(idx) || p.have.has(idx) {
+        if !p.is_piece_wanted(idx) || !peer.has(idx) || p.have.has(idx) || p.verifying.contains(piece_id) {
             continue
         }
         if p.in_progress.remove(piece_id) is .Some(prog) {
@@ -683,7 +766,7 @@ pub fn PiecePicker.pick_blocks(
             }
             let piece_id = keys2[i]
             let idx = piece_id.to_u64()
-            if !p.is_piece_wanted(idx) || !peer.has(idx) || p.have.has(idx) {
+            if !p.is_piece_wanted(idx) || !peer.has(idx) || p.have.has(idx) || p.verifying.contains(piece_id) {
                 continue
             }
             if p.in_progress.get_view(piece_id) is .Some(prog) {
@@ -710,28 +793,38 @@ pub fn PiecePicker.pick_blocks(
     out
 }
 
-/// Record a received block. Returns `true` if all blocks of `piece` are now received
-/// and the piece should be SHA-1 verified.
+/// Record a received block. Validates piece/wanted/have/verifying/offset/length BEFORE
+/// inserting into `in_progress` (preventing unsolicited-block memory DoS), and marks the
+/// piece as verifying atomically on first completion so duplicate blocks never re-trigger ready.
 pub fn PiecePicker.on_block_received(mut p: PiecePicker, piece: u32, offset: u32, length: u32) -> bool {
     let idx = piece.to_u64()
-    if idx >= p.have.piece_count || p.have.has(idx) {
+    if idx >= p.have.piece_count || !p.is_piece_wanted(idx) || p.have.has(idx) || p.verifying.contains(piece) {
         return false
     }
     if (offset % BLOCK_SIZE) != 0u32 {
         return false
     }
-    let block_idx = (offset / BLOCK_SIZE).to_u64()
+    let piece_len = p.piece_len_at(idx)
+    if piece_len == 0u32 {
+        return false
+    }
+    let expected_block_count = (piece_len - 1u32) / BLOCK_SIZE + 1u32
+    let block_idx_u32 = offset / BLOCK_SIZE
+    if block_idx_u32 >= expected_block_count {
+        return false
+    }
+    let expected_len = block_len_for(piece_len, block_idx_u32)
+    if length != expected_len {
+        return false
+    }
+
+    let block_idx = block_idx_u32.to_u64()
     let prog = if p.in_progress.remove(piece) is .Some(existing) {
         move existing
     } else {
-        PieceProgress.new(p.piece_len_at(idx))
+        PieceProgress.new(piece_len)
     }
     if block_idx >= prog.blocks.len() {
-        p.in_progress.insert(piece, move prog)
-        return false
-    }
-    let expected_len = prog.block_len(block_idx.to_u32())
-    if length != expected_len {
         p.in_progress.insert(piece, move prog)
         return false
     }
@@ -740,6 +833,9 @@ pub fn PiecePicker.on_block_received(mut p: PiecePicker, piece: u32, offset: u32
         prog.received_count += 1u32
     }
     let ready = prog.received_count == prog.block_count
+    if ready {
+        let _ = p.verifying.insert(piece)
+    }
     p.in_progress.insert(piece, move prog)
     ready
 }
@@ -769,7 +865,7 @@ pub fn PiecePicker.release_block(mut p: PiecePicker, req: BlockReq) {
     }
 }
 
-/// Mark a piece SHA-1 verified.
+/// Mark a piece SHA-1/SHA-256 verified and clear its verifying/in-progress state.
 pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
     let idx = piece.to_u64()
     if p.have.set(idx) {
@@ -783,14 +879,17 @@ pub fn PiecePicker.mark_verified(mut p: PiecePicker, piece: u32) {
             p.pick_cursor += 1
         }
     }
+    let _ = p.verifying.remove(piece)
     let _ = p.in_progress.remove(piece)
 }
 
-/// Reset a piece after SHA-1 verification failure so it will be re-downloaded.
+/// Reset a piece after hash verification failure so it will be re-downloaded.
 pub fn PiecePicker.mark_hash_failed(mut p: PiecePicker, piece: u32) {
     let idx = piece.to_u64()
+    if p.compact_seeding {
+        ensure_expanded_self(mut p)
+    }
     if p.have.clear(idx) {
-        p.compact_seeding = false
         if idx < p.pick_cursor {
             p.pick_cursor = idx
         }
@@ -801,5 +900,6 @@ pub fn PiecePicker.mark_hash_failed(mut p: PiecePicker, piece: u32) {
             if p.wanted_bytes_have_cache >= plen { p.wanted_bytes_have_cache -= plen } else { p.wanted_bytes_have_cache = 0 }
         }
     }
+    let _ = p.verifying.remove(piece)
     let _ = p.in_progress.remove(piece)
 }

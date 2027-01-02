@@ -10,13 +10,16 @@ pub const RESP_BAD_REQUEST: str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0
 pub const RESP_BAD_GATEWAY: str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 pub const RESP_METHOD_NOT_ALLOWED: str = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
+@derive(Copy)
 pub enum HttpProxyError {
     HeaderTooLarge,
     MalformedRequestLine,
     InvalidAuthority,
     UnsupportedScheme,
+    InvalidHeaders,
 }
 
+@derive(Copy)
 pub enum ProxyMode {
     Connect,
     Forward,
@@ -48,54 +51,148 @@ pub fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-/// Parse `host:port` authority (supports `[ipv6]:port`, `host:port`, or bare `host` with default port).
-pub fn parse_authority(authority: str, default_port: u16) -> (str, u16) fails { HttpProxyError } {
-    let s = authority.trim()
+/// RFC 9110 `tchar`: `!#$%&'*+-.^_`|~` + DIGIT + ALPHA.
+priv fn is_tchar(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x21u8
+        || b == 0x23u8
+        || b == 0x24u8
+        || b == 0x25u8
+        || b == 0x26u8
+        || b == 0x27u8
+        || b == 0x2Au8
+        || b == 0x2Bu8
+        || b == 0x2Du8
+        || b == 0x2Eu8
+        || b == 0x5Eu8
+        || b == 0x5Fu8
+        || b == 0x60u8
+        || b == 0x7Cu8
+        || b == 0x7Eu8
+}
+
+priv fn is_valid_http_token(s: str) -> bool {
     let n = s.len()
     if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        if !is_tchar(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_invalid_header_value_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x00u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x7Fu8 || (b < 0x20u8 && b != 0x09u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_standard_hop_by_hop(lower_name: str) -> bool {
+    lower_name == "connection"
+        || lower_name == "proxy-connection"
+        || lower_name == "keep-alive"
+        || lower_name == "upgrade"
+        || lower_name == "te"
+        || lower_name == "trailer"
+        || lower_name == "proxy-authenticate"
+        || lower_name == "proxy-authorization"
+}
+
+priv fn parse_port_strict(port_str: str) -> u16 fails { HttpProxyError } {
+    let n = port_str.len()
+    if n == 0 || n > 5 {
         fail HttpProxyError.InvalidAuthority
     }
-    if s.byte(0) == 0x5Bu8 {
+    for i in 0..n {
+        let b = port_str.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            fail HttpProxyError.InvalidAuthority
+        }
+    }
+    let .Some(p) = bloodvpn_proto.wg_conf.parse_u64_ascii(port_str) else {
+        fail HttpProxyError.InvalidAuthority
+    }
+    if p == 0 || p > 65535 {
+        fail HttpProxyError.InvalidAuthority
+    }
+    p.to_u16()
+}
+
+/// Parse `host:port` authority (supports `[ipv6]:port`, `host:port`, or bare `host` with default port).
+/// Rejects userinfo (`@`), spaces, control chars, invalid hostnames, and overflowing ports.
+pub fn parse_authority(authority: str, default_port: u16) -> (str, u16) fails { HttpProxyError } {
+    let n = authority.len()
+    if n == 0 || default_port == 0u16 {
+        fail HttpProxyError.InvalidAuthority
+    }
+    for i in 0..n {
+        let b = authority.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 0x40u8 || b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 || b == 0x5Cu8 {
+            fail HttpProxyError.InvalidAuthority
+        }
+    }
+    if authority.byte(0) == 0x5Bu8 {
         let close_opt: Option<u64> = .None
         for i in 1..n {
-            if s.byte(i) == 0x5Du8 {
+            if authority.byte(i) == 0x5Du8 {
                 close_opt = .Some(i)
                 break
             }
         }
         let .Some(ci) = close_opt else { fail HttpProxyError.InvalidAuthority }
-        let host = bloodvpn_proto.wg_conf.str_slice(s, 1, ci)
+        let host = bloodvpn_proto.wg_conf.str_slice(authority, 1, ci)
+        if !bloodvpn_proto.wg_conf.is_valid_ipv6_literal(host) {
+            fail HttpProxyError.InvalidAuthority
+        }
         if ci + 1 == n {
             return (host, default_port)
         }
-        if ci + 2 >= n || s.byte(ci + 1) != 0x3Au8 {
+        if ci + 2 >= n || authority.byte(ci + 1) != 0x3Au8 {
             fail HttpProxyError.InvalidAuthority
         }
-        let .Some(p) = bloodvpn_proto.wg_conf.parse_u64_ascii(bloodvpn_proto.wg_conf.str_slice(s, ci + 2, n)) else {
-            fail HttpProxyError.InvalidAuthority
-        }
-        if p == 0 || p > 65535 {
-            fail HttpProxyError.InvalidAuthority
-        }
-        return (host, p.to_u16())
+        let port = parse_port_strict(bloodvpn_proto.wg_conf.str_slice(authority, ci + 2, n))?
+        return (host, port)
     }
     let colon_opt: Option<u64> = .None
     for i in 0..n {
-        if s.byte(i) == 0x3Au8 {
+        if authority.byte(i) == 0x3Au8 {
+            if colon_opt.is_some() {
+                fail HttpProxyError.InvalidAuthority
+            }
             colon_opt = .Some(i)
         }
     }
     if colon_opt is .Some(ci) {
-        let host = bloodvpn_proto.wg_conf.str_slice(s, 0, ci)
-        let .Some(p) = bloodvpn_proto.wg_conf.parse_u64_ascii(bloodvpn_proto.wg_conf.str_slice(s, ci + 1, n)) else {
+        let host = bloodvpn_proto.wg_conf.str_slice(authority, 0, ci)
+        if !bloodvpn_proto.wg_conf.is_valid_host_token(host) {
             fail HttpProxyError.InvalidAuthority
         }
-        if host.is_empty() || p == 0 || p > 65535 {
-            fail HttpProxyError.InvalidAuthority
-        }
-        return (host, p.to_u16())
+        let port = parse_port_strict(bloodvpn_proto.wg_conf.str_slice(authority, ci + 1, n))?
+        return (host, port)
     }
-    (s, default_port)
+    if !bloodvpn_proto.wg_conf.is_valid_host_token(authority) {
+        fail HttpProxyError.InvalidAuthority
+    }
+    (authority.clone(), default_port)
 }
 
 /// Parse an HTTP/1.1 proxy request from `buf`. Returns `None` if headers are incomplete.
@@ -110,7 +207,27 @@ pub fn parse_proxy_request(buf: [u8]) -> Option<ParsedProxyRequest> fails { Http
     if end_pos > MAX_PROXY_HEADER_BYTES {
         fail HttpProxyError.HeaderTooLarge
     }
-    let head_str = std.text.from_utf8_lossy(buf[0..(end_pos - 4)])
+
+    // Reject NUL, bare CR, or bare LF anywhere inside the header block (prevents request smuggling).
+    let head_len = end_pos - 4
+    let head_bytes = buf[0..head_len]
+    for i in 0..head_len {
+        let b = head_bytes[i]
+        if b == 0x00u8 {
+            fail HttpProxyError.MalformedRequestLine
+        }
+        if b == 0x0Du8 {
+            if i + 1 >= head_len || head_bytes[i + 1] != 0x0Au8 {
+                fail HttpProxyError.MalformedRequestLine
+            }
+        } else if b == 0x0Au8 {
+            if i == 0 || head_bytes[i - 1] != 0x0Du8 {
+                fail HttpProxyError.MalformedRequestLine
+            }
+        }
+    }
+
+    let head_str = std.text.from_utf8_lossy(head_bytes)
     let lines = head_str.split("\r\n")
     if lines.len() == 0 {
         fail HttpProxyError.MalformedRequestLine
@@ -119,20 +236,29 @@ pub fn parse_proxy_request(buf: [u8]) -> Option<ParsedProxyRequest> fails { Http
     if req_parts.len() != 3 {
         fail HttpProxyError.MalformedRequestLine
     }
-    let method = req_parts[0].trim()
-    let target = req_parts[1].trim()
-    let version = req_parts[2].trim()
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
+    let method = req_parts[0].clone()
+    let target = req_parts[1]
+    let version = req_parts[2].clone()
+    if !is_valid_http_token(method) || target.is_empty() || has_ctl_or_space(target) {
+        fail HttpProxyError.MalformedRequestLine
+    }
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
         fail HttpProxyError.MalformedRequestLine
     }
 
     let proxy_auth: Option<str> = .None
     let host_hdr = ""
-    let fwd_headers: Vec<(str, str)> = []
+    let has_te = false
+    let content_length_count: u64 = 0
+    let conn_nominated: Vec<str> = []
+    let raw_headers: Vec<(str, str, str)> = []
 
     for i in 1..lines.len() {
         let l = lines[i]
         let ln = l.len()
+        if ln == 0 {
+            fail HttpProxyError.InvalidHeaders
+        }
         let colon_opt: Option<u64> = .None
         for j in 0..ln {
             if l.byte(j) == 0x3Au8 {
@@ -140,21 +266,52 @@ pub fn parse_proxy_request(buf: [u8]) -> Option<ParsedProxyRequest> fails { Http
                 break
             }
         }
-        let .Some(ci) = colon_opt else { continue }
-        let name = bloodvpn_proto.wg_conf.str_slice(l, 0, ci).trim()
+        let .Some(ci) = colon_opt else {
+            fail HttpProxyError.InvalidHeaders
+        }
+        let name = bloodvpn_proto.wg_conf.str_slice(l, 0, ci)
+        if !is_valid_http_token(name) {
+            fail HttpProxyError.InvalidHeaders
+        }
         let val = bloodvpn_proto.wg_conf.str_slice(l, ci + 1, ln).trim()
-        let lower = bloodvpn_proto.wg_conf.ascii_lower(name)
+        if has_invalid_header_value_byte(val) {
+            fail HttpProxyError.InvalidHeaders
+        }
+        let lower = std.text.ascii_lower_str(name)
+        if lower == "transfer-encoding" {
+            has_te = true
+        } else if lower == "content-length" {
+            content_length_count += 1
+        }
         if lower == "proxy-authorization" {
             proxy_auth = .Some(val)
-        } else if lower == "proxy-connection" {
-            // Strip hop-by-hop header
         } else if lower == "connection" {
-            // Rewritten to Connection: close upstream
-        } else {
+            let toks = val.split(",")
+            for ti in 0..toks.len() {
+                let tok = std.text.ascii_lower_str(toks[ti].trim())
+                if !tok.is_empty() && !conn_nominated.contains(tok) {
+                    conn_nominated.push(tok)
+                }
+            }
+        } else if !is_standard_hop_by_hop(lower) {
             if lower == "host" {
                 host_hdr = val.clone()
             }
-            fwd_headers.push((name, val))
+            raw_headers.push((name, val, lower))
+        }
+    }
+
+    // RFC 9112 smuggling guards: reject TE+CL and duplicate Content-Length.
+    if (has_te && content_length_count > 0) || content_length_count > 1 {
+        fail HttpProxyError.InvalidHeaders
+    }
+
+    // Strip any header nominated inside `Connection: ...`.
+    let fwd_headers: Vec<(str, str)> = []
+    for i in 0..raw_headers.len() {
+        let (name, val, lower) = raw_headers[i]
+        if !conn_nominated.contains(lower) {
+            fwd_headers.push((name.clone(), val.clone()))
         }
     }
 
@@ -178,25 +335,48 @@ pub fn parse_proxy_request(buf: [u8]) -> Option<ParsedProxyRequest> fails { Http
     let origin_path = "/"
     if target.starts_with("http://") {
         let rest = bloodvpn_proto.wg_conf.str_slice(target, 7, target.len())
-        let slash_opt: Option<u64> = .None
+        let delim_opt: Option<u64> = .None
+        let delim_byte: u8 = 0u8
         for i in 0..rest.len() {
-            if rest.byte(i) == 0x2Fu8 {
-                slash_opt = .Some(i)
+            let b = rest.byte(i)
+            if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 {
+                delim_opt = .Some(i)
+                delim_byte = b
                 break
             }
         }
-        let auth_str = if slash_opt is .Some(si) {
-            origin_path = bloodvpn_proto.wg_conf.str_slice(rest, si, rest.len())
-            bloodvpn_proto.wg_conf.str_slice(rest, 0, si)
+        let auth_str = if delim_opt is .Some(di) {
+            let tail = bloodvpn_proto.wg_conf.str_slice(rest, di, rest.len())
+            if delim_byte == 0x2Fu8 {
+                origin_path = tail
+            } else if delim_byte == 0x3Fu8 {
+                origin_path = "/${tail}"
+            } else {
+                origin_path = "/"
+            }
+            bloodvpn_proto.wg_conf.str_slice(rest, 0, di)
         } else {
             origin_path = "/"
             rest
+        }
+        // Strip fragment (`#...`) if present in origin_path.
+        for i in 0..origin_path.len() {
+            if origin_path.byte(i) == 0x23u8 {
+                origin_path = bloodvpn_proto.wg_conf.str_slice(origin_path, 0, i)
+                break
+            }
+        }
+        if origin_path.is_empty() || !origin_path.starts_with("/") || has_ctl_or_space(origin_path) {
+            fail HttpProxyError.MalformedRequestLine
         }
         let (h, p) = parse_authority(auth_str, 80u16)?
         host = h
         port = p
     } else if target.starts_with("/") && !host_hdr.is_empty() {
-        origin_path = target
+        origin_path = target.clone()
+        if has_ctl_or_space(origin_path) {
+            fail HttpProxyError.MalformedRequestLine
+        }
         let (h, p) = parse_authority(host_hdr, 80u16)?
         host = h
         port = p
@@ -228,7 +408,7 @@ pub fn verify_proxy_basic_auth(
     if t.len() < 7 {
         return false
     }
-    let prefix = bloodvpn_proto.wg_conf.ascii_lower(bloodvpn_proto.wg_conf.str_slice(t, 0, 6))
+    let prefix = std.text.ascii_lower_str(bloodvpn_proto.wg_conf.str_slice(t, 0, 6))
     if prefix != "basic " {
         return false
     }
@@ -237,7 +417,7 @@ pub fn verify_proxy_basic_auth(
     let raw: Vec<u8> = try {
         std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?
     } catch {
-        _ => return false,
+        std.Malformed { .. } => return false,
     }
     let expected = std.bytes.of_str("${expected_user}:${expected_pass}")
     std.crypto.ct_eq(raw.view_of(), expected.view_of())
@@ -249,16 +429,21 @@ pub fn build_upstream_http_request(req: ParsedProxyRequest) -> Vec<u8> {
     let has_host = false
     for i in 0..req.forward_headers.len() {
         let (k, v) = req.forward_headers[i]
-        if bloodvpn_proto.wg_conf.ascii_lower(k) == "host" {
+        if std.text.ascii_lower_str(k) == "host" {
             has_host = true
         }
         out.push("${k}: ${v}\r\n")
     }
     if !has_host {
-        if req.port == 80u16 {
-            out.push("Host: ${req.host}\r\n")
+        let host_fmt = if bloodvpn_proto.wg_conf.is_valid_ipv6_literal(req.host) {
+            "[${req.host}]"
         } else {
-            out.push("Host: ${req.host}:${req.port}\r\n")
+            req.host.clone()
+        }
+        if req.port == 80u16 {
+            out.push("Host: ${host_fmt}\r\n")
+        } else {
+            out.push("Host: ${host_fmt}:${req.port}\r\n")
         }
     }
     out.push("Connection: close\r\n\r\n")

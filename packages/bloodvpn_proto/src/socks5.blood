@@ -25,8 +25,11 @@ pub const REP_TTL_EXPIRED: u8 = 0x06u8
 pub const REP_CMD_NOT_SUPPORTED: u8 = 0x07u8
 pub const REP_ATYP_NOT_SUPPORTED: u8 = 0x08u8
 
+@derive(Copy)
 pub enum Socks5ProtoError {
     BadVersion { got: u8 },
+    BadReserved { got: u8 },
+    InvalidPort,
     Truncated,
     InvalidDomain,
     UnsupportedAtyp { atyp: u8 },
@@ -45,8 +48,8 @@ pub struct Socks5Request {
 }
 
 pub struct Socks5AuthCredentials {
-    pub username: str,
-    pub password: str,
+    pub username: Vec<u8>,
+    pub password: Vec<u8>,
     pub consumed: u64,
 }
 
@@ -85,6 +88,7 @@ pub fn encode_method_select(method: u8) -> [u8; 2] {
 }
 
 /// Parse RFC 1929 username/password subnegotiation: [VER=1, ULEN, UNAME, PLEN, PASSWD].
+/// Preserves raw wire bytes so malformed UTF-8 cannot alias valid credentials.
 pub fn parse_userpass_auth(buf: [u8]) -> Option<Socks5AuthCredentials> fails { Socks5ProtoError } {
     if buf.len < 2 {
         return .None
@@ -101,24 +105,25 @@ pub fn parse_userpass_auth(buf: [u8]) -> Option<Socks5AuthCredentials> fails { S
     if buf.len < total {
         return .None
     }
-    let username = std.text.from_utf8_lossy(buf[2..(2 + ulen)])
-    let password = std.text.from_utf8_lossy(buf[(3 + ulen)..total])
-    .Some(Socks5AuthCredentials { username, password, consumed: total })
+    let username: Vec<u8> = buf[2..(2 + ulen)].to_vec()
+    let password: Vec<u8> = buf[(3 + ulen)..total].to_vec()
+    .Some(Socks5AuthCredentials {
+        username: move username,
+        password: move password,
+        consumed: total,
+    })
 }
 
-/// Constant-time credential verification using `std.crypto.ct_eq`.
+/// Constant-time credential verification on raw bytes using `std.crypto.ct_eq`.
 pub fn verify_credentials_ct(
-    got_user: str,
-    got_pass: str,
+    creds: Socks5AuthCredentials,
     expected_user: str,
     expected_pass: str,
 ) -> bool {
-    let gu = std.bytes.of_str(got_user)
     let eu = std.bytes.of_str(expected_user)
-    let gp = std.bytes.of_str(got_pass)
     let ep = std.bytes.of_str(expected_pass)
-    let u_ok = std.crypto.ct_eq(gu.view_of(), eu.view_of())
-    let p_ok = std.crypto.ct_eq(gp.view_of(), ep.view_of())
+    let u_ok = std.crypto.ct_eq(creds.username.view_of(), eu.view_of())
+    let p_ok = std.crypto.ct_eq(creds.password.view_of(), ep.view_of())
     u_ok && p_ok
 }
 
@@ -135,6 +140,9 @@ pub fn parse_request(buf: [u8]) -> Option<Socks5Request> fails { Socks5ProtoErro
         fail Socks5ProtoError.BadVersion { got: buf[0] }
     }
     let cmd = buf[1]
+    if buf[2] != 0x00u8 {
+        fail Socks5ProtoError.BadReserved { got: buf[2] }
+    }
     let atyp = buf[3]
     if atyp == ATYP_IPV4 {
         if buf.len < 10 {
@@ -142,6 +150,9 @@ pub fn parse_request(buf: [u8]) -> Option<Socks5Request> fails { Socks5ProtoErro
         }
         let ip: [u8; 4] = [buf[4], buf[5], buf[6], buf[7]]
         let port = ((buf[8].to_u16()) << 8) | buf[9].to_u16()
+        if port == 0u16 {
+            fail Socks5ProtoError.InvalidPort
+        }
         return .Some(Socks5Request {
             cmd,
             target: Socks5Target.Ipv4 { ip, port },
@@ -159,8 +170,21 @@ pub fn parse_request(buf: [u8]) -> Option<Socks5Request> fails { Socks5ProtoErro
         if buf.len < total {
             return .None
         }
-        let host = std.text.from_utf8_lossy(buf[5..(5 + dlen)])
+        let host: str = try {
+            std.bytes.to_str(buf[5..(5 + dlen)])?
+        } catch {
+            std.Malformed { .. } => fail Socks5ProtoError.InvalidDomain,
+        }
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            if b <= 0x20u8 || b == 0x7Fu8 {
+                fail Socks5ProtoError.InvalidDomain
+            }
+        }
         let port = ((buf[5 + dlen].to_u16()) << 8) | buf[6 + dlen].to_u16()
+        if port == 0u16 {
+            fail Socks5ProtoError.InvalidPort
+        }
         return .Some(Socks5Request {
             cmd,
             target: Socks5Target.Domain { host, port },
@@ -175,6 +199,9 @@ pub fn parse_request(buf: [u8]) -> Option<Socks5Request> fails { Socks5ProtoErro
             ip[i] = buf[4 + i]
         }
         let port = ((buf[20].to_u16()) << 8) | buf[21].to_u16()
+        if port == 0u16 {
+            fail Socks5ProtoError.InvalidPort
+        }
         return .Some(Socks5Request {
             cmd,
             target: Socks5Target.Ipv6 { ip, port },

@@ -428,25 +428,41 @@ pub fn LedbatController.on_ack(
 
     let our_delay = c.queuing_delay_us(delay_us)
     let target = if c.target_delay_us == 0u32 { LEDBAT_TARGET_DELAY_US } else { c.target_delay_us }
-    let off_target: i64 = target.to_i64() - our_delay.to_i64()
+    let target_i64: i64 = target.to_i64()
+    let raw_off_target: i64 = target_i64 - our_delay.to_i64()
+    // Clamp off_target to [-target, +target] per RFC 6817 / BEP 29 so extreme delay spikes
+    // cannot overflow integer multiplication or distort cwnd scaling.
+    let off_target: i64 = if raw_off_target > target_i64 {
+        target_i64
+    } else if raw_off_target < -target_i64 {
+        -target_i64
+    } else {
+        raw_off_target
+    }
 
     // BEP 29: window_factor = min(acked_bytes, cwnd) / max(cwnd, 1)
     // scaled_gain = MAX_CWND_INCREASE_PER_RTT * (off_target / target) * window_factor
-    let denom_cwnd: i64 = if c.cwnd > 0u32 { c.cwnd.to_i64() } else { 1 }
-    let eff_acked: i64 = std.num.min(acked_bytes.to_u64(), c.cwnd.to_u64()).to_i64()
-    // Cap positive growth when bytes_in_flight is far below cwnd? Keep BEP 29 gain bounded.
+    // Computed in overflow-impossible u64 arithmetic (every factor <= u32::MAX).
     let _ = bytes_in_flight
-    let max_step: i64 = c.max_increase_per_rtt.to_i64()
-    let numer: i64 = max_step * off_target * eff_acked
-    let denom: i64 = target.to_i64() * denom_cwnd
-    let delta: i64 = if denom > 0 { numer / denom } else { 0 }
+    let neg = off_target < 0
+    let abs_off: u64 = if neg { (-off_target).to_u64() } else { off_target.to_u64() }
+    let max_step_u64: u64 = c.max_increase_per_rtt.to_u64()
+    let target_u64: u64 = target.to_u64()
+    let denom_cwnd_u64: u64 = if c.cwnd > 0u32 { c.cwnd.to_u64() } else { 1u64 }
+    let eff_acked_u64: u64 = std.num.min(acked_bytes.to_u64(), c.cwnd.to_u64())
 
-    // Clamp single-ACK adjustment to [-max_step, +max_step].
-    if delta > max_step {
-        delta = max_step
-    } else if delta < -max_step {
-        delta = -max_step
+    let step1_num: u64 = max_step_u64 * abs_off // <= (2^32 - 1)^2 < u64::MAX
+    let abs_delta: u64 = if eff_acked_u64 == 0 {
+        0u64
+    } else if step1_num <= std.u64.MAX / eff_acked_u64 && target_u64 <= std.u64.MAX / denom_cwnd_u64 {
+        (step1_num * eff_acked_u64) / (target_u64 * denom_cwnd_u64)
+    } else {
+        let q1 = step1_num / target_u64
+        let r1 = step1_num % target_u64
+        (q1 * eff_acked_u64) / denom_cwnd_u64 + ((r1 * eff_acked_u64) / target_u64) / denom_cwnd_u64
     }
+    let clamped_abs = std.num.min(abs_delta, max_step_u64)
+    let delta: i64 = if neg { -(clamped_abs.to_i64()) } else { clamped_abs.to_i64() }
 
     let next_cwnd_i64 = c.cwnd.to_i64() + delta
     if next_cwnd_i64 <= c.min_cwnd.to_i64() {

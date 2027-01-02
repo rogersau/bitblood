@@ -4,7 +4,7 @@ pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 30000
 pub const MAX_HOOK_TIMEOUT_MS: u64 = 3600000
 pub const MAX_HOOK_OUTPUT_BYTES: u64 = 4096
 pub const MAX_WEBHOOK_RESPONSE_BYTES: u64 = 65536
-pub const TR_APP_VERSION_VALUE: str = "4.0.6 (BitBlood 0.1.1)"
+pub const TR_APP_VERSION_VALUE: str = "4.0.6 (BitBlood 0.1.2)"
 
 /// Event payload emitted when a torrent finishes downloading and verifying.
 @derive(Eq, Show)
@@ -79,34 +79,44 @@ pub fn validate_script_path(script_path: str) -> Result<str, str> needs { std.sy
         }
     }
 
-    // Also verify the immediate parent directory is not a symlink.
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(script_path)?)
-    } catch {
-        NotFound => .None,
-    }
-    if parent_opt is .Some(parent_dir) {
-        if !parent_dir.is_empty() {
-            let pst_res = try std.sys.Fs.lstat(parent_dir)
-            match pst_res {
-                .Ok(pst) => {
-                    if pst.kind == std.sys.FileKind.Symlink {
-                        return .Err("script parent directory must not be a symlink")
-                    }
-                    if pst.kind != std.sys.FileKind.Dir {
-                        return .Err("script parent path is not a directory")
-                    }
-                }
-                .Err(err) => return .Err("script parent directory is not accessible: ${err}"),
-            }
+    // Validate EVERY ancestor directory from immediate parent up to `/` is a real directory, not a symlink.
+    let cur = std.path.normalize(script_path)
+    for _ in 0..128 {
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(cur)?)
+        } catch {
+            NotFound => .None,
         }
+        let .Some(parent_dir) = parent_opt else {
+            break
+        }
+        if parent_dir.is_empty() || parent_dir == cur {
+            break
+        }
+        let pst_res = try std.sys.Fs.lstat(parent_dir)
+        match pst_res {
+            .Ok(pst) => {
+                if pst.kind == std.sys.FileKind.Symlink {
+                    return .Err("script ancestor directory must not be a symlink: ${parent_dir}")
+                }
+                if pst.kind != std.sys.FileKind.Dir {
+                    return .Err("script ancestor path is not a directory: ${parent_dir}")
+                }
+            }
+            .Err(err) => return .Err("script ancestor directory is not accessible: ${err}"),
+        }
+        if parent_dir == "/" {
+            break
+        }
+        cur = parent_dir
     }
 
     .Ok(std.path.normalize(script_path))
 }
 
-/// Build the child process environment inheriting the daemon environment plus
-/// Transmission-standard `TR_*` completion variables.
+/// Build the child process environment inheriting non-sensitive daemon environment variables
+/// (scrubbing `BITBLOOD_*`, `BLOOD_*`, `TRANSMISSION_*`, and `*_PASSWORD`/`*_TOKEN`/`*_KEY`/`*_SECRET`)
+/// plus Transmission-standard `TR_*` completion variables.
 pub fn build_script_env(ev: CompletedTorrentEvent) -> Vec<str> needs { std.sys.Env, std.sys.Clock } {
     let entries: Vec<str> = []
     let inherited = std.sys.Env.vars()
@@ -115,7 +125,7 @@ pub fn build_script_env(ev: CompletedTorrentEvent) -> Vec<str> needs { std.sys.E
         if k.is_empty() || contains_byte(k, '=') || contains_byte(k, 0u8) || contains_byte(v, 0u8) {
             continue
         }
-        if k.starts_with("BLOOD_PROFILE_") || is_managed_tr_env_key(k) {
+        if is_scrubbed_env_key(k) || is_managed_tr_env_key(k) {
             continue
         }
         entries.push("${k}=${v}")
@@ -155,11 +165,21 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     cmd.stderr = std.sys.Stream.Capture
     std.sys.timeout(mut cmd, eff_ms * 1000000)
 
-    let run_res = try std.sys.Process.run_status(cmd)
+    let run_res = try std.sys.run_bytes(cmd, MAX_HOOK_OUTPUT_BYTES + 1)
     match run_res {
         .Ok(out) => {
-            let stdout_sum = truncate_summary(out.stdout, MAX_HOOK_OUTPUT_BYTES)
-            let stderr_sum = truncate_summary(out.stderr, MAX_HOOK_OUTPUT_BYTES)
+            let stdout_raw = std.text.from_utf8_lossy(out.stdout)
+            let stderr_raw = std.text.from_utf8_lossy(out.stderr)
+            let stdout_sum = truncate_summary(stdout_raw, MAX_HOOK_OUTPUT_BYTES)
+            let stderr_sum = truncate_summary(stderr_raw, MAX_HOOK_OUTPUT_BYTES)
+            if out.spawn is .Some(spawn_err) {
+                return HookResult {
+                    ok: false,
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: "failed to execute script: ${spawn_err}",
+                }
+            }
             if out.timed_out {
                 return HookResult {
                     ok: false,
@@ -167,6 +187,14 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
                     stdout_summary: stdout_sum,
                     stderr_summary: stderr_sum,
                     error: "script timed out after ${eff_ms}ms",
+                }
+            }
+            if out.truncated {
+                return HookResult {
+                    ok: false,
+                    stdout_summary: stdout_sum,
+                    stderr_summary: stderr_sum,
+                    error: "script output exceeded ${MAX_HOOK_OUTPUT_BYTES} byte limit",
                 }
             }
             match out.status {
@@ -277,7 +305,7 @@ needs { http.Client } {
     let opts = http.RequestOptions {
         headers: [
             ("Content-Type", "application/json"),
-            ("User-Agent", "BitBlood/0.1.1"),
+            ("User-Agent", "BitBlood/0.1.2"),
         ],
         timeout: .Some(http.ClientTimeout {
             connect_ms: eff_ms,
@@ -309,7 +337,7 @@ needs { http.Client } {
             HookResult {
                 ok: false,
                 timed_out: is_timeout,
-                error: err.describe(),
+                error: bitblood.search.redact_url_secrets(err.describe()),
             }
         }
     }
@@ -381,6 +409,23 @@ priv fn has_parent_traversal_segment(path: str) -> bool {
     false
 }
 
+priv fn is_scrubbed_env_key(k: str) -> bool {
+    let up = std.text.ascii_upper_str(k)
+    if up.starts_with("BITBLOOD_")
+        || up.starts_with("BLOOD_")
+        || up.starts_with("TRANSMISSION_")
+    {
+        return true
+    }
+    up.ends_with("_PASSWORD")
+        || up.ends_with("_TOKEN")
+        || up.ends_with("_KEY")
+        || up.ends_with("_SECRET")
+        || up == "PASSWORD"
+        || up == "TOKEN"
+        || up == "SECRET"
+}
+
 priv fn is_managed_tr_env_key(k: str) -> bool {
     k == "TR_APP_VERSION"
         || k == "TR_TIME_LOCALTIME"
@@ -428,7 +473,8 @@ priv fn join_labels(labels: Vec<str>) -> str {
 
 priv fn format_tr_localtime(completed_at_unix: i64) -> str needs { std.sys.Clock } {
     let ts = if completed_at_unix > 0 {
-        std.time.Timestamp { ns: completed_at_unix * 1000000000 }
+        let clamped = if completed_at_unix > 9000000000 { 9000000000 } else { completed_at_unix }
+        std.time.Timestamp { ns: clamped * 1000000000 }
     } else {
         std.sys.Clock.wall()
     }

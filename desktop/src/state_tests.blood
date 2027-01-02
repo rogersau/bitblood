@@ -1,0 +1,1868 @@
+namespace bitblood_desktop.state_tests
+
+priv fn replace_change(mut f: ui.TextField, text: str) -> ui.FieldChange {
+    f.select_all()
+    ui.FieldChange {
+        operation: .Type,
+        selection: f.selection,
+        text: text.clone(),
+        time_ns: 0,
+        basis: .None,
+    }
+}
+
+priv fn send(mut state: bitblood_desktop.state.AppState, move msg: bitblood_desktop.state.Msg) {
+    bitblood_desktop.state.apply_msg(mut state, move msg)
+}
+
+priv fn fresh_state() -> bitblood_desktop.state.AppState {
+    let state = bitblood_desktop.state.AppState.new(bitblood_desktop.models.ConnectionProfile {})
+    let _ = bitblood_desktop.state.take_commands(mut state)
+    let _ = bitblood_desktop.state.take_effects(mut state)
+    state
+}
+
+priv fn has_toast(state: bitblood_desktop.state.AppState, needle: str) -> bool {
+    let items = state.toasts.items()
+    for i in 0..items.len() {
+        if items[i].title.contains(needle) || items[i].detail.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "filtering search status label sorting and counts" {
+    let state = fresh_state()
+    state.torrents = [
+        bitblood_desktop.models.TorrentSummary {
+            id: 1,
+            name: "Bravo",
+            hash_string: "hash-a",
+            status: 4u8,
+            total_size: 300,
+            percent_done: 0.5,
+            rate_download: 10,
+            rate_upload: 1,
+            upload_ratio: 0.5,
+            added_date: 100,
+            download_dir: "/data/a",
+            labels: ["tv"],
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 2,
+            name: "Alpha",
+            hash_string: "hash-b",
+            status: 6u8,
+            total_size: 100,
+            percent_done: 1.0,
+            rate_download: 0,
+            rate_upload: 5,
+            upload_ratio: 2.0,
+            added_date: 200,
+            download_dir: "/data/b",
+            labels: ["movies", "tv"],
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 3,
+            name: "Charlie",
+            hash_string: "hash-c",
+            status: 3u8,
+            total_size: 200,
+            percent_done: 0.25,
+            rate_download: 50,
+            rate_upload: 0,
+            upload_ratio: 0.0,
+            added_date: 200,
+            download_dir: "/data/c",
+            labels: ["movies"],
+        },
+        bitblood_desktop.models.TorrentSummary {
+            id: 4,
+            name: "Delta",
+            hash_string: "hash-d",
+            status: 0u8,
+            total_size: 400,
+            percent_done: 0.0,
+            rate_download: 0,
+            rate_upload: 0,
+            upload_ratio: 0.0,
+            added_date: 50,
+            download_dir: "/data/d",
+            labels: [],
+            error_string: "boom",
+        },
+    ]
+
+    let added_desc = bitblood_desktop.state.filtered_torrents(state)
+    assert added_desc.len() == 4
+    assert added_desc[0].id == 2
+    assert added_desc[1].id == 3
+    assert added_desc[2].id == 1
+    assert added_desc[3].id == 4
+
+    state.sort_asc = true
+    let added_asc = bitblood_desktop.state.filtered_torrents(state)
+    assert added_asc[0].id == 4
+    assert added_asc[1].id == 1
+    assert added_asc[2].id == 2
+    assert added_asc[3].id == 3
+
+    state.sort_by = .Name
+    let names_asc = bitblood_desktop.state.filtered_torrents(state)
+    assert names_asc[0].id == 2
+    assert names_asc[1].id == 1
+    assert names_asc[2].id == 3
+    assert names_asc[3].id == 4
+    state.sort_asc = false
+    let names_desc = bitblood_desktop.state.filtered_torrents(state)
+    assert names_desc[0].id == 4
+    assert names_desc[1].id == 3
+    assert names_desc[2].id == 1
+    assert names_desc[3].id == 2
+
+    state.sort_by = .Size
+    state.sort_asc = true
+    let sizes = bitblood_desktop.state.filtered_torrents(state)
+    assert sizes[0].id == 2
+    assert sizes[1].id == 3
+    assert sizes[2].id == 1
+    assert sizes[3].id == 4
+
+    state.sort_by = .Added
+    state.sort_asc = false
+    state.status_filter = .Downloading
+    let dl = bitblood_desktop.state.filtered_torrents(state)
+    assert dl.len() == 1
+    assert dl[0].id == 1
+    state.status_filter = .Seeding
+    let seed = bitblood_desktop.state.filtered_torrents(state)
+    assert seed.len() == 1
+    assert seed[0].id == 2
+    state.status_filter = .Queued
+    let queued = bitblood_desktop.state.filtered_torrents(state)
+    assert queued.len() == 1
+    assert queued[0].id == 3
+    state.status_filter = .Stopped
+    let stopped = bitblood_desktop.state.filtered_torrents(state)
+    assert stopped.len() == 1
+    assert stopped[0].id == 4
+    state.status_filter = .Error
+    let errs = bitblood_desktop.state.filtered_torrents(state)
+    assert errs.len() == 1
+    assert errs[0].id == 4
+
+    state.status_filter = .All
+    state.label_filter = "tv"
+    state.sort_asc = true
+    let tv = bitblood_desktop.state.filtered_torrents(state)
+    assert tv.len() == 2
+    assert tv[0].id == 1
+    assert tv[1].id == 2
+    state.label_filter = ""
+
+    state.search_field.set("ALPHA")
+    let q_name = bitblood_desktop.state.filtered_torrents(state)
+    assert q_name.len() == 1
+    assert q_name[0].id == 2
+    state.search_field.set("hash-c")
+    let q_hash = bitblood_desktop.state.filtered_torrents(state)
+    assert q_hash.len() == 1
+    assert q_hash[0].id == 3
+    state.search_field.set("data/d")
+    let q_dir = bitblood_desktop.state.filtered_torrents(state)
+    assert q_dir.len() == 1
+    assert q_dir[0].id == 4
+    state.search_field.set("movies")
+    let q_label = bitblood_desktop.state.filtered_torrents(state)
+    assert q_label.len() == 2
+    assert q_label[0].id == 2
+    assert q_label[1].id == 3
+    state.search_field.set("")
+
+    let counts = bitblood_desktop.state.compute_status_counts(state)
+    assert counts.all == 4
+    assert counts.downloading == 1
+    assert counts.seeding == 1
+    assert counts.queued == 1
+    assert counts.stopped == 1
+    assert counts.error == 1
+
+    let labels = bitblood_desktop.state.collect_sorted_labels(state)
+    assert labels.len() == 2
+    assert labels[0] == "movies"
+    assert labels[1] == "tv"
+}
+
+test "selection bulk actions and delete confirmation flow" {
+    let state = fresh_state()
+    state.torrents = [
+        bitblood_desktop.models.TorrentSummary { id: 1, name: "One", status: 4u8 },
+        bitblood_desktop.models.TorrentSummary { id: 2, name: "Two", status: 4u8 },
+        bitblood_desktop.models.TorrentSummary { id: 3, name: "Three", status: 0u8 },
+    ]
+
+    send(mut state, bitblood_desktop.state.Msg.ToggleSelectOne { id: 1 })
+    assert bitblood_desktop.state.is_selected(state, 1)
+    assert !bitblood_desktop.state.is_selected(state, 2)
+    send(mut state, bitblood_desktop.state.Msg.ToggleSelectOne { id: 2 })
+    assert state.selected_ids.len() == 2
+    send(mut state, bitblood_desktop.state.Msg.ToggleSelectOne { id: 1 })
+    assert state.selected_ids.len() == 1
+    assert state.selected_ids[0] == 2
+
+    state.selected_ids = []
+    state.status_filter = .Downloading
+    send(mut state, bitblood_desktop.state.Msg.ToggleSelectAllVisible)
+    assert state.selected_ids.len() == 2
+    assert bitblood_desktop.state.is_selected(state, 1)
+    assert bitblood_desktop.state.is_selected(state, 2)
+    assert !bitblood_desktop.state.is_selected(state, 3)
+    send(mut state, bitblood_desktop.state.Msg.ToggleSelectAllVisible)
+    assert state.selected_ids.len() == 0
+
+    let _ = bitblood_desktop.state.take_commands(mut state)
+    send(mut state, bitblood_desktop.state.Msg.BulkAction { method: "torrent-start" })
+    let no_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert no_cmds.len() == 0
+    assert has_toast(state, "Select one or more torrents first.")
+
+    state.selected_ids = [1, 2]
+    send(mut state, bitblood_desktop.state.Msg.BulkAction { method: "torrent-stop" })
+    let bulk = bitblood_desktop.state.take_commands(mut state)
+    assert bulk.len() == 1
+    match bulk[0].clone() {
+        .TorrentAction { method, ids } => {
+            assert method == "torrent-stop"
+            assert ids.len() == 2
+            assert ids[0] == 1
+            assert ids[1] == 2
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.TorrentAction { method: "torrent-start", id: 3 })
+    let single = bitblood_desktop.state.take_commands(mut state)
+    assert single.len() == 1
+    match single[0].clone() {
+        .TorrentAction { method, ids } => {
+            assert method == "torrent-start"
+            assert ids.len() == 1
+            assert ids[0] == 3
+        },
+        _ => assert false,
+    }
+
+    state.selected_ids = [1, 2]
+    state.inspected_id = .Some(2)
+    send(mut state, bitblood_desktop.state.Msg.RequestRemove {
+        ids: [2],
+        delete_local_data: false,
+        label: "Two",
+    })
+    let remove_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert remove_cmds.len() == 1
+    match remove_cmds[0].clone() {
+        .RemoveTorrents { ids, delete_local_data } => {
+            assert ids.len() == 1
+            assert ids[0] == 2
+            assert !delete_local_data
+        },
+        _ => assert false,
+    }
+    assert state.selected_ids.len() == 1
+    assert state.selected_ids[0] == 1
+    assert state.inspected_id.is_none()
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+
+    send(mut state, bitblood_desktop.state.Msg.RequestRemove {
+        ids: [1, 3],
+        delete_local_data: true,
+        label: "2 torrent(s)",
+    })
+    let confirm_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert confirm_cmds.len() == 0
+    match state.modal {
+        .ConfirmDelete { ids, label } => {
+            assert ids.len() == 2
+            assert ids[0] == 1
+            assert ids[1] == 3
+            assert label == "2 torrent(s)"
+        },
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.CloseModal)
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+
+    send(mut state, bitblood_desktop.state.Msg.RequestRemove {
+        ids: [1, 3],
+        delete_local_data: true,
+        label: "2 torrent(s)",
+    })
+    send(mut state, bitblood_desktop.state.Msg.ConfirmDeleteAction)
+    let confirm = bitblood_desktop.state.take_commands(mut state)
+    assert confirm.len() == 1
+    match confirm[0].clone() {
+        .RemoveTorrents { ids, delete_local_data } => {
+            assert ids.len() == 2
+            assert ids[0] == 1
+            assert ids[1] == 3
+            assert delete_local_data
+        },
+        _ => assert false,
+    }
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.selected_ids.len() == 0
+
+    send(mut state, bitblood_desktop.state.Msg.RequestRemove {
+        ids: [],
+        delete_local_data: false,
+        label: "",
+    })
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Select one or more torrents first.")
+}
+
+test "inspector population edits and actions" {
+    let state = fresh_state()
+    let detail = bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary {
+            id: 7,
+            name: "Movie",
+            download_dir: "/old",
+            labels: ["a", "b"],
+        },
+        magnet_link: "magnet:?xt=urn:btih:abc",
+        download_limited: true,
+        download_limit: 123,
+        upload_limited: false,
+        upload_limit: 456,
+        seed_ratio_mode: 1,
+        seed_ratio_limit: 1.5,
+        seed_idle_mode: 2,
+        seed_idle_limit: 15,
+        honors_session_limits: false,
+    }
+
+    let draft = bitblood_desktop.state.InspectorDraft {}
+    draft.populate_from_detail(detail.clone())
+    assert draft.labels.value == "a, b"
+    assert draft.location.value == "/old"
+    assert draft.dl_limit.value == "123"
+    assert draft.ul_limit.value == "456"
+    assert draft.ratio_limit.value == "1.5"
+    assert draft.idle_limit.value == "15"
+    assert draft.dl_limited
+    assert !draft.ul_limited
+    assert draft.ratio_mode == 1
+    assert draft.idle_mode == 2
+    assert !draft.honors_session_limits
+    assert draft.move_data
+    assert !draft.dirty
+
+    send(mut state, bitblood_desktop.state.Msg.OpenInspector { id: 7 })
+    let open_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert open_cmds.len() == 1
+    match open_cmds[0].clone() {
+        .FetchInspector { id } => assert id == 7,
+        _ => assert false,
+    }
+    assert state.inspected_id == .Some(7)
+    assert state.inspected_detail.is_none()
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: detail.clone() },
+    })
+    assert state.inspected_detail.is_some()
+    assert state.inspector_draft.labels.value == "a, b"
+    assert !state.inspector_draft.dirty
+
+    let label_change = replace_change(mut state.inspector_draft.labels, "x, y")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .InspLabels,
+        change: label_change,
+    })
+    assert state.inspector_draft.labels.value == "x, y"
+    assert state.inspector_draft.dirty
+
+    let other_detail = bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary {
+            id: 7,
+            name: "Movie",
+            download_dir: "/other",
+            labels: ["zzz"],
+        },
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: other_detail },
+    })
+    assert state.inspector_draft.labels.value == "x, y"
+
+    send(mut state, bitblood_desktop.state.Msg.SaveInspectorLabels)
+    let label_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert label_cmds.len() == 1
+    match label_cmds[0].clone() {
+        .SetLabels { id, labels } => {
+            assert id == 7
+            assert labels.len() == 2
+            assert labels[0] == "x"
+            assert labels[1] == "y"
+        },
+        _ => assert false,
+    }
+    assert !state.inspector_draft.dirty
+
+    state.inspector_draft.dirty = true
+    let loc_change = replace_change(mut state.inspector_draft.location, "   ")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .InspLocation,
+        change: loc_change,
+    })
+    send(mut state, bitblood_desktop.state.Msg.MoveInspectorLocation)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a destination directory.")
+
+    state.inspector_draft.location.set(" /new ");
+    state.inspector_draft.dirty = true;
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspMoveData)
+    assert !state.inspector_draft.move_data
+    send(mut state, bitblood_desktop.state.Msg.MoveInspectorLocation)
+    let move_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert move_cmds.len() == 1
+    match move_cmds[0].clone() {
+        .MoveLocation { id, location, move_data } => {
+            assert id == 7
+            assert location == "/new"
+            assert !move_data
+        },
+        _ => assert false,
+    }
+    assert !state.inspector_draft.dirty
+
+    state.inspector_draft.dl_limit.set("500")
+    state.inspector_draft.ul_limit.set("60")
+    state.inspector_draft.ratio_limit.set("2.25")
+    state.inspector_draft.idle_limit.set("45")
+    state.inspector_draft.dl_limited = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspDlLimited)
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspUlLimited)
+    send(mut state, bitblood_desktop.state.Msg.SetInspRatioMode { mode: 2 })
+    send(mut state, bitblood_desktop.state.Msg.SetInspIdleMode { mode: 1 })
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspHonorsLimits)
+    send(mut state, bitblood_desktop.state.Msg.SaveInspectorLimits)
+    let lim_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert lim_cmds.len() == 1
+    match lim_cmds[0].clone() {
+        .SaveTorrentLimits { update } => {
+            assert update.id == 7
+            assert update.download_limited
+            assert update.download_limit == 500
+            assert update.upload_limited
+            assert update.upload_limit == 60
+            assert update.seed_ratio_mode == 2
+            assert update.seed_ratio_limit == 2.25
+            assert update.seed_idle_mode == 1
+            assert update.seed_idle_limit == 45
+            assert update.honors_session_limits
+        },
+        _ => assert false,
+    }
+
+    state.inspector_draft.new_tracker.set("   ");
+    send(mut state, bitblood_desktop.state.Msg.AddTracker)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a tracker URL first.")
+    state.inspector_draft.new_tracker.set(" http://tracker/announce ");
+    send(mut state, bitblood_desktop.state.Msg.AddTracker)
+    let add_tr = bitblood_desktop.state.take_commands(mut state)
+    assert add_tr.len() == 1
+    match add_tr[0].clone() {
+        .AddTracker { id, url } => {
+            assert id == 7
+            assert url == "http://tracker/announce"
+        },
+        _ => assert false,
+    }
+    assert state.inspector_draft.new_tracker.value == ""
+
+    send(mut state, bitblood_desktop.state.Msg.RemoveTracker { id: 7, tracker_id: 3 })
+    let rm_tr = bitblood_desktop.state.take_commands(mut state)
+    match rm_tr[0].clone() {
+        .RemoveTracker { id, tracker_id } => {
+            assert id == 7
+            assert tracker_id == 3
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.SetFileWanted { id: 7, file_index: 2, wanted: false })
+    let fw = bitblood_desktop.state.take_commands(mut state)
+    match fw[0].clone() {
+        .SetFileWanted { id, file_indices, wanted } => {
+            assert id == 7
+            assert file_indices.len() == 1
+            assert file_indices[0] == 2
+            assert !wanted
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.SetAllFilesWanted { id: 7, wanted: true })
+    let fa = bitblood_desktop.state.take_commands(mut state)
+    match fa[0].clone() {
+        .SetFileWanted { id, file_indices, wanted } => {
+            assert id == 7
+            assert file_indices.len() == 0
+            assert wanted
+        },
+        _ => assert false,
+    }
+    assert !has_toast(state, "All files marked wanted.")
+
+    send(mut state, bitblood_desktop.state.Msg.SetFilePriority { id: 7, file_index: 1, priority: -1 })
+    let fp = bitblood_desktop.state.take_commands(mut state)
+    match fp[0].clone() {
+        .SetFilePriority { id, file_index, priority } => {
+            assert id == 7
+            assert file_index == 1
+            assert priority == -1
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.ToggleSequential { id: 7, enabled: true })
+    let rs = bitblood_desktop.state.take_commands(mut state)
+    match rs[0].clone() {
+        .SetSequential { id, enabled } => {
+            assert id == 7
+            assert enabled
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.QueueMove { method: "queue-move-top", id: 7 })
+    let qm = bitblood_desktop.state.take_commands(mut state)
+    match qm[0].clone() {
+        .TorrentAction { method, ids } => {
+            assert method == "queue-move-top"
+            assert ids[0] == 7
+        },
+        _ => assert false,
+    }
+
+    state.inspected_detail = .Some(detail.clone())
+    send(mut state, bitblood_desktop.state.Msg.CopyMagnet)
+    let cp_eff = bitblood_desktop.state.take_effects(mut state)
+    assert cp_eff.len() == 1
+    match cp_eff[0].clone() {
+        .CopyText { text, ok_message } => {
+            assert text == "magnet:?xt=urn:btih:abc"
+            assert ok_message == "Magnet link copied to clipboard."
+        },
+        _ => assert false,
+    }
+    state.inspected_detail = .None
+    send(mut state, bitblood_desktop.state.Msg.CopyMagnet)
+    assert bitblood_desktop.state.take_effects(mut state).len() == 0
+    assert has_toast(state, "Magnet link unavailable.")
+
+    send(mut state, bitblood_desktop.state.Msg.StreamFile { id: 7, file_index: 4 })
+    let stream_eff = bitblood_desktop.state.take_effects(mut state)
+    assert stream_eff.len() == 1
+    match stream_eff[0].clone() {
+        .OpenUrl { url } => assert url == "http://127.0.0.1:9091/transmission/stream/7/4",
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.CopyStreamUrl { id: 7, file_index: 4 })
+    let copy_eff = bitblood_desktop.state.take_effects(mut state)
+    match copy_eff[0].clone() {
+        .CopyText { text, ok_message } => {
+            assert text == "http://127.0.0.1:9091/transmission/stream/7/4"
+            assert ok_message == "Direct stream URL copied for VLC/mpv."
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.RevealDownloadDir { path: "" })
+    assert bitblood_desktop.state.take_effects(mut state).len() == 0
+    assert has_toast(state, "No download directory set.")
+    send(mut state, bitblood_desktop.state.Msg.RevealDownloadDir { path: "/data" })
+    let reveal = bitblood_desktop.state.take_effects(mut state)
+    match reveal[0].clone() {
+        .RevealFile { path } => assert path == "/data",
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.SetInspectorTab { index: 2 })
+    assert state.inspector_tab == bitblood_desktop.models.InspectorTab.Trackers
+
+    send(mut state, bitblood_desktop.state.Msg.CloseInspector)
+    assert state.inspected_id.is_none()
+    assert state.inspected_detail.is_none()
+}
+
+test "completion notifications and dock badge" {
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                stats: bitblood_desktop.models.SessionStats { active_torrent_count: 2 },
+                torrents: [
+                    bitblood_desktop.models.TorrentSummary { id: 1, name: "One", status: 4u8 },
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 2,
+                        name: "Two",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                ],
+                used_sse: true,
+            },
+        },
+    })
+    assert state.connection == bitblood_desktop.models.ConnectionState.Live
+    assert state.initialized_finished_tracking
+    assert state.known_finished_ids.len() == 1
+    assert state.known_finished_ids[0] == 2
+    assert state.last_badge_count == .Some(2)
+    let first_effects = bitblood_desktop.state.take_effects(mut state)
+    assert first_effects.len() == 1
+    match first_effects[0].clone() {
+        .SetDockBadge { label } => assert label == .Some("2"),
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                stats: bitblood_desktop.models.SessionStats { active_torrent_count: 2 },
+                torrents: [
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 1,
+                        name: "One",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 2,
+                        name: "Two",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                ],
+                used_sse: false,
+            },
+        },
+    })
+    assert state.connection == bitblood_desktop.models.ConnectionState.Polling
+    let second_effects = bitblood_desktop.state.take_effects(mut state)
+    assert second_effects.len() == 1
+    match second_effects[0].clone() {
+        .Notify { title, body } => {
+            assert title == "Torrent complete"
+            assert body == "One"
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                stats: bitblood_desktop.models.SessionStats { active_torrent_count: 2 },
+                torrents: [
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 1,
+                        name: "One",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 2,
+                        name: "Two",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                ],
+                used_sse: true,
+            },
+        },
+    })
+    assert bitblood_desktop.state.take_effects(mut state).len() == 0
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                stats: bitblood_desktop.models.SessionStats { active_torrent_count: 0 },
+                torrents: [
+                    bitblood_desktop.models.TorrentSummary {
+                        id: 2,
+                        name: "Two",
+                        status: 6u8,
+                        is_finished: true,
+                    },
+                ],
+                used_sse: true,
+            },
+        },
+    })
+    assert state.last_badge_count == .Some(0)
+    let clear_effects = bitblood_desktop.state.take_effects(mut state)
+    assert clear_effects.len() == 1
+    match clear_effects[0].clone() {
+        .SetDockBadge { label } => assert label.is_none(),
+        _ => assert false,
+    }
+}
+
+test "settings draft conversion toggles and submit" {
+    let s = bitblood_desktop.models.SessionSettings {
+        download_dir: "/downloads",
+        incomplete_dir: "/incomplete",
+        incomplete_dir_enabled: true,
+        rename_partial_files: true,
+        start_added_torrents: false,
+        speed_limit_down_enabled: true,
+        speed_limit_down: 100,
+        speed_limit_up_enabled: true,
+        speed_limit_up: 50,
+        alt_speed_enabled: true,
+        alt_speed_down: 90,
+        alt_speed_up: 80,
+        alt_speed_time_enabled: true,
+        alt_speed_time_begin: 570,
+        alt_speed_time_end: 990,
+        alt_speed_time_day: 62,
+        download_queue_enabled: false,
+        download_queue_size: 9,
+        seed_ratio_limited: true,
+        seed_ratio_limit: 2.5,
+        idle_seeding_limit_enabled: true,
+        idle_seeding_limit: 45,
+        peer_port: 40000u16,
+        peer_limit_global: 300,
+        peer_limit_per_torrent: 75,
+        encryption: "required",
+        dht_enabled: false,
+        pex_enabled: false,
+        lpd_enabled: true,
+        port_forwarding_enabled: true,
+        bind_interface: "eth0",
+        socks5_enabled: true,
+        socks5_host: "proxy.local",
+        socks5_port: 1088u16,
+        socks5_username: "user",
+        socks5_password: "secret",
+        blocklist_enabled: true,
+        blocklist_url: "http://blocklist/list",
+        streaming_enabled: false,
+        qbit_api_enabled: false,
+        script_torrent_done_enabled: true,
+        script_torrent_done_filename: "/scripts/done.sh",
+        webhook_url: "http://hook/notify",
+    }
+    let draft = bitblood_desktop.state.SettingsDraft.from_settings(s.clone())
+    assert draft.download_dir.value == "/downloads"
+    assert draft.incomplete_dir.value == "/incomplete"
+    assert draft.incomplete_dir_enabled
+    assert !draft.start_added_torrents
+    assert draft.speed_limit_down.value == "100"
+    assert draft.alt_speed_time_begin.value == "09:30"
+    assert draft.alt_speed_time_end.value == "16:30"
+    assert draft.alt_speed_time_day == 62
+    assert draft.download_queue_size.value == "9"
+    assert draft.seed_ratio_limit.value == "2.5"
+    assert draft.peer_port.value == "40000"
+    assert draft.encryption_index == 2
+    assert draft.socks5_port.value == "1088"
+    assert !draft.streaming_enabled
+    assert draft.webhook_url.value == "http://hook/notify"
+
+    let back = draft.to_settings()
+    assert back == s
+
+    let clamped = bitblood_desktop.state.SettingsDraft {}
+    clamped.download_dir.set("  /dl  ");
+    clamped.incomplete_dir.set(" /inc ");
+    clamped.speed_limit_down.set("-9");
+    clamped.speed_limit_up.set("abc");
+    clamped.alt_speed_down.set("55");
+    clamped.alt_speed_up.set("44");
+    clamped.alt_speed_time_begin.set("08:15");
+    clamped.alt_speed_time_end.set("23:59");
+    clamped.download_queue_size.set("0");
+    clamped.seed_ratio_limit.set("-3");
+    clamped.idle_seeding_limit.set("0");
+    clamped.peer_port.set("70000");
+    clamped.peer_limit_global.set("0");
+    clamped.peer_limit_per_torrent.set("0");
+    clamped.socks5_port.set("0");
+    clamped.bind_interface.set(" eth1 ");
+    clamped.socks5_host.set(" host ");
+    clamped.blocklist_url.set(" url ");
+    clamped.script_torrent_done_filename.set(" script ");
+    clamped.webhook_url.set(" hook ");
+    clamped.encryption_index = 9;
+    let cs = clamped.to_settings()
+    assert cs.download_dir == "/dl"
+    assert cs.incomplete_dir == "/inc"
+    assert cs.speed_limit_down == 0
+    assert cs.speed_limit_up == 0
+    assert cs.alt_speed_down == 55
+    assert cs.alt_speed_up == 44
+    assert cs.alt_speed_time_begin == 495
+    assert cs.alt_speed_time_end == 1439
+    assert cs.download_queue_size == 5
+    assert cs.seed_ratio_limit == 0.0
+    assert cs.idle_seeding_limit == 30
+    assert cs.peer_port == 65535u16
+    assert cs.peer_limit_global == 240
+    assert cs.peer_limit_per_torrent == 60
+    assert cs.socks5_port == 1080u16
+    assert cs.bind_interface == "eth1"
+    assert cs.socks5_host == "host"
+    assert cs.blocklist_url == "url"
+    assert cs.script_torrent_done_filename == "script"
+    assert cs.webhook_url == "hook"
+    assert cs.encryption == "preferred"
+
+    let state = fresh_state()
+    state.settings_draft = bitblood_desktop.state.SettingsDraft {}
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "incomplete_dir_enabled" })
+    assert state.settings_draft.incomplete_dir_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "rename_partial_files" })
+    assert state.settings_draft.rename_partial_files
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "start_added_torrents" })
+    assert !state.settings_draft.start_added_torrents
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "speed_limit_down_enabled" })
+    assert state.settings_draft.speed_limit_down_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "speed_limit_up_enabled" })
+    assert state.settings_draft.speed_limit_up_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "alt_speed_enabled" })
+    assert state.settings_draft.alt_speed_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "alt_speed_time_enabled" })
+    assert state.settings_draft.alt_speed_time_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "download_queue_enabled" })
+    assert !state.settings_draft.download_queue_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "seed_ratio_limited" })
+    assert state.settings_draft.seed_ratio_limited
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "idle_seeding_limit_enabled" })
+    assert state.settings_draft.idle_seeding_limit_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "dht_enabled" })
+    assert !state.settings_draft.dht_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "pex_enabled" })
+    assert !state.settings_draft.pex_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "lpd_enabled" })
+    assert state.settings_draft.lpd_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "port_forwarding_enabled" })
+    assert state.settings_draft.port_forwarding_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "socks5_enabled" })
+    assert state.settings_draft.socks5_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "blocklist_enabled" })
+    assert state.settings_draft.blocklist_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "streaming_enabled" })
+    assert !state.settings_draft.streaming_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "qbit_api_enabled" })
+    assert !state.settings_draft.qbit_api_enabled
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingFlag { key: "script_torrent_done_enabled" })
+    assert state.settings_draft.script_torrent_done_enabled
+
+    state.settings_draft.alt_speed_time_day = 127
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingDayBit { bit: 0 })
+    assert state.settings_draft.alt_speed_time_day == 126
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingDayBit { bit: 0 })
+    assert state.settings_draft.alt_speed_time_day == 127
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingDayBit { bit: 64 })
+    assert state.settings_draft.alt_speed_time_day == 127
+
+    send(mut state, bitblood_desktop.state.Msg.SetSettingEncryption { index: 0 })
+    assert state.settings_draft.encryption_index == 0
+    send(mut state, bitblood_desktop.state.Msg.SetSettingEncryption { index: 2 })
+    assert state.settings_draft.encryption_index == 2
+    send(mut state, bitblood_desktop.state.Msg.SetSettingEncryption { index: 8 })
+    assert state.settings_draft.encryption_index == 1
+
+    send(mut state, bitblood_desktop.state.Msg.OpenSettingsModal)
+    assert state.modal == bitblood_desktop.state.ModalKind.Settings
+    let open_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert open_cmds.len() == 1
+    match open_cmds[0].clone() {
+        .FetchSession => (),
+        _ => assert false,
+    }
+
+    let loaded = bitblood_desktop.models.SessionSettings {
+        download_dir: "/loaded",
+        alt_speed_time_day: 31,
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.SessionLoaded { settings: loaded.clone() },
+    })
+    assert state.session == loaded
+    assert state.settings_draft.download_dir.value == "/loaded"
+    assert state.settings_draft.alt_speed_time_day == 31
+
+    let dir_change = replace_change(mut state.settings_draft.download_dir, "/new-dl")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .SetDlDir,
+        change: dir_change,
+    })
+    assert state.settings_draft.download_dir.value == "/new-dl"
+    state.settings_draft.download_queue_size.set("12")
+    state.settings_draft.seed_ratio_limit.set("3.5")
+    send(mut state, bitblood_desktop.state.Msg.SubmitSettings)
+    let save_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert save_cmds.len() == 1
+    match save_cmds[0].clone() {
+        .SaveSession { settings } => {
+            assert settings.download_dir == "/new-dl"
+            assert settings.download_queue_size == 12
+            assert settings.seed_ratio_limit == 3.5
+        },
+        _ => assert false,
+    }
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.session.download_dir == "/new-dl"
+}
+
+test "add torrent and connection flows" {
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.OpenAddModal { prefill_uri: "magnet:?xt=abc" })
+    assert state.modal == bitblood_desktop.state.ModalKind.AddTorrent
+    assert state.add_draft.uri.value == "magnet:?xt=abc"
+    send(mut state, bitblood_desktop.state.Msg.ToggleAddPaused)
+    assert state.add_draft.paused
+    send(mut state, bitblood_desktop.state.Msg.PickTorrentFiles)
+    let pick = bitblood_desktop.state.take_effects(mut state)
+    assert pick.len() == 1
+    assert pick[0] == bitblood_desktop.state.DesktopSideEffect.PickTorrentFiles
+    send(mut state, bitblood_desktop.state.Msg.PickedTorrentFiles {
+        paths: ["/tmp/a.torrent", "/tmp/b.torrent", "/tmp/a.torrent"],
+    })
+    assert state.add_draft.torrent_paths.len() == 2
+    assert state.add_draft.torrent_paths[0] == "/tmp/a.torrent"
+    assert state.add_draft.torrent_paths[1] == "/tmp/b.torrent"
+    send(mut state, bitblood_desktop.state.Msg.ClearPickedTorrentFiles)
+    assert state.add_draft.torrent_paths.len() == 0
+
+    let uri_change = replace_change(mut state.add_draft.uri, "magnet:?xt=def")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .AddUri,
+        change: uri_change,
+    })
+    assert state.add_draft.uri.value == "magnet:?xt=def"
+    state.add_draft.download_dir.set(" /downloads ");
+    state.add_draft.labels.set(" tv, 4k , ");
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddTorrent)
+    let add_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert add_cmds.len() == 1
+    match add_cmds[0].clone() {
+        .AddTorrent { req } => {
+            assert req.uri == "magnet:?xt=def"
+            assert req.download_dir == "/downloads"
+            assert req.labels.len() == 2
+            assert req.labels[0] == "tv"
+            assert req.labels[1] == "4k"
+            assert req.paused
+            assert req.torrent_paths.len() == 0
+        },
+        _ => assert false,
+    }
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.add_draft.uri.value == ""
+
+    send(mut state, bitblood_desktop.state.Msg.OpenAddModal { prefill_uri: "" })
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddTorrent)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a magnet/URL or choose a .torrent file.")
+    assert state.modal == bitblood_desktop.state.ModalKind.AddTorrent
+    send(mut state, bitblood_desktop.state.Msg.CloseModal)
+
+    send(mut state, bitblood_desktop.state.Msg.OpenConnectionModal)
+    assert state.modal == bitblood_desktop.state.ModalKind.Connection
+    assert state.conn_draft.url.value == "http://127.0.0.1:9091"
+    let conn_url_change = replace_change(mut state.conn_draft.url, "  http://example.com:9090///  ")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .ConnUrl,
+        change: conn_url_change,
+    })
+    state.conn_draft.rpc_path.set("rpc");
+    state.conn_draft.username.set("  alice  ");
+    state.conn_draft.password.set(" p@ss ");
+    state.conn_draft.api_key.set("  key123  ");
+    send(mut state, bitblood_desktop.state.Msg.SubmitConnection)
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.connection == bitblood_desktop.models.ConnectionState.Connecting
+    assert state.profile.url == "http://example.com:9090"
+    assert state.profile.rpc_path == "/rpc/"
+    assert state.profile.username == "alice"
+    assert state.profile.password == " p@ss "
+    assert state.profile.api_key == "key123"
+    let cmds = bitblood_desktop.state.take_commands(mut state)
+    assert cmds.len() == 1
+    match cmds[0].clone() {
+        .Configure { profile } => assert profile == state.profile,
+        _ => assert false,
+    }
+    let effects = bitblood_desktop.state.take_effects(mut state)
+    assert effects.len() == 1
+    match effects[0].clone() {
+        .SaveProfile { profile } => assert profile == state.profile,
+        _ => assert false,
+    }
+}
+
+test "create torrent draft and submission" {
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.OpenCreateModal)
+    assert state.modal == bitblood_desktop.state.ModalKind.CreateTorrent
+    send(mut state, bitblood_desktop.state.Msg.PickCreateSource { directory: true })
+    let pick_dir = bitblood_desktop.state.take_effects(mut state)
+    assert pick_dir.len() == 1
+    assert pick_dir[0] == bitblood_desktop.state.DesktopSideEffect.PickCreateSource { directory: true }
+    send(mut state, bitblood_desktop.state.Msg.PickedCreateSource { path: " /src " })
+    assert state.create_draft.source_path.value == " /src "
+    send(mut state, bitblood_desktop.state.Msg.PickCreateOutput)
+    let pick_out = bitblood_desktop.state.take_effects(mut state)
+    assert pick_out[0] == bitblood_desktop.state.DesktopSideEffect.PickCreateOutput
+    send(mut state, bitblood_desktop.state.Msg.PickedCreateOutput { path: "/tmp/out.torrent" })
+    send(mut state, bitblood_desktop.state.Msg.SetCreateFormat { index: 2 })
+    assert state.create_draft.format_index == 2
+    send(mut state, bitblood_desktop.state.Msg.SetCreateFormat { index: 9 })
+    assert state.create_draft.format_index == 0
+    send(mut state, bitblood_desktop.state.Msg.SetCreateFormat { index: 1 })
+    send(mut state, bitblood_desktop.state.Msg.ToggleCreatePrivate)
+    assert state.create_draft.is_private
+    state.create_draft.piece_size.set("16384")
+    state.create_draft.trackers.set("http://t1, udp://t2")
+    state.create_draft.webseeds.set("http://w1, http://w2")
+    state.create_draft.comment.set("  hello  ")
+    send(mut state, bitblood_desktop.state.Msg.SubmitCreateTorrent)
+    let create_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert create_cmds.len() == 1
+    match create_cmds[0].clone() {
+        .CreateTorrent { req } => {
+            assert req.source_path == "/src"
+            assert req.output_path == "/tmp/out.torrent"
+            assert req.format == "v2"
+            assert req.piece_size == 16384
+            assert req.trackers.len() == 2
+            assert req.trackers[0] == "http://t1"
+            assert req.trackers[1] == "udp://t2"
+            assert req.webseeds.len() == 2
+            assert req.webseeds[0] == "http://w1"
+            assert req.webseeds[1] == "http://w2"
+            assert req.comment == "hello"
+            assert req.is_private
+        },
+        _ => assert false,
+    }
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.create_draft.source_path.value == ""
+
+    send(mut state, bitblood_desktop.state.Msg.OpenCreateModal)
+    send(mut state, bitblood_desktop.state.Msg.SubmitCreateTorrent)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a source file or directory path.")
+    state.create_draft.source_path.set("/src")
+    send(mut state, bitblood_desktop.state.Msg.SubmitCreateTorrent)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter an output .torrent file path.")
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.TorrentCreated {
+            resp: bitblood_desktop.models.CreateTorrentResponse {
+                output_path: "/tmp/out.torrent",
+                info_hash: "deadbeef",
+            },
+        },
+    })
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert has_toast(state, "/tmp/out.torrent")
+    let refresh = bitblood_desktop.state.take_commands(mut state)
+    assert refresh.len() == 1
+    match refresh[0].clone() {
+        .Refresh { force_full, .. } => assert force_full,
+        _ => assert false,
+    }
+}
+
+test "search indexers and rss flows" {
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.OpenSearchRssModal { tab: .Rss })
+    assert state.modal == bitblood_desktop.state.ModalKind.SearchRss
+    assert state.search_rss_tab == bitblood_desktop.models.SearchRssTab.Rss
+    let open_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert open_cmds.len() == 2
+    match open_cmds[0].clone() {
+        .LoadIndexers => (),
+        _ => assert false,
+    }
+    match open_cmds[1].clone() {
+        .LoadRss => (),
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.SetSearchRssTab { index: 0 })
+    assert state.search_rss_tab == bitblood_desktop.models.SearchRssTab.Search
+    send(mut state, bitblood_desktop.state.Msg.SetSearchRssTab { index: 1 })
+    assert state.search_rss_tab == bitblood_desktop.models.SearchRssTab.Indexers
+    send(mut state, bitblood_desktop.state.Msg.SetSearchRssTab { index: 2 })
+    assert state.search_rss_tab == bitblood_desktop.models.SearchRssTab.Rss
+
+    send(mut state, bitblood_desktop.state.Msg.RunSearch)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a search query first.")
+    state.search_results = [bitblood_desktop.models.SearchResultItem { title: "Old" }]
+    state.search_rss_draft.search_query.set(" ubuntu ");
+    state.search_rss_draft.search_category.set(" linux ");
+    send(mut state, bitblood_desktop.state.Msg.RunSearch)
+    assert state.search_rss_draft.searching
+    assert state.search_results.len() == 0
+    let search_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert search_cmds.len() == 1
+    match search_cmds[0].clone() {
+        .SearchIndexers { query, category } => {
+            assert query == "ubuntu"
+            assert category == "linux"
+        },
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.SearchResults {
+            items: [
+                bitblood_desktop.models.SearchResultItem {
+                    title: "Result A",
+                    download_url: "http://dl/a",
+                },
+                bitblood_desktop.models.SearchResultItem { title: "Result B" },
+            ],
+        },
+    })
+    assert !state.search_rss_draft.searching
+    assert state.search_results.len() == 2
+
+    send(mut state, bitblood_desktop.state.Msg.DownloadSearchResult { index: 0 })
+    let dl_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert dl_cmds.len() == 1
+    match dl_cmds[0].clone() {
+        .AddTorrent { req } => assert req.uri == "http://dl/a",
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.DownloadSearchResult { index: 1 })
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Result has no magnet or download URL.")
+    send(mut state, bitblood_desktop.state.Msg.DownloadSearchResult { index: 99 })
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+
+    send(mut state, bitblood_desktop.state.Msg.SetIndexerKind { index: 1 })
+    assert state.search_rss_draft.idx_kind_index == 1
+    send(mut state, bitblood_desktop.state.Msg.SetIndexerKind { index: 7 })
+    assert state.search_rss_draft.idx_kind_index == 0
+    send(mut state, bitblood_desktop.state.Msg.SetIndexerKind { index: 1 })
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddIndexer)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter indexer name and URL.")
+    state.search_rss_draft.idx_name.set(" MyIdx ");
+    state.search_rss_draft.idx_url.set(" http://idx ");
+    state.search_rss_draft.idx_api_key.set(" key ");
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddIndexer)
+    let idx_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert idx_cmds.len() == 1
+    match idx_cmds[0].clone() {
+        .AddIndexer { entry } => {
+            assert entry.id == ""
+            assert entry.name == "MyIdx"
+            assert entry.url == "http://idx"
+            assert entry.api_key == "key"
+            assert entry.kind == "newznab"
+            assert entry.enabled
+        },
+        _ => assert false,
+    }
+    assert state.search_rss_draft.idx_name.value == ""
+    assert state.search_rss_draft.idx_url.value == ""
+    assert state.search_rss_draft.idx_api_key.value == ""
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.IndexersLoaded {
+            items: [bitblood_desktop.models.IndexerEntry {
+                id: "idx-1",
+                name: "MyIdx",
+                url: "http://idx",
+                kind: "newznab",
+            }],
+        },
+    })
+    assert state.indexers.len() == 1
+    send(mut state, bitblood_desktop.state.Msg.DeleteIndexer { id: "idx-1" })
+    let del_idx = bitblood_desktop.state.take_commands(mut state)
+    match del_idx[0].clone() {
+        .DeleteIndexer { id } => assert id == "idx-1",
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddRssFeed)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter RSS feed name and URL.")
+    state.search_rss_draft.rss_feed_name.set("Feed");
+    state.search_rss_draft.rss_feed_url.set("http://feed/rss");
+    state.search_rss_draft.rss_feed_interval.set("30");
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddRssFeed)
+    let feed_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert feed_cmds.len() == 1
+    match feed_cmds[0].clone() {
+        .AddRssFeed { feed } => {
+            assert feed.id == ""
+            assert feed.name == "Feed"
+            assert feed.url == "http://feed/rss"
+            assert feed.interval_secs == 60
+            assert feed.enabled
+        },
+        _ => assert false,
+    }
+    assert state.search_rss_draft.rss_feed_name.value == ""
+    assert state.search_rss_draft.rss_feed_url.value == ""
+    state.search_rss_draft.rss_feed_name.set("Feed2");
+    state.search_rss_draft.rss_feed_url.set("http://feed2/rss");
+    state.search_rss_draft.rss_feed_interval.set("abc");
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddRssFeed)
+    let feed2_cmds = bitblood_desktop.state.take_commands(mut state)
+    match feed2_cmds[0].clone() {
+        .AddRssFeed { feed } => assert feed.interval_secs == 900,
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddRssRule)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    assert has_toast(state, "Enter a rule name.")
+    state.search_rss_draft.rss_rule_name.set("Rule");
+    state.search_rss_draft.rss_rule_must.set(" 1080p ");
+    state.search_rss_draft.rss_rule_must_not.set(" cam ");
+    state.search_rss_draft.rss_rule_label.set(" movies ");
+    state.search_rss_draft.rss_rule_dir.set(" /dl ");
+    send(mut state, bitblood_desktop.state.Msg.ToggleRssRuleGlob)
+    send(mut state, bitblood_desktop.state.Msg.ToggleRssRulePaused)
+    send(mut state, bitblood_desktop.state.Msg.SubmitAddRssRule)
+    let rule_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert rule_cmds.len() == 1
+    match rule_cmds[0].clone() {
+        .AddRssRule { rule } => {
+            assert rule.id == ""
+            assert rule.name == "Rule"
+            assert rule.must_contain == "1080p"
+            assert rule.must_not_contain == "cam"
+            assert rule.label == "movies"
+            assert rule.download_dir == "/dl"
+            assert rule.use_glob
+            assert rule.paused
+            assert rule.enabled
+        },
+        _ => assert false,
+    }
+    assert state.search_rss_draft.rss_rule_name.value == ""
+    assert state.search_rss_draft.rss_rule_must.value == ""
+    assert state.search_rss_draft.rss_rule_must_not.value == ""
+    assert state.search_rss_draft.rss_rule_label.value == ""
+    assert state.search_rss_draft.rss_rule_dir.value == ""
+    assert !state.search_rss_draft.rss_rule_glob
+    assert !state.search_rss_draft.rss_rule_paused
+
+    send(mut state, bitblood_desktop.state.Msg.DeleteRss { kind: "feed", id: "feed-1" })
+    let del_rss = bitblood_desktop.state.take_commands(mut state)
+    match del_rss[0].clone() {
+        .DeleteRss { kind, id } => {
+            assert kind == "feed"
+            assert id == "feed-1"
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.PollRssNow)
+    assert state.search_rss_draft.polling_rss
+    let poll_cmds = bitblood_desktop.state.take_commands(mut state)
+    assert poll_cmds.len() == 1
+    match poll_cmds[0].clone() {
+        .PollRss => (),
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.RssLoaded {
+            rss: bitblood_desktop.models.RssStateSnapshot {
+                feeds: [bitblood_desktop.models.RssFeedEntry { id: "feed-1" }],
+                rules: [],
+            },
+        },
+    })
+    assert !state.search_rss_draft.polling_rss
+    assert state.rss.feeds.len() == 1
+}
+
+test "profile json round trip and misc reducer updates" {
+    let p = bitblood_desktop.models.ConnectionProfile {
+        url: "http://example.com:9090/\"quoted\"",
+        rpc_path: "/custom/rpc/",
+        username: "user\tname",
+        password: "line1\nline2\\",
+        api_key: "key",
+    }
+    let raw = bitblood_desktop.state.encode_profile_json(p)
+    assert raw.contains("\"url\"")
+    let decoded = bitblood_desktop.state.decode_profile_json(raw)
+    assert decoded == .Some(p)
+
+    assert bitblood_desktop.state.decode_profile_json("not json").is_none()
+    assert bitblood_desktop.state.decode_profile_json("[]").is_none()
+    assert bitblood_desktop.state.decode_profile_json("\"hi\"").is_none()
+    let partial = bitblood_desktop.state.decode_profile_json("{\"url\":\"http://x\"}")
+    let partial_ok = match partial {
+        .Some(_) => true,
+        .None => false,
+    }
+    assert partial_ok
+    if partial is .Some(v) {
+        assert v.url == "http://x"
+        assert v.rpc_path == "/transmission/"
+    }
+    let empty = bitblood_desktop.state.decode_profile_json("{}")
+    assert empty == .Some(bitblood_desktop.models.ConnectionProfile {})
+
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.ToggleTheme)
+    assert match state.theme {
+        .Light => true,
+        .Dark => false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.ToggleTheme)
+    assert match state.theme {
+        .Dark => true,
+        .Light => false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.ToggleAltSpeed)
+    assert state.session.alt_speed_enabled
+    let alt_cmds = bitblood_desktop.state.take_commands(mut state)
+    match alt_cmds[0].clone() {
+        .ToggleAltSpeed { enabled } => assert enabled,
+        _ => assert false,
+    }
+    assert !has_toast(state, "Alt-Speed (Turtle) enabled")
+    send(mut state, bitblood_desktop.state.Msg.ToggleAltSpeed)
+    assert !state.session.alt_speed_enabled
+    let alt_cmds2 = bitblood_desktop.state.take_commands(mut state)
+    match alt_cmds2[0].clone() {
+        .ToggleAltSpeed { enabled } => assert !enabled,
+        _ => assert false,
+    }
+
+    state.inspected_id = .Some(5)
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    let poll_cmds = bitblood_desktop.state.take_commands(mut state)
+    match poll_cmds[0].clone() {
+        .Refresh { force_full, inspected_id } => {
+            assert !force_full
+            assert inspected_id == .Some(5)
+        },
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.ForceRefresh)
+    let force_cmds = bitblood_desktop.state.take_commands(mut state)
+    match force_cmds[0].clone() {
+        .Refresh { force_full, inspected_id } => {
+            assert force_full
+            assert inspected_id == .Some(5)
+        },
+        _ => assert false,
+    }
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "refused" },
+    })
+    assert state.connection == bitblood_desktop.models.ConnectionState.Offline { error: "refused" }
+    assert has_toast(state, "refused")
+    let toast_before = state.toasts.len()
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "refused" },
+    })
+    assert state.toasts.len() == toast_before
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.NotModified { used_sse: false },
+    })
+    assert state.connection == bitblood_desktop.models.ConnectionState.Polling
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.NotModified { used_sse: true },
+    })
+    assert state.connection == bitblood_desktop.models.ConnectionState.Live
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ActionOk {
+            message: "Started",
+            refresh: true,
+        },
+    })
+    assert has_toast(state, "Started")
+    let ok_cmds = bitblood_desktop.state.take_commands(mut state)
+    match ok_cmds[0].clone() {
+        .Refresh { force_full, .. } => assert force_full,
+        _ => assert false,
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ActionOk {
+            message: "No reload",
+            refresh: false,
+        },
+    })
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ActionErr { message: "Denied" },
+    })
+    assert has_toast(state, "Denied")
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorMissing { id: 5 },
+    })
+    assert state.inspected_id.is_none()
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerBatch {
+        events: [
+            bitblood_desktop.models.WorkerEvent.ActionOk {
+                message: "Batch One",
+                refresh: false,
+            },
+            bitblood_desktop.models.WorkerEvent.ActionErr { message: "Batch Err" },
+        ],
+    })
+    assert has_toast(state, "Batch One")
+    assert has_toast(state, "Batch Err")
+
+    send(mut state, bitblood_desktop.state.Msg.DesktopEffectError { message: "Clipboard lost" })
+    assert has_toast(state, "Clipboard lost")
+
+    bitblood_desktop.state.push_toast(mut state, .Info, "Dismiss me", "detail")
+    let items = state.toasts.items()
+    assert items.len() >= 1
+    let last_id = items[items.len() - 1].id
+    send(mut state, bitblood_desktop.state.Msg.DismissToast { id: last_id })
+    assert !has_toast(state, "Dismiss me")
+
+    bitblood_desktop.state.push_toast(mut state, .Info, "Expire me", "detail")
+    assert has_toast(state, "Expire me")
+    send(mut state, bitblood_desktop.state.Msg.TickToasts { dt_ms: 10000u32 })
+    assert !has_toast(state, "Expire me")
+
+    state.sort_menu_open = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleSortMenu)
+    assert state.sort_menu_open
+    send(mut state, bitblood_desktop.state.Msg.SetSortIndex { index: 3 })
+    assert state.sort_by == bitblood_desktop.models.SortBy.Size
+    assert !state.sort_menu_open
+    send(mut state, bitblood_desktop.state.Msg.SetSortBy { sort_by: .Ratio })
+    assert state.sort_by == bitblood_desktop.models.SortBy.Ratio
+    send(mut state, bitblood_desktop.state.Msg.ToggleSortDir)
+    assert state.sort_asc
+    send(mut state, bitblood_desktop.state.Msg.SetStatusFilterIndex { index: 5 })
+    assert state.status_filter == bitblood_desktop.models.StatusFilter.Error
+    send(mut state, bitblood_desktop.state.Msg.SetStatusFilterIndex { index: 99 })
+    assert state.status_filter == bitblood_desktop.models.StatusFilter.All
+    send(mut state, bitblood_desktop.state.Msg.SetStatusFilter { filter: .Seeding })
+    assert state.status_filter == bitblood_desktop.models.StatusFilter.Seeding
+    send(mut state, bitblood_desktop.state.Msg.SetLabelFilter { label: "tv" })
+    assert state.label_filter == "tv"
+
+    let search_change = replace_change(mut state.search_field, "needle")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .Search,
+        change: search_change,
+    })
+    assert state.search_field.value == "needle"
+    let create_change = replace_change(mut state.create_draft.source_path, "/source")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .CreateSource,
+        change: create_change,
+    })
+    assert state.create_draft.source_path.value == "/source"
+    let query_change = replace_change(mut state.search_rss_draft.search_query, "query")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .SearchQuery,
+        change: query_change,
+    })
+    assert state.search_rss_draft.search_query.value == "query"
+    let feed_change = replace_change(mut state.search_rss_draft.rss_feed_name, "FeedName")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .RssFeedName,
+        change: feed_change,
+    })
+    assert state.search_rss_draft.rss_feed_name.value == "FeedName"
+    let webhook_change = replace_change(mut state.settings_draft.webhook_url, "http://hook")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .SetWebhookUrl,
+        change: webhook_change,
+    })
+    assert state.settings_draft.webhook_url.value == "http://hook"
+
+    let new_state = bitblood_desktop.state.AppState.new(bitblood_desktop.models.ConnectionProfile {})
+    let initial_cmds = bitblood_desktop.state.take_commands(mut new_state)
+    assert initial_cmds.len() == 1
+    match initial_cmds[0].clone() {
+        .Configure { profile, .. } => assert profile == new_state.profile,
+        _ => assert false,
+    }
+    assert bitblood_desktop.state.take_commands(mut new_state).len() == 0
+}
+
+test "poll in flight guard and offline exponential backoff" {
+    let state = fresh_state()
+    state.connection = .Live
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    assert state.poll_in_flight
+    let first = bitblood_desktop.state.take_commands(mut state)
+    assert first.len() == 1
+    match first[0].clone() {
+        .Refresh { force_full, .. } => assert !force_full,
+        _ => assert false,
+    }
+    // A second tick while the first poll is in flight is skipped.
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.NotModified { used_sse: true },
+    })
+    assert !state.poll_in_flight
+
+    // First offline error: 2s backoff, next tick polls immediately because 2s elapsed.
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "down" },
+    })
+    assert !state.poll_in_flight
+    assert state.poll_backoff_ms == 2000
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    let second = bitblood_desktop.state.take_commands(mut state)
+    assert second.len() == 1
+    assert state.poll_in_flight
+
+    // Consecutive errors double the backoff up to 15s.
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "down" },
+    })
+    assert state.poll_backoff_ms == 4000
+    assert state.poll_backoff_wait_ms == 4000
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 0
+    send(mut state, bitblood_desktop.state.Msg.PollTick)
+    assert bitblood_desktop.state.take_commands(mut state).len() == 1
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "down" },
+    })
+    assert state.poll_backoff_ms == 8000
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "down" },
+    })
+    assert state.poll_backoff_ms == 15000
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ConnectionError { message: "down" },
+    })
+    assert state.poll_backoff_ms == 15000
+}
+
+test "SSE partial session merge preserves absent fields and prunes selection" {
+    let state = fresh_state()
+    state.session = bitblood_desktop.models.SessionSettings {
+        download_dir: "/old",
+        incomplete_dir: "/incomplete",
+        speed_limit_down_enabled: true,
+        speed_limit_down: 99,
+        speed_limit_up_enabled: true,
+        speed_limit_up: 42,
+        alt_speed_enabled: false,
+        alt_speed_down: 50,
+        peer_port: 1234u16,
+        encryption: "required",
+        streaming_enabled: false,
+    }
+    state.selected_ids = [1u64, 2u64]
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                session_update: .Some(bitblood_desktop.models.PartialSessionUpdate {
+                    alt_speed_enabled: .Some(true),
+                    alt_speed_down: .Some(77),
+                    speed_limit_down: .Some(123),
+                    download_dir: .Some("/downloads"),
+                }),
+                torrents: [bitblood_desktop.models.TorrentSummary { id: 2, name: "Two" }],
+                used_sse: true,
+            },
+        },
+    })
+    assert state.session.alt_speed_enabled
+    assert state.session.alt_speed_down == 77
+    assert state.session.speed_limit_down == 123
+    assert state.session.speed_limit_down_enabled
+    assert state.session.download_dir == "/downloads"
+    // Fields absent from the SSE partial update survive the merge.
+    assert state.session.incomplete_dir == "/incomplete"
+    assert state.session.speed_limit_up_enabled
+    assert state.session.speed_limit_up == 42
+    assert state.session.peer_port == 1234u16
+    assert state.session.encryption == "required"
+    assert !state.session.streaming_enabled
+    assert state.selected_ids.len() == 1
+    assert state.selected_ids[0] == 2
+}
+
+test "stale inspector responses are ignored and inspector changes mark dirty" {
+    let state = fresh_state()
+    send(mut state, bitblood_desktop.state.Msg.OpenInspector { id: 7 })
+    assert bitblood_desktop.state.take_commands(mut state).len() == 1
+    let stale = bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary { id: 8, name: "Stale", labels: ["stale"] },
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: stale },
+    })
+    assert state.inspected_detail.is_none()
+    assert state.inspector_draft.labels.value == ""
+
+    let current = bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary { id: 7, name: "Current", labels: ["a"] },
+    }
+    // new_tracker input is preserved across a refresh without dirtying the draft.
+    state.inspector_draft.new_tracker.set("https://tracker.example")
+    let tr_change = replace_change(mut state.inspector_draft.new_tracker, "https://tracker.example")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .InspNewTracker,
+        change: tr_change,
+    })
+    assert !state.inspector_draft.dirty
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: current },
+    })
+    assert state.inspected_detail.is_some()
+    assert state.inspector_draft.labels.value == "a"
+    assert state.inspector_draft.new_tracker.value == "https://tracker.example"
+
+    // All six toggle/segment handlers mark the draft dirty.
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspMoveData)
+    assert state.inspector_draft.dirty
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspDlLimited)
+    assert state.inspector_draft.dirty
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspUlLimited)
+    assert state.inspector_draft.dirty
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.SetInspRatioMode { mode: 2 })
+    assert state.inspector_draft.dirty
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.SetInspIdleMode { mode: 1 })
+    assert state.inspector_draft.dirty
+    state.inspector_draft.dirty = false
+    send(mut state, bitblood_desktop.state.Msg.ToggleInspHonorsLimits)
+    assert state.inspector_draft.dirty
+
+    // Switching tabs does not clear dirty.
+    send(mut state, bitblood_desktop.state.Msg.SetInspectorTab { index: 1 })
+    assert state.inspector_draft.dirty
+
+    // Dirty drafts are not overwritten by refreshed detail.
+    let changed = bitblood_desktop.models.TorrentDetail {
+        summary: bitblood_desktop.models.TorrentSummary { id: 7, name: "Current", labels: ["b"] },
+    }
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.InspectorLoaded { detail: changed },
+    })
+    assert state.inspector_draft.labels.value == "a"
+}
+
+test "action errors clear loading flags and settings draft tracks dirty" {
+    let state = fresh_state()
+    state.search_rss_draft.searching = true
+    state.search_rss_draft.polling_rss = true
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.ActionErr { message: "Search failed" },
+    })
+    assert !state.search_rss_draft.searching
+    assert !state.search_rss_draft.polling_rss
+    assert has_toast(state, "Search failed")
+
+    state.search_rss_draft.searching = true
+    state.search_rss_draft.polling_rss = true
+    send(mut state, bitblood_desktop.state.Msg.OpenSearchRssModal { tab: .Search })
+    assert !state.search_rss_draft.searching
+    assert !state.search_rss_draft.polling_rss
+
+    state.settings_draft = bitblood_desktop.state.SettingsDraft.from_settings(bitblood_desktop.models.SessionSettings { download_dir: "/old" })
+    assert !state.settings_draft.dirty
+    let dir_change = replace_change(mut state.settings_draft.download_dir, "/edited")
+    send(mut state, bitblood_desktop.state.Msg.FieldChanged {
+        id: .SetDlDir,
+        change: dir_change,
+    })
+    assert state.settings_draft.dirty
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.SessionLoaded {
+            settings: bitblood_desktop.models.SessionSettings { download_dir: "/remote" },
+        },
+    })
+    assert state.session.download_dir == "/remote"
+    assert state.settings_draft.download_dir.value == "/edited"
+    assert state.settings_draft.dirty
+    send(mut state, bitblood_desktop.state.Msg.SubmitSettings)
+    assert !state.settings_draft.dirty
+
+    // Day bit toggles only accept 7 bits.
+    state.settings_draft.alt_speed_time_day = 127
+    send(mut state, bitblood_desktop.state.Msg.ToggleSettingDayBit { bit: 7 })
+    assert state.settings_draft.alt_speed_time_day == 127
+}
+
+test "SubmitConnection resets server state and drops stale epoch events" {
+    let state = fresh_state()
+    state.torrents = [bitblood_desktop.models.TorrentSummary { id: 1, name: "Old" }]
+    state.selected_ids = [1]
+    state.inspected_id = .Some(1)
+    state.inspected_detail = .Some(bitblood_desktop.models.TorrentDetail {})
+    state.known_finished_ids = [1]
+    state.initialized_finished_tracking = true
+    state.indexers = [bitblood_desktop.models.IndexerEntry { id: "idx-1" }]
+    state.rss = bitblood_desktop.models.RssStateSnapshot {
+        feeds: [bitblood_desktop.models.RssFeedEntry { id: "feed-1" }],
+    }
+    state.search_results = [bitblood_desktop.models.SearchResultItem { title: "Old" }]
+    state.search_rss_draft.searching = true
+    state.search_rss_draft.polling_rss = true
+
+    send(mut state, bitblood_desktop.state.Msg.SubmitConnection)
+    assert state.conn_epoch == 1
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+    assert state.connection == bitblood_desktop.models.ConnectionState.Connecting
+    assert state.torrents.len() == 0
+    assert state.selected_ids.len() == 0
+    assert state.inspected_id.is_none()
+    assert state.inspected_detail.is_none()
+    assert state.known_finished_ids.len() == 0
+    assert !state.initialized_finished_tracking
+    assert state.indexers.len() == 0
+    assert state.rss.feeds.len() == 0
+    assert state.search_results.len() == 0
+    assert !state.search_rss_draft.searching
+    assert !state.search_rss_draft.polling_rss
+    let cmds = bitblood_desktop.state.take_commands(mut state)
+    assert cmds.len() == 1
+    match cmds[0].clone() {
+        .Configure { profile: _, conn_epoch } => assert conn_epoch == 1,
+        _ => assert false,
+    }
+    assert bitblood_desktop.state.take_effects(mut state).len() == 1
+
+    // Events stamped with the previous epoch are ignored.
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                torrents: [bitblood_desktop.models.TorrentSummary { id: 9, name: "Stale" }],
+                used_sse: true,
+            },
+            conn_epoch: 0,
+        },
+    })
+    assert state.torrents.len() == 0
+    assert state.connection == bitblood_desktop.models.ConnectionState.Connecting
+
+    // Events stamped with the new epoch apply normally.
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                torrents: [bitblood_desktop.models.TorrentSummary { id: 10, name: "Fresh" }],
+                used_sse: true,
+            },
+            conn_epoch: 1,
+        },
+    })
+    assert state.torrents.len() == 1
+    assert state.torrents[0].id == 10
+    assert state.connection == bitblood_desktop.models.ConnectionState.Live
+}
+
+test "TorrentCreated only closes CreateTorrent modal and completion predicates handle percent" {
+    let state = fresh_state()
+    state.modal = .SearchRss
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.TorrentCreated {
+            resp: bitblood_desktop.models.CreateTorrentResponse {
+                output_path: "/tmp/out.torrent",
+                info_hash: "abc",
+            },
+        },
+    })
+    assert state.modal == bitblood_desktop.state.ModalKind.SearchRss
+    state.modal = .CreateTorrent
+    send(mut state, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.TorrentCreated {
+            resp: bitblood_desktop.models.CreateTorrentResponse {
+                output_path: "/tmp/out.torrent",
+                info_hash: "abc",
+            },
+        },
+    })
+    assert state.modal == bitblood_desktop.state.ModalKind.Closed
+
+    let track = fresh_state()
+    send(mut track, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                torrents: [bitblood_desktop.models.TorrentSummary {
+                    id: 1,
+                    name: "Almost",
+                    percent_done: 0.5,
+                    left_until_done: 100,
+                }],
+                used_sse: true,
+            },
+        },
+    })
+    let _ = bitblood_desktop.state.take_effects(mut track)
+    send(mut track, bitblood_desktop.state.Msg.WorkerEventMsg {
+        event: bitblood_desktop.models.WorkerEvent.Snapshot {
+            snap: bitblood_desktop.models.DaemonSnapshot {
+                torrents: [bitblood_desktop.models.TorrentSummary {
+                    id: 1,
+                    name: "Almost",
+                    percent_done: 1.0,
+                    left_until_done: 0,
+                    is_finished: false,
+                }],
+                used_sse: true,
+            },
+        },
+    })
+    let effects = bitblood_desktop.state.take_effects(mut track)
+    let saw_notify = false
+    for effect in effects {
+        if effect is .Notify { .. } { saw_notify = true }
+    }
+    assert saw_notify
+}
+
+test "sorting guards NaN and compares names case-insensitively" {
+    let state = fresh_state()
+    state.sort_by = .Name
+    state.sort_asc = true
+    state.torrents = [
+        bitblood_desktop.models.TorrentSummary { id: 1, name: "beta" },
+        bitblood_desktop.models.TorrentSummary { id: 2, name: "Alpha" },
+        bitblood_desktop.models.TorrentSummary { id: 3, name: "gamma" },
+    ]
+    let names = bitblood_desktop.state.filtered_torrents(state)
+    assert names[0].id == 2
+    assert names[1].id == 1
+    assert names[2].id == 3
+
+    state.sort_by = .Progress
+    state.sort_asc = true
+    state.torrents = [
+        bitblood_desktop.models.TorrentSummary { id: 1, name: "NaN", percent_done: std.f64.NAN },
+        bitblood_desktop.models.TorrentSummary { id: 2, name: "Half", percent_done: 0.5 },
+    ]
+    let progress = bitblood_desktop.state.filtered_torrents(state)
+    assert progress.len() == 2
+    assert progress[0].id == 1
+}

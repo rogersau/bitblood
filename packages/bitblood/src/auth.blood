@@ -112,7 +112,7 @@ pub fn AuthResult.allows(res: AuthResult, action: AuthAction) -> bool {
 }
 
 /// Stored metadata + SHA-256 hash of a user's API key (plaintext key is never stored).
-@derive(Eq, Show)
+@derive(Eq)
 pub struct ApiKeyRecord {
     pub id: str = "",
     pub name: str = "",
@@ -121,8 +121,15 @@ pub struct ApiKeyRecord {
     pub created_at: i64 = 0,
 }
 
+impl std.Show for ApiKeyRecord {
+    fn show(x: ApiKeyRecord, mut s: str) {
+        let kh = if x.key_hash.is_empty() { "" } else { "<redacted>" }
+        s.push("ApiKeyRecord { id: ${std.json.encode(x.id)}, name: ${std.json.encode(x.name)}, key_prefix: ${std.json.encode(x.key_prefix)}, key_hash: ${std.json.encode(kh)}, created_at: ${x.created_at} }")
+    }
+}
+
 /// Persistent user account record stored in `<config_dir>/users.json`.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct UserAccount {
     pub username: str = "",
     pub password_hash: str = "",
@@ -130,6 +137,13 @@ pub struct UserAccount {
     pub api_keys: Vec<ApiKeyRecord> = [],
     pub allowed_root: str = "",
     pub enabled: bool = true,
+}
+
+impl std.Show for UserAccount {
+    fn show(x: UserAccount, mut s: str) {
+        let ph = if x.password_hash.is_empty() { "" } else { "<redacted>" }
+        s.push("UserAccount { username: ${std.json.encode(x.username)}, password_hash: ${std.json.encode(ph)}, role: ${x.role}, api_keys: ${x.api_keys}, allowed_root: ${std.json.encode(x.allowed_root)}, enabled: ${x.enabled} }")
+    }
 }
 
 /// Persistent multi-user authentication & RBAC store (`<config_dir>/users.json`).
@@ -605,6 +619,35 @@ pub fn parse_auth_store_json(raw: str) -> AuthStore fails { AuthError } {
     store
 }
 
+/// Strict loader for `<config_dir>/users.json`: returns an empty store ONLY on `IoKind.NotFound`
+/// (or empty `config_dir`), failing closed on I/O errors, invalid UTF-8, or corrupt JSON.
+pub fn load_auth_store_strict(config_dir: str) -> AuthStore needs { std.sys.Fs } fails { AuthError } {
+    if config_dir.is_empty() {
+        return AuthStore.default()
+    }
+    let path = std.path.join(config_dir, "users.json")
+    let raw_bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail AuthError.Io { err: err }
+            }
+        }
+    }
+    let .Some(raw_bytes) = raw_bytes_opt else {
+        return AuthStore.default()
+    }
+    let raw = try {
+        std.text.from_utf8_slice(raw_bytes)?
+    } catch {
+        err => fail AuthError.Json { msg: "invalid UTF-8 in users.json: ${err}" },
+    }
+    parse_auth_store_json(raw)?
+}
+
 pub fn load_auth_store(config_dir: str) -> AuthStore needs { std.sys.Fs } {
     if config_dir.is_empty() {
         return AuthStore.default()
@@ -644,7 +687,7 @@ priv fn AuthStore.find_user_index(store: AuthStore, username: str) -> Option<u64
     let want = std.bytes.of_str(username)
     let found: Option<u64> = .None
     for i in 0..store.users.len() {
-        if std.crypto.ct_eq(std.bytes.of_str(store.users[i].username), want) {
+        if std.crypto.ct_eq(want, std.bytes.of_str(store.users[i].username)) {
             found = .Some(i)
         }
     }
@@ -659,7 +702,7 @@ priv fn authenticate_basic_b64(store: AuthStore, b64: str) -> AuthResult {
             std.enc.Base64Mode.Lenient,
         )?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(decoded) = decoded_opt else {
         return AuthResult.Unauthenticated { reason: "malformed basic credentials" }
@@ -667,7 +710,7 @@ priv fn authenticate_basic_b64(store: AuthStore, b64: str) -> AuthResult {
     let creds_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(decoded)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(creds) = creds_opt else {
         return AuthResult.Unauthenticated { reason: "malformed basic credentials" }
@@ -681,6 +724,8 @@ priv fn authenticate_basic_b64(store: AuthStore, b64: str) -> AuthResult {
     let pass = std.text.from_utf8_lossy(creds_bytes[(ci + 1)..creds_bytes.len()])
 
     let .Some(idx) = store.find_user_index(user) else {
+        // Equalize work for unknown usernames so timing does not leak account existence.
+        let _ = hash_password_with_salt(pass, "00000000000000000000000000000000")
         return AuthResult.Unauthenticated { reason: "invalid credentials" }
     }
     let acct = store.users[idx]

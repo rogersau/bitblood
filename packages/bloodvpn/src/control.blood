@@ -7,15 +7,17 @@ namespace bloodvpn.control
 //   GET /v1/portforwarded           -> {"port": N}
 //   GET /v1/status                  -> full JSON status snapshot
 //   GET /metrics                    -> Prometheus OpenMetrics text 0.0.4
-//   GET /                           -> Zero-CDN dark/light live Status Dashboard HTML
+//   GET /                           -> Zero-CDN dark/light live Status Dashboard HTML (XSS-safe DOM APIs)
 
-const ROUTE_DASHBOARD: u32 = 1u32
-const ROUTE_HEALTH: u32 = 2u32
-const ROUTE_PUBLIC_IP: u32 = 3u32
-const ROUTE_OVPN_PORT_FORWARDED: u32 = 4u32
-const ROUTE_STATUS: u32 = 5u32
-const ROUTE_METRICS: u32 = 6u32
-const ROUTE_PORT_FORWARDED: u32 = 7u32
+priv const ROUTE_DASHBOARD: u32 = 1u32
+priv const ROUTE_HEALTH: u32 = 2u32
+priv const ROUTE_PUBLIC_IP: u32 = 3u32
+priv const ROUTE_OVPN_PORT_FORWARDED: u32 = 4u32
+priv const ROUTE_STATUS: u32 = 5u32
+priv const ROUTE_METRICS: u32 = 6u32
+priv const ROUTE_PORT_FORWARDED: u32 = 7u32
+
+pub const CONTROL_CSP: str = "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 
 pub layer ControlApp(
     state: std.sync.Shared<std.sync.Mutex<bloodvpn.config.VpnRuntimeState>>,
@@ -78,12 +80,18 @@ priv fn json_resp(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone())
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Cache-Control", "no-store")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", CONTROL_CSP)
 }
 
 priv fn text_resp(status: u16, ct: str, body: str) -> http.Response {
     http.Response.text(status, body.clone())
         .with_header("Content-Type", ct)
         .with_header("Cache-Control", "no-store")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", CONTROL_CSP)
 }
 
 pub fn render_status_json(st: bloodvpn.config.VpnRuntimeState, now_s: i64) -> str {
@@ -164,4 +172,4 @@ pub fn render_metrics(st: bloodvpn.config.VpnRuntimeState, now_s: i64) -> str {
     out
 }
 
-const DASHBOARD_HTML: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>BloodVPN Status</title><style>:root{color-scheme:dark light;--bg:#0b0f17;--card:#111827;--bd:#222d40;--fg:#f1f5f9;--mu:#8b9bb4;--ok:#34d399;--err:#f43f5e}@media(prefers-color-scheme:light){:root{--bg:#f8fafc;--card:#fff;--bd:#e2e8f0;--fg:#0f172a;--mu:#64748b;--ok:#059669;--err:#e11d48}}*{box-sizing:border-box}body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}.wrap{max-width:780px;margin:0 auto}h1{font-size:20px;margin:0 0 16px;display:flex;align-items:center;gap:10px}.pill{font-size:12px;padding:3px 10px;border-radius:999px;font-weight:700}.ok{background:rgba(52,211,153,.15);color:var(--ok)}.bad{background:rgba(244,63,94,.15);color:var(--err)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px}.k{font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}.v{font-family:ui-monospace,monospace;font-size:16px;font-weight:700;margin-top:4px;word-break:break-all}.s{font-size:12px;color:var(--mu);margin-top:4px}</style></head><body><div class=\"wrap\"><h1>BloodVPN <span id=\"badge\" class=\"pill\">loading</span></h1><div class=\"grid\" id=\"g\"></div></div><script>const fmt=b=>b>1e9?(b/1e9).toFixed(2)+' GB':b>1e6?(b/1e6).toFixed(2)+' MB':b>1e3?(b/1e3).toFixed(1)+' KB':b+' B';async function poll(){try{const r=await fetch('/v1/status');const d=await r.json();const up=d.tunnel_up||d.proxy_only;const b=document.getElementById('badge');b.textContent=d.proxy_only?'PROXY-ONLY':(d.tunnel_up?'TUNNEL UP':'DOWN');b.className='pill '+(up?'ok':'bad');const cards=[['Public IP',d.public_ip||'-','Endpoint: '+(d.endpoint||'-')],['Tunnel / Kill-Switch',d.interface+' ('+(d.tunnel_ip||'-')+')','Kill-Switch: '+(d.firewall_active?'ACTIVE':'OFF')],['Forwarded Port',d.forwarded_port||'None','Sync: '+(d.port_sync_ok?'OK':(d.port_sync_error||'-'))],['SOCKS5 Proxy',d.socks5.enabled?':'+d.socks5.port:'OFF',d.socks5.active+' active / '+d.socks5.total+' total'],['HTTP/CONNECT Proxy',d.http_proxy.enabled?':'+d.http_proxy.port:'OFF',d.http_proxy.active+' active / '+d.http_proxy.total+' total'],['WireGuard Traffic',fmt(d.wg_rx_bytes)+' RX',fmt(d.wg_tx_bytes)+' TX · HS '+(d.handshake_age_seconds>=0?d.handshake_age_seconds+'s':'-')]];document.getElementById('g').innerHTML=cards.map(c=>'<div class=\"card\"><div class=\"k\">'+c[0]+'</div><div class=\"v\">'+c[1]+'</div><div class=\"s\">'+c[2]+'</div></div>').join('');}catch(e){}}poll();setInterval(poll,3000);</script></body></html>"
+pub const DASHBOARD_HTML: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>BloodVPN Status</title><style>:root{color-scheme:dark light;--bg:#0b0f17;--card:#111827;--bd:#222d40;--fg:#f1f5f9;--mu:#8b9bb4;--ok:#34d399;--err:#f43f5e}@media(prefers-color-scheme:light){:root{--bg:#f8fafc;--card:#fff;--bd:#e2e8f0;--fg:#0f172a;--mu:#64748b;--ok:#059669;--err:#e11d48}}*{box-sizing:border-box}body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}.wrap{max-width:780px;margin:0 auto}h1{font-size:20px;margin:0 0 16px;display:flex;align-items:center;gap:10px}.pill{font-size:12px;padding:3px 10px;border-radius:999px;font-weight:700}.ok{background:rgba(52,211,153,.15);color:var(--ok)}.bad{background:rgba(244,63,94,.15);color:var(--err)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px}.k{font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}.v{font-family:ui-monospace,monospace;font-size:16px;font-weight:700;margin-top:4px;word-break:break-all}.s{font-size:12px;color:var(--mu);margin-top:4px}</style></head><body><div class=\"wrap\"><h1>BloodVPN <span id=\"badge\" class=\"pill\">loading</span></h1><div class=\"grid\" id=\"g\"></div></div><script>const fmt=b=>b>1e9?(b/1e9).toFixed(2)+' GB':b>1e6?(b/1e6).toFixed(2)+' MB':b>1e3?(b/1e3).toFixed(1)+' KB':b+' B';function mkCard(k,v,s){const c=document.createElement('div');c.className='card';const ek=document.createElement('div');ek.className='k';ek.textContent=String(k);const ev=document.createElement('div');ev.className='v';ev.textContent=String(v);const es=document.createElement('div');es.className='s';es.textContent=String(s);c.append(ek,ev,es);return c;}async function poll(){try{const r=await fetch('/v1/status');const d=await r.json();const up=d.tunnel_up||d.proxy_only;const b=document.getElementById('badge');b.textContent=d.proxy_only?'PROXY-ONLY':(d.tunnel_up?'TUNNEL UP':'DOWN');b.className='pill '+(up?'ok':'bad');const cards=[['Public IP',d.public_ip||'-','Endpoint: '+(d.endpoint||'-')],['Tunnel / Kill-Switch',d.interface+' ('+(d.tunnel_ip||'-')+')','Kill-Switch: '+(d.firewall_active?'ACTIVE':'OFF')],['Forwarded Port',d.forwarded_port||'None','Sync: '+(d.port_sync_ok?'OK':(d.port_sync_error||'-'))],['SOCKS5 Proxy',d.socks5.enabled?':'+d.socks5.port:'OFF',d.socks5.active+' active / '+d.socks5.total+' total'],['HTTP/CONNECT Proxy',d.http_proxy.enabled?':'+d.http_proxy.port:'OFF',d.http_proxy.active+' active / '+d.http_proxy.total+' total'],['WireGuard Traffic',fmt(d.wg_rx_bytes)+' RX',fmt(d.wg_tx_bytes)+' TX · HS '+(d.handshake_age_seconds>=0?d.handshake_age_seconds+'s':'-')]];const g=document.getElementById('g');g.replaceChildren(...cards.map(c=>mkCard(c[0],c[1],c[2])));}catch(e){}}poll();setInterval(poll,3000);</script></body></html>"

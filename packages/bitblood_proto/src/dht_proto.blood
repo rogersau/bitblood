@@ -7,6 +7,8 @@ pub const NODE_STALE_MS: u64 = 900000u64 // 15 minutes (BEP 5 questionable thres
 pub const COMPACT_NODE_V4_LEN: u64 = 26
 pub const COMPACT_NODE_V6_LEN: u64 = 38 // BEP 32: 20B node ID + 16B IPv6 + 2B port
 pub const COMPACT_PEER_V6_LEN: u64 = 18 // BEP 32: 16B IPv6 + 2B port
+pub const MAX_DHT_VALUES: u64 = 64      // Cap decoded peers per KRPC get_peers response
+pub const MAX_DHT_NODES: u64 = 64       // Cap decoded nodes/nodes6 per KRPC response
 pub const WANT_V4: str = "n4"
 pub const WANT_V6: str = "n6"
 pub const SNAPSHOT_VERSION: i64 = 1
@@ -258,8 +260,8 @@ pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u
     // Update existing node and move it to the tail (LRU refresh).
     for i in 0..b.len() {
         if b[i].id == node.id {
-            let _ = try b.remove(i)
-            let _ = try m.remove(i)
+            b = remove_idx(b, i)
+            m = remove_idx(m, i)
             b.push(node)
             m.push(fresh_meta)
             rt.buckets[idx] = move b
@@ -326,8 +328,8 @@ pub fn RoutingTable.insert_at(mut rt: RoutingTable, node: CompactNode, now_ms: u
     }
 
     if evict_idx is .Some(ei) {
-        let _ = try b.remove(ei)
-        let _ = try m.remove(ei)
+        b = remove_idx(b, ei)
+        m = remove_idx(m, ei)
         b.push(node)
         m.push(fresh_meta)
         rt.buckets[idx] = move b
@@ -352,8 +354,8 @@ pub fn RoutingTable.mark_seen(mut rt: RoutingTable, id: [u8; 20], now_ms: u64) -
     for i in 0..b.len() {
         if b[i].id == id {
             let node = b[i]
-            let _ = try b.remove(i)
-            let _ = try m.remove(i)
+            b = remove_idx(b, i)
+            m = remove_idx(m, i)
             b.push(node)
             m.push(NodeMeta { last_seen_ms: now_ms, failed_count: 0u32 })
             rt.buckets[idx] = move b
@@ -412,8 +414,8 @@ pub fn RoutingTable.remove(mut rt: RoutingTable, id: [u8; 20]) -> bool {
     let m = rt.bucket_meta[idx].clone()
     for i in 0..b.len() {
         if b[i].id == id {
-            let _ = try b.remove(i)
-            let _ = try m.remove(i)
+            b = remove_idx(b, i)
+            m = remove_idx(m, i)
             rt.buckets[idx] = move b
             rt.bucket_meta[idx] = move m
             return true
@@ -550,8 +552,8 @@ pub fn RoutingTable6.insert_at(mut rt: RoutingTable6, node: CompactNode6, now_ms
 
     for i in 0..b.len() {
         if b[i].id == node.id {
-            let _ = try b.remove(i)
-            let _ = try m.remove(i)
+            b = remove_idx(b, i)
+            m = remove_idx(m, i)
             b.push(node)
             m.push(fresh_meta)
             rt.buckets[idx] = move b
@@ -614,8 +616,8 @@ pub fn RoutingTable6.insert_at(mut rt: RoutingTable6, node: CompactNode6, now_ms
     }
 
     if evict_idx is .Some(ei) {
-        let _ = try b.remove(ei)
-        let _ = try m.remove(ei)
+        b = remove_idx(b, ei)
+        m = remove_idx(m, ei)
         b.push(node)
         m.push(fresh_meta)
         rt.buckets[idx] = move b
@@ -954,6 +956,52 @@ pub fn encode_nodes6_reply(
     encode_krpc_response(tx_id, bitblood_proto.bencode.Value.from_dict(move entries))
 }
 
+/// Address family selection for BEP 32 KRPC node replies (replaces paired bool flags).
+@derive(Copy, Eq, Show)
+pub enum AddressFamilies {
+    V4Only,
+    V6Only,
+    DualStack,
+}
+
+/// Encode a BEP 32 KRPC reply carrying IPv4 `nodes` and/or IPv6 `nodes6` selected by `families`.
+pub fn encode_nodes_reply_families(
+    tx_id: [u8],
+    self_id: [u8; 20],
+    families: AddressFamilies,
+    nodes: [CompactNode],
+    nodes6: [CompactNode6],
+    token: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let entries: Vec<bitblood_proto.bencode.DictEntry> = [
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("id"),
+            value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()),
+        },
+    ]
+    let inc4 = families == AddressFamilies.V4Only || families == AddressFamilies.DualStack
+    let inc6 = families == AddressFamilies.V6Only || families == AddressFamilies.DualStack
+    if inc4 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes(nodes)),
+        })
+    }
+    if inc6 {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("nodes6"),
+            value: bitblood_proto.bencode.Value.from_bytes(encode_compact_nodes6(nodes6)),
+        })
+    }
+    if token is .Some(tok) {
+        entries.push(bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("token"),
+            value: bitblood_proto.bencode.Value.from_bytes(tok.clone()),
+        })
+    }
+    encode_krpc_response(tx_id, bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
 /// Encode a BEP 32 dual-stack KRPC reply carrying IPv4 `nodes` and/or IPv6 `nodes6`.
 pub fn encode_nodes_reply_dual(
     tx_id: [u8],
@@ -1106,12 +1154,12 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
         }
         let sender = to_array20(r.dict_get_bytes("id") ?? [])?
         let nodes = if r.dict_get_bytes("nodes") is .Some(nb) {
-            decode_compact_nodes(nb)
+            decode_compact_nodes_capped(nb, MAX_DHT_NODES)
         } else {
             []
         }
         let nodes6 = if r.dict_get_bytes("nodes6") is .Some(nb6) {
-            decode_compact_nodes6(nb6)
+            decode_compact_nodes6_capped(nb6, MAX_DHT_NODES)
         } else {
             []
         }
@@ -1120,21 +1168,44 @@ pub fn decode_packet(raw: [u8]) -> DhtPacket fails { DhtError } {
         if r.dict_get("values") is .Some(vals) {
             if vals.as_list_view() is .Some(items) {
                 for i in 0..items.len() {
+                    if peers.len() + peers6.len() >= MAX_DHT_VALUES {
+                        break
+                    }
                     if items[i].as_bytes_view() is .Some(bs) {
+                        let rem_cap = MAX_DHT_VALUES - (peers.len() + peers6.len())
                         if bs.len() == 6 {
-                            let dec = bitblood_proto.wire.decode_compact_peers_v4(bs)
-                            for j in 0..dec.len() {
-                                peers.push(dec[j])
+                            let port = (bs[4].to_u16() << 8u16) | bs[5].to_u16()
+                            if port > 0u16 {
+                                peers.push(bitblood_proto.wire.PeerAddr {
+                                    ip: [bs[0], bs[1], bs[2], bs[3]],
+                                    port: port,
+                                })
                             }
                         } else if bs.len() == COMPACT_PEER_V6_LEN {
-                            let dec6 = decode_compact_peers_v6(bs)
-                            for j in 0..dec6.len() {
-                                peers6.push(dec6[j])
+                            let port = (bs[16].to_u16() << 8u16) | bs[17].to_u16()
+                            if port > 0u16 {
+                                let ip: [u8; 16] = [0u8; 16]
+                                for k in 0..16 {
+                                    ip[k] = bs[k]
+                                }
+                                peers6.push(bitblood_proto.wire.PeerAddr6 { ip: ip, port: port })
                             }
                         } else if bs.len() > 6 && (bs.len() % 6 == 0) {
-                            let dec = bitblood_proto.wire.decode_compact_peers_v4(bs)
-                            for j in 0..dec.len() {
-                                peers.push(dec[j])
+                            let cnt = bs.len() / 6
+                            let added: u64 = 0
+                            for j in 0..cnt {
+                                if added >= rem_cap {
+                                    break
+                                }
+                                let off = j * 6
+                                let port = (bs[off + 4].to_u16() << 8u16) | bs[off + 5].to_u16()
+                                if port > 0u16 {
+                                    peers.push(bitblood_proto.wire.PeerAddr {
+                                        ip: [bs[off], bs[off + 1], bs[off + 2], bs[off + 3]],
+                                        port: port,
+                                    })
+                                    added += 1
+                                }
                             }
                         }
                     }
@@ -1214,6 +1285,73 @@ priv fn encode_krpc_response(tx_id: [u8], move resp: bitblood_proto.bencode.Valu
         },
     ]
     bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict(move entries))
+}
+
+priv fn remove_idx<T: Copy>(src: [T], idx: u64) -> Vec<T> {
+    let n = src.len()
+    if idx >= n {
+        return src.to_vec()
+    }
+    let out: Vec<T> = Vec.with_capacity(n - 1)
+    for k in 0..n {
+        if k != idx {
+            out.push(src[k])
+        }
+    }
+    out
+}
+
+priv fn decode_compact_nodes_capped(raw: [u8], limit: u64) -> Vec<CompactNode> {
+    let count = raw.len() / COMPACT_NODE_V4_LEN
+    let out: Vec<CompactNode> = Vec.with_capacity(std.num.min(count, limit))
+    for i in 0..count {
+        if out.len() >= limit {
+            break
+        }
+        let off = i * COMPACT_NODE_V4_LEN
+        let port = (raw[off + 24].to_u16() << 8u16) | raw[off + 25].to_u16()
+        if port > 0u16 {
+            let id: [u8; 20] = [0u8; 20]
+            for j in 0..20 {
+                id[j] = raw[off + j]
+            }
+            out.push(CompactNode {
+                id: id,
+                addr: bitblood_proto.wire.PeerAddr {
+                    ip: [raw[off + 20], raw[off + 21], raw[off + 22], raw[off + 23]],
+                    port: port,
+                },
+            })
+        }
+    }
+    out
+}
+
+priv fn decode_compact_nodes6_capped(raw: [u8], limit: u64) -> Vec<CompactNode6> {
+    let count = raw.len() / COMPACT_NODE_V6_LEN
+    let out: Vec<CompactNode6> = Vec.with_capacity(std.num.min(count, limit))
+    for i in 0..count {
+        if out.len() >= limit {
+            break
+        }
+        let off = i * COMPACT_NODE_V6_LEN
+        let port = (raw[off + 36].to_u16() << 8u16) | raw[off + 37].to_u16()
+        if port > 0u16 {
+            let id: [u8; 20] = [0u8; 20]
+            for j in 0..20 {
+                id[j] = raw[off + j]
+            }
+            let ip: [u8; 16] = [0u8; 16]
+            for j in 0..16 {
+                ip[j] = raw[off + 20 + j]
+            }
+            out.push(CompactNode6 {
+                id: id,
+                addr: bitblood_proto.wire.PeerAddr6 { ip: ip, port: port },
+            })
+        }
+    }
+    out
 }
 
 priv fn to_array20(b: [u8]) -> [u8; 20] fails { DhtError } {

@@ -18,9 +18,9 @@ pub struct FreeSpace {
     pub total_bytes: u64,
 }
 
-const COPY_CHUNK_BYTES: u64 = 262144
-const DEFAULT_FD_CACHE_CAPACITY: u64 = 32
-const DF_TIMEOUT_NS: u64 = 5000000000
+priv const COPY_CHUNK_BYTES: u64 = 262144
+priv const DEFAULT_FD_CACHE_CAPACITY: u64 = 32
+priv const DF_TIMEOUT_NS: u64 = 5000000000
 
 /// Resolve the on-disk path for `file_index` inside `base_dir`.
 /// Multi-file torrents live under `<base_dir>/<meta.name>/<rel_path...>`;
@@ -68,6 +68,7 @@ priv linear struct CachedFd {
     path: str,
     base_dir: str,
     meta_name: str,
+    is_multi_file: bool,
     file_index: u64,
     use_part_suffix: bool,
     rel_path: Vec<str>,
@@ -193,6 +194,7 @@ priv fn FdCache.ensure_open(
     let i: u64 = 0
     while i < cache.entries.len() {
         let hit = cache.entries[i].file_index == file_index
+            && cache.entries[i].is_multi_file == meta.is_multi_file
             && cache.entries[i].use_part_suffix == use_part_suffix
             && cache.entries[i].base_dir == base_dir
             && cache.entries[i].meta_name == meta.name
@@ -233,6 +235,7 @@ priv fn FdCache.ensure_open(
         path: full_path,
         base_dir: base_dir.clone(),
         meta_name: meta.name.clone(),
+        is_multi_file: meta.is_multi_file,
         file_index: file_index,
         use_part_suffix: use_part_suffix,
         rel_path: move rel_copy,
@@ -268,6 +271,61 @@ priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
     }
 }
 
+/// Overflow-checked piece + block bounds validation.
+/// Guarantees `piece < meta.piece_count()`, `offset + data_len <= meta.piece_size(piece)`,
+/// and `global_start + data_len <= effective_data_span(meta)`.
+/// Returns the validated `global_start` byte offset.
+priv fn validate_piece_block_bounds(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece: u32,
+    offset: u32,
+    data_len: u64,
+) -> u64 fails { StorageError } {
+    let pidx = piece.to_u64()
+    let off = offset.to_u64()
+    let pcount = meta.piece_count()
+    let total_span = effective_data_span(meta)
+    if meta.piece_length == 0 || pidx >= pcount {
+        fail StorageError.OutOfBounds {
+            offset: off,
+            length: data_len,
+            total: total_span,
+        }
+    }
+    let piece_sz = meta.piece_size(pidx)
+    if off > piece_sz || data_len > piece_sz - off {
+        fail StorageError.OutOfBounds {
+            offset: off,
+            length: data_len,
+            total: piece_sz,
+        }
+    }
+    if pidx > std.u64.MAX / meta.piece_length {
+        fail StorageError.OutOfBounds {
+            offset: off,
+            length: data_len,
+            total: total_span,
+        }
+    }
+    let piece_base = pidx * meta.piece_length
+    if off > std.u64.MAX - piece_base {
+        fail StorageError.OutOfBounds {
+            offset: off,
+            length: data_len,
+            total: total_span,
+        }
+    }
+    let global_start = piece_base + off
+    if global_start > total_span || data_len > total_span - global_start {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: data_len,
+            total: total_span,
+        }
+    }
+    global_start
+}
+
 /// Write a block using a bounded `FdCache` to avoid opening/closing FDs on every 16 KiB block.
 pub fn write_block_cached(
     mut cache: FdCache,
@@ -278,16 +336,8 @@ pub fn write_block_cached(
     offset: u32,
     data: [u8],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let data_len = data.len()
-    let total_span = effective_data_span(meta)
-    if global_start + data_len > total_span {
-        fail StorageError.OutOfBounds {
-            offset: global_start,
-            length: data_len,
-            total: total_span,
-        }
-    }
+    let global_start = validate_piece_block_bounds(meta, piece, offset, data_len)?
     let remaining = data_len
     let buf_pos: u64 = 0
     let cur_global = global_start
@@ -360,19 +410,12 @@ pub fn resolve_single_file_for_sendfile(
     offset: u32,
     length: u32,
 ) -> Option<(u64, u64)> needs { std.sys.Fs } fails { StorageError } {
-    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let want_len = length.to_u64()
     if want_len == 0 {
         return .None
     }
+    let global_start = validate_piece_block_bounds(meta, piece, offset, want_len)?
     let global_end = global_start + want_len
-    if global_end > effective_data_span(meta) {
-        fail StorageError.OutOfBounds {
-            offset: global_start,
-            length: want_len,
-            total: effective_data_span(meta),
-        }
-    }
     for i in 0..meta.files.len() {
         let f = meta.files[i]
         let f_end = f.offset + f.length
@@ -399,34 +442,73 @@ pub fn FdCache.sendfile_piece_to(
     hdr: [u8],
     file_off: u64,
     len: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net } fails { bitblood.mse_stream.MseStreamError } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bitblood.mse_stream.MseStreamError } {
     if cache_idx >= cache.entries.len() {
         return false
     }
     stream.send_plaintext_header_and_file(hdr, cache.entries[cache_idx].fd, file_off, len)?
 }
 
-/// Read a block directly into `out` using a bounded `FdCache` (zero intermediate allocations).
-pub fn read_block_cached_into(
+priv fn validate_stream_span_bounds(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece: u32,
+    offset: u32,
+    want_len: u64,
+) -> u64 fails { StorageError } {
+    let pc = meta.piece_count()
+    let pidx = piece.to_u64()
+    if pidx >= pc || meta.piece_length == 0 {
+        fail StorageError.OutOfBounds {
+            offset: pidx,
+            length: want_len,
+            total: pc,
+        }
+    }
+    let off_u64 = offset.to_u64()
+    if off_u64 >= meta.piece_length {
+        fail StorageError.OutOfBounds {
+            offset: off_u64,
+            length: want_len,
+            total: meta.piece_length,
+        }
+    }
+    if pidx > std.u64.MAX / meta.piece_length {
+        fail StorageError.OutOfBounds { offset: pidx, length: want_len, total: meta.total_length }
+    }
+    let base_off = pidx * meta.piece_length
+    if off_u64 > std.u64.MAX - base_off {
+        fail StorageError.OutOfBounds { offset: base_off, length: want_len, total: meta.total_length }
+    }
+    let global_start = base_off + off_u64
+    let max_end = meta.total_length
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        if f.length <= std.u64.MAX - f.offset {
+            let fe = f.offset + f.length
+            if fe > max_end {
+                max_end = fe
+            }
+        }
+    }
+    if global_start > max_end || want_len > max_end - global_start {
+        fail StorageError.OutOfBounds {
+            offset: global_start,
+            length: want_len,
+            total: max_end,
+        }
+    }
+    global_start
+}
+
+priv fn read_span_cached_into(
     mut cache: FdCache,
     meta: bitblood_proto.metainfo.Metainfo,
     base_dir: str,
     use_part_suffix: bool,
-    piece: u32,
-    offset: u32,
-    length: u32,
+    global_start: u64,
+    want_len: u64,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs } fails { StorageError } {
-    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
-    let want_len = length.to_u64()
-    let total_span = effective_data_span(meta)
-    if global_start + want_len > total_span {
-        fail StorageError.OutOfBounds {
-            offset: global_start,
-            length: want_len,
-            total: total_span,
-        }
-    }
     let remaining = want_len
     let cur_global = global_start
 
@@ -490,7 +572,25 @@ pub fn read_block_cached_into(
     }
 }
 
-/// Read a block using a bounded `FdCache`.
+/// Read a single-piece block directly into `out` using a bounded `FdCache` (zero intermediate allocations).
+/// Strictly enforces `piece < piece_count` and `offset + length <= piece_size(piece)` (H1).
+pub fn read_block_cached_into(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+    offset: u32,
+    length: u32,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { StorageError } {
+    let want_len = length.to_u64()
+    let global_start = validate_piece_block_bounds(meta, piece, offset, want_len)?
+    read_span_cached_into(mut cache, meta, base_dir, use_part_suffix, global_start, want_len, mut out)?
+}
+
+/// Read a byte span starting at `(piece, offset)` using a bounded `FdCache` (supports verified
+/// cross-piece HTTP Range streaming while strictly enforcing overflow-safe torrent span bounds).
 pub fn read_block_cached(
     mut cache: FdCache,
     meta: bitblood_proto.metainfo.Metainfo,
@@ -500,12 +600,36 @@ pub fn read_block_cached(
     offset: u32,
     length: u32,
 ) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
-    let out = std.bytes.Bytes.with_capacity(length.to_u64())
-    read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, piece, offset, length, mut out)?
+    let want_len = length.to_u64()
+    let global_start = validate_stream_span_bounds(meta, piece, offset, want_len)?
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    read_span_cached_into(mut cache, meta, base_dir, use_part_suffix, global_start, want_len, mut out)?
     out.into_vec()
 }
 
-/// Verify raw in-memory piece bytes against the torrent's expected V1 SHA-1 or BEP 52 SHA-256 Merkle hash.
+priv fn hybrid_non_padding_piece_len(
+    meta: bitblood_proto.metainfo.Metainfo,
+    piece_index: u64,
+    piece_len: u64,
+) -> Option<u64> {
+    if meta.piece_length == 0 || piece_index > std.u64.MAX / meta.piece_length {
+        return .None
+    }
+    let piece_start = piece_index * meta.piece_length
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        if f.length == 0 || f.is_padding {
+            continue
+        }
+        let f_end = f.offset + f.length
+        if piece_start >= f.offset && piece_start < f_end {
+            return .Some(std.num.min(piece_len, f_end - piece_start))
+        }
+    }
+    .None
+}
+
+/// Verify raw in-memory piece bytes against the torrent's expected V1 SHA-1 and/or BEP 52 SHA-256 Merkle hash.
 pub fn verify_piece_bytes(
     meta: bitblood_proto.metainfo.Metainfo,
     piece_index: u64,
@@ -518,12 +642,37 @@ pub fn verify_piece_bytes(
             }
             bitblood_proto.merkle.verify_piece_data(data, expected_v2, meta.piece_length, file_len)
         }
-        _ => {
+        bitblood_proto.metainfo.TorrentFormat.Hybrid => {
+            if piece_index >= meta.pieces.len() {
+                return false
+            }
+            let actual_v1 = std.crypto.sha1(data)
+            if !std.crypto.ct_eq(actual_v1, meta.pieces[piece_index]) {
+                return false
+            }
+            // Also verify BEP 52 SHA-256 Merkle hash for non-padding Hybrid pieces (fail closed if missing).
+            if hybrid_non_padding_piece_len(meta, piece_index, data.len()) is .Some(real_len) {
+                let .Some((expected_v2, file_len)) = meta.v2_piece_hash(piece_index) else {
+                    return false
+                }
+                if real_len == 0 || real_len > data.len() {
+                    return false
+                }
+                return bitblood_proto.merkle.verify_piece_data(
+                    data[0..real_len],
+                    expected_v2,
+                    meta.piece_length,
+                    file_len,
+                )
+            }
+            true
+        }
+        bitblood_proto.metainfo.TorrentFormat.V1 => {
             if piece_index >= meta.pieces.len() {
                 return false
             }
             let actual = std.crypto.sha1(data)
-            actual == meta.pieces[piece_index]
+            std.crypto.ct_eq(actual, meta.pieces[piece_index])
         }
     }
 }
@@ -543,11 +692,30 @@ pub fn verify_piece_cached(
     if sz == 0 {
         return true
     }
-    let data = try {
-        read_block_cached(mut cache, meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32())?
-    } catch {
-        _ => return false,
+    let data = match try read_block_cached(mut cache, meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32()) {
+        .Ok(d) => move d,
+        .Err(_) => return false,
     }
+    verify_piece_bytes(meta, idx, data)
+}
+
+/// Verify a piece from disk while distinguishing storage I/O failures from cryptographic hash mismatch.
+pub fn verify_piece_cached_strict(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    piece: u32,
+) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let idx = piece.to_u64()
+    if idx >= meta.piece_count() {
+        return false
+    }
+    let sz = meta.piece_size(idx)
+    if sz == 0 {
+        return true
+    }
+    let data = read_block_cached(mut cache, meta, base_dir, use_part_suffix, piece, 0u32, sz.to_u32())?
     verify_piece_bytes(meta, idx, data)
 }
 
@@ -563,11 +731,7 @@ priv fn check_files_presence(
             sizes[i] = meta.files[i].length
             continue
         }
-        let path_opt: Option<str> = try {
-            .Some(validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)?)
-        } catch {
-            _ => .None,
-        }
+        let path_opt: Option<str> = (try validate_and_resolve_path(meta, base_dir, i, use_part_suffix, false)).ok()
         if path_opt is .Some(fp) {
             if (try std.sys.Fs.lstat(fp)).ok() is .Some(st) {
                 if st.kind == std.sys.FileKind.File {
@@ -646,17 +810,178 @@ pub fn verify_all_cached(
             continue
         }
         buf.clear()
-        let ok = try {
-            read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, i.to_u32(), 0u32, sz.to_u32(), mut buf)?
-            true
-        } catch {
-            _ => false,
+        let ok = match try read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, i.to_u32(), 0u32, sz.to_u32(), mut buf) {
+            .Ok(()) => true,
+            .Err(_) => false,
         }
         if ok && verify_piece_bytes(meta, i, buf.view_of()) {
             let _ = bf.set(i)
         }
     }
     bf
+}
+
+priv fn verify_stopped(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+/// Cancellable variant of `verify_all_cached`: returns `.None` if `stop` becomes true mid-scan.
+pub fn verify_all_cached_cancellable(
+    mut cache: FdCache,
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<bitblood_proto.bitfield.Bitfield> needs { std.sys.Fs } {
+    let pc = meta.piece_count()
+    let bf = bitblood_proto.bitfield.Bitfield.new(pc)
+    if pc == 0 {
+        return .Some(move bf)
+    }
+    let (any_exists, file_sizes) = check_files_presence(meta, base_dir, use_part_suffix)
+    if !any_exists {
+        return .Some(move bf)
+    }
+    let buf = std.bytes.Bytes.with_capacity(meta.piece_length)
+    for i in 0..pc {
+        if verify_stopped(stop) {
+            return .None
+        }
+        let sz = meta.piece_size(i)
+        if sz == 0 {
+            let _ = bf.set(i)
+            continue
+        }
+        if !piece_files_present(meta, file_sizes, i, sz) {
+            continue
+        }
+        buf.clear()
+        let ok = match try read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, i.to_u32(), 0u32, sz.to_u32(), mut buf) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        if ok && verify_piece_bytes(meta, i, buf.view_of()) {
+            let _ = bf.set(i)
+        }
+    }
+    .Some(move bf)
+}
+
+/// Cancellable multi-core parallel verification of all torrent pieces.
+/// Checks `stop` between pieces across worker threads and returns `.None` if cancelled on shutdown.
+pub fn verify_all_parallel_cancellable(
+    meta: bitblood_proto.metainfo.Metainfo,
+    base_dir: str,
+    use_part_suffix: bool,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<bitblood_proto.bitfield.Bitfield> needs { std.sys.Fs, std.tasks.Tasks } {
+    if verify_stopped(stop) {
+        return .None
+    }
+    let pc = meta.piece_count()
+    let bf = bitblood_proto.bitfield.Bitfield.new(pc)
+    if pc == 0 {
+        return .Some(move bf)
+    }
+    let (any_exists, file_sizes) = check_files_presence(meta, base_dir, use_part_suffix)
+    if !any_exists {
+        return .Some(move bf)
+    }
+    let workers = std.num.min(std.num.max(std.tasks.Tasks.width(), 1), pc)
+    if workers <= 1 || pc < 8 || meta.total_length < 1048576 {
+        let cache = FdCache.new(DEFAULT_FD_CACHE_CAPACITY)
+        defer FdCache.close(move cache)
+        return verify_all_cached_cancellable(mut cache, meta, base_dir, use_part_suffix, stop)
+    }
+
+    if !meta.is_multi_file && meta.files.len() == 1 && !meta.files[0].is_padding {
+        let mmap_opt: Option<std.ReadMap> = try {
+            let fp = validate_and_resolve_path(meta, base_dir, 0, use_part_suffix, false)?
+            let fd = open_regular_nofollow(fp, false)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let rm = std.sys.Fs.mmap_ro_fd(fd)?
+            try { rm.advise(std.sys.AccessAdvice.Sequential)? } catch { std.os.Errno { .. } => () }
+            .Some(move rm)
+        } catch {
+            _ => .None,
+        }
+        if move mmap_opt is .Some(rm) {
+            let results: Vec<u8> = Vec.filled(pc, 0u8)
+            let chunk_pieces = std.num.max((pc + workers * 2 - 1) / (workers * 2), 1)
+            let data_view = rm.view_of()
+            let data_len = data_view.len()
+            let pl = meta.piece_length
+            std.tasks.par_for_chunks_mut(mut results, chunk_pieces) { chunk_idx, mut slice =>
+                let base_idx = chunk_idx * chunk_pieces
+                for local_i in 0..slice.len() {
+                    if verify_stopped(stop) {
+                        break
+                    }
+                    let pidx = base_idx + local_i
+                    let sz = meta.piece_size(pidx)
+                    if sz == 0 {
+                        slice[local_i] = 1u8
+                    } else {
+                        let start = pidx * pl
+                        let end = start + sz
+                        if end <= data_len && verify_piece_bytes(meta, pidx, data_view[start..end]) {
+                            slice[local_i] = 1u8
+                        }
+                    }
+                }
+            }
+            try { std.ReadMap.close(move rm)? } catch { std.os.Errno { .. } => () }
+            if verify_stopped(stop) {
+                return .None
+            }
+            for i in 0..pc {
+                if results[i] != 0u8 {
+                    let _ = bf.set(i)
+                }
+            }
+            return .Some(move bf)
+        }
+    }
+
+    let results: Vec<u8> = Vec.filled(pc, 0u8)
+    let chunk_pieces = std.num.max((pc + workers - 1) / workers, 1)
+    std.tasks.par_for_chunks_mut(mut results, chunk_pieces) { chunk_idx, mut slice =>
+        let base_idx = chunk_idx * chunk_pieces
+        let cache = FdCache.new(DEFAULT_FD_CACHE_CAPACITY)
+        defer FdCache.close(move cache)
+        let buf = std.bytes.Bytes.with_capacity(meta.piece_length)
+        for local_i in 0..slice.len() {
+            if verify_stopped(stop) {
+                break
+            }
+            let pidx = base_idx + local_i
+            let sz = meta.piece_size(pidx)
+            if sz == 0 {
+                slice[local_i] = 1u8
+                continue
+            }
+            if !piece_files_present(meta, file_sizes, pidx, sz) {
+                continue
+            }
+            buf.clear()
+            let ok = match try read_block_cached_into(mut cache, meta, base_dir, use_part_suffix, pidx.to_u32(), 0u32, sz.to_u32(), mut buf) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            if ok && verify_piece_bytes(meta, pidx, buf.view_of()) {
+                slice[local_i] = 1u8
+            }
+        }
+    }
+    if verify_stopped(stop) {
+        return .None
+    }
+    for i in 0..pc {
+        if results[i] != 0u8 {
+            let _ = bf.set(i)
+        }
+    }
+    .Some(move bf)
 }
 
 /// Multi-core parallel verification of all torrent pieces (uses zero-copy `mmap_ro_fd` for single-file
@@ -774,16 +1099,8 @@ pub fn write_block(
     offset: u32,
     data: [u8],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let data_len = data.len()
-    let total_span = effective_data_span(meta)
-    if global_start + data_len > total_span {
-        fail StorageError.OutOfBounds {
-            offset: global_start,
-            length: data_len,
-            total: total_span,
-        }
-    }
+    let global_start = validate_piece_block_bounds(meta, piece, offset, data_len)?
     let remaining = data_len
     let buf_pos: u64 = 0
     let cur_global = global_start
@@ -848,16 +1165,8 @@ pub fn read_block(
     offset: u32,
     length: u32,
 ) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
-    let global_start = piece.to_u64() * meta.piece_length + offset.to_u64()
     let want_len = length.to_u64()
-    let total_span = effective_data_span(meta)
-    if global_start + want_len > total_span {
-        fail StorageError.OutOfBounds {
-            offset: global_start,
-            length: want_len,
-            total: total_span,
-        }
-    }
+    let global_start = validate_piece_block_bounds(meta, piece, offset, want_len)?
     let out = std.bytes.Bytes.with_capacity(want_len)
     let remaining = want_len
     let cur_global = global_start
@@ -1056,6 +1365,23 @@ pub fn finalize_completed(
         let src = validate_and_resolve_path(meta, incomplete_dir, i, had_part_suffix, false)?
         let dst = validate_and_resolve_path(meta, completed_dir, i, false, true)?
         if src == dst {
+            if meta.files[i].length == 0 {
+                let dst_st_res = try std.sys.Fs.lstat(dst)
+                match dst_st_res {
+                    .Ok(st) => {
+                        if st.kind == std.sys.FileKind.Symlink {
+                            fail StorageError.SymlinkRejected { path: dst }
+                        }
+                    },
+                    .Err(err) => {
+                        if err.kind == std.sys.IoKind.NotFound {
+                            create_empty_file_atomic(dst)?
+                        } else {
+                            fail StorageError.Io { err: err }
+                        }
+                    },
+                }
+            }
             continue
         }
         let src_st_res = try std.sys.Fs.lstat(src)
@@ -1209,6 +1535,30 @@ pub fn cleanup_empty_parent_dirs(
 ) needs { std.sys.Fs } fails { StorageError } {
     validate_base_dir_str(root_dir)?
     let root_norm = std.path.normalize(root_dir)
+    let root_st = try {
+        std.sys.Fs.lstat(root_norm)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                return
+            }
+            fail StorageError.Io { err: err }
+        },
+    }
+    if root_st.kind == std.sys.FileKind.Symlink {
+        fail StorageError.SymlinkRejected { path: root_norm }
+    }
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail StorageError.UnsafePath {
+            path: root_norm,
+            reason: "root_dir is not a directory",
+        }
+    }
+    let root_real = try {
+        std.path.normalize(std.sys.Fs.resolve(root_norm)?)
+    } catch {
+        err => fail StorageError.Io { err: err },
+    }
     let cur = std.path.normalize(start_dir)
 
     while cur != root_norm && is_strictly_under(cur, root_norm) {
@@ -1221,6 +1571,7 @@ pub fn cleanup_empty_parent_dirs(
                 if st.kind != std.sys.FileKind.Dir {
                     break
                 }
+                verify_canonical_under(cur, .Some(root_real.clone()))?
                 true
             }
             .Err(err) => {
@@ -1503,7 +1854,11 @@ priv fn create_empty_file_atomic(dst: str) needs { std.sys.Fs } fails { StorageE
 priv fn sync_parent_dir_best_effort(file_path: str) needs { std.sys.Fs } {
     if parent_dir_opt(file_path) is .Some(dir) {
         if !dir.is_empty() {
-            let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+            try {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
         }
     }
 }

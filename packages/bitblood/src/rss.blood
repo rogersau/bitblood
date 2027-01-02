@@ -15,14 +15,17 @@ pub enum RssError {
     Io { err: std.sys.IoError },
 }
 
+pub const MAX_RSS_INTERVAL_SECS: u64 = 31536000 // 1 year cap (prevents i64 wrap)
+
 pub fn RssError.describe(err: RssError) -> str {
     match err {
-        RssError.InvalidUrl { url, reason } => "invalid RSS URL '${url}': ${reason}",
+        RssError.InvalidUrl { url, reason } => "invalid RSS URL '${bitblood.search.redact_url_secrets(url)}': ${reason}",
         RssError.Http { status, reason } => {
+            let safe = bitblood.search.redact_url_secrets(reason)
             if status > 0u16 {
-                "HTTP ${status}: ${reason}"
+                "HTTP ${status}: ${safe}"
             } else {
-                reason.clone()
+                safe
             }
         }
         RssError.ResponseTooLarge { limit, actual } => "RSS feed response too large (${actual} > ${limit} bytes)",
@@ -128,11 +131,19 @@ pub fn RssConfig.remove_rule(mut cfg: RssConfig, rule_id: str) -> bool {
     false
 }
 
-/// Bounded seen-GUID store with FIFO eviction (`<config_dir>/rss_seen.json`).
+priv fn rss_seen_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x69u8, 0x74u8, 0x42u8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8,
+        0x52u8, 0x73u8, 0x73u8, 0x53u8, 0x65u8, 0x65u8, 0x6Eu8, 0x31u8,
+    ])
+}
+
+/// Bounded seen-GUID store with amortized O(1) FIFO eviction (`<config_dir>/rss_seen.json`).
 pub struct RssSeenStore {
     pub max_entries: u64 = DEFAULT_MAX_SEEN_ENTRIES,
     pub entries: Vec<str> = [],
-    priv index: std.Set<str> = std.Set.new<str>(),
+    priv head: u64 = 0,
+    priv index: std.SecureMap<str, ()> = std.SecureMap.with_key(rss_seen_sip_key()),
 }
 
 pub fn RssSeenStore.new(max_entries: u64) -> RssSeenStore {
@@ -140,16 +151,21 @@ pub fn RssSeenStore.new(max_entries: u64) -> RssSeenStore {
     RssSeenStore {
         max_entries: cap,
         entries: [],
-        index: std.Set.new<str>(),
+        head: 0,
+        index: std.SecureMap.with_key(rss_seen_sip_key()),
     }
 }
 
 pub fn RssSeenStore.len(store: RssSeenStore) -> u64 {
-    store.entries.len()
+    if store.entries.len() >= store.head {
+        store.entries.len() - store.head
+    } else {
+        0
+    }
 }
 
 pub fn RssSeenStore.is_empty(store: RssSeenStore) -> bool {
-    store.entries.len() == 0
+    store.len() == 0
 }
 
 pub fn RssSeenStore.contains(store: RssSeenStore, guid: str) -> bool {
@@ -160,22 +176,34 @@ pub fn RssSeenStore.contains(store: RssSeenStore, guid: str) -> bool {
 }
 
 /// Mark `guid` as seen. Returns `true` if newly inserted, `false` if empty or already present.
-/// Evicts the oldest GUIDs in FIFO order when `entries.len()` exceeds `max_entries`.
+/// Evicts the oldest GUIDs in amortized O(1) FIFO order when active entries exceed `max_entries`.
 pub fn RssSeenStore.mark_seen(mut store: RssSeenStore, guid: str) -> bool {
     if guid.is_empty() || store.index.contains_str(guid) {
         return false
     }
     let cap = if store.max_entries > 0 { store.max_entries } else { DEFAULT_MAX_SEEN_ENTRIES }
     store.entries.push(guid.clone())
-    let _ = store.index.insert(guid.clone())
-    if store.entries.len() > cap {
-        let excess = store.entries.len() - cap
-        for i in 0..excess {
+    store.index.insert(guid.clone(), ())
+    let active = store.entries.len() - store.head
+    if active > cap {
+        let excess = active - cap
+        for i in store.head..(store.head + excess) {
             let _ = store.index.remove(store.entries[i])
         }
-        store.entries = store.entries.slice(excess, store.entries.len())
+        store.head += excess
+        // Compact backing buffer only when dead prefix grows >= cap (amortized O(1) per eviction).
+        if store.head >= cap {
+            store.entries = store.entries.slice(store.head, store.entries.len())
+            store.head = 0
+        }
     }
     true
+}
+
+/// Record a previously returned `RssMatch` as seen (for deferred-mark callers that mark seen
+/// only after the torrent is successfully enqueued).
+pub fn mark_rss_match_seen(mut store: RssSeenStore, m: RssMatch) -> bool {
+    store.mark_seen(effective_guid(m.item))
 }
 
 /// Deduplicated match ready to be handed to `engine.add_magnet` / `torrent-add`.
@@ -376,12 +404,19 @@ pub fn save_rss_config(config_dir: str, cfg: RssConfig) needs { std.sys.Fs } fai
         return
     }
     let path = std.path.join(config_dir, "rss.json")
-    write_json_atomic(path, cfg.to_json())?
+    write_secret_json_atomic(path, cfg.to_json())?
 }
 
 pub fn RssSeenStore.to_json(store: RssSeenStore) -> str {
-    let out = std.bytes.Bytes.with_capacity(64 + store.entries.len() * 32)
-    out.push_str("{\"max_entries\":${store.max_entries},\"seen\":${std.json.encode(store.entries)}}\n")
+    let active_entries = if store.head == 0 {
+        store.entries.clone()
+    } else if store.head < store.entries.len() {
+        store.entries.slice(store.head, store.entries.len())
+    } else {
+        []
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + active_entries.len() * 32)
+    out.push_str("{\"max_entries\":${store.max_entries},\"seen\":${std.json.encode(active_entries)}}\n")
     out.to_str() ?? "{\"max_entries\":10000,\"seen\":[]}\n"
 }
 
@@ -647,9 +682,13 @@ pub fn matches_rule(feed_id: str, item: RssItem, rule: RssRule) -> bool {
 
     let title_lower = std.text.ascii_lower_str(item.title)
 
-    // Evaluate must_contain: if non-empty, at least one `|`-separated alternative must match.
-    let inc_alts = split_alternatives(rule.must_contain)
-    if inc_alts.len() > 0 {
+    // Evaluate must_contain: if the pattern string is non-empty, reject blank / separator-only
+    // rules (e.g. `"  "` or `"|||"`) instead of silently matching everything.
+    if !rule.must_contain.is_empty() {
+        let inc_alts = split_alternatives(rule.must_contain)
+        if inc_alts.len() == 0 {
+            return false
+        }
         let matched_inc = for i in 0..inc_alts.len() {
             if match_alternative(title_lower, inc_alts[i], rule.use_glob) {
                 break true
@@ -696,7 +735,7 @@ fails { RssError } {
 
     let opts = http.RequestOptions {
         headers: [
-            ("User-Agent", "BitBlood/0.1.1"),
+            ("User-Agent", "BitBlood/0.1.2"),
             ("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"),
         ],
         timeout: .Some(http.ClientTimeout {
@@ -711,7 +750,21 @@ fails { RssError } {
     let resp = try {
         http.Client.get(url, opts)?
     } catch {
-        err => fail RssError.Http { status: 0u16, reason: err.describe() },
+        err => match err {
+            http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { seen, max }, .. } => {
+                fail RssError.ResponseTooLarge { limit: max, actual: seen }
+            }
+            http.ClientError.Response { status, .. } => {
+                fail RssError.Http {
+                    status: status,
+                    reason: bitblood.search.redact_url_secrets(err.describe()),
+                }
+            }
+            _ => fail RssError.Http {
+                status: 0u16,
+                reason: bitblood.search.redact_url_secrets(err.describe()),
+            },
+        }
     }
 
     if !resp.is_ok() {
@@ -729,6 +782,24 @@ fails { RssError } {
     parse_feed_xml(body)
 }
 
+priv fn is_feed_due(feed: RssFeed, now_unix: i64) -> bool {
+    let raw_interval = if feed.interval_secs > 0 {
+        feed.interval_secs
+    } else {
+        DEFAULT_RSS_INTERVAL_SECS
+    }
+    let interval = std.num.min(raw_interval, MAX_RSS_INTERVAL_SECS)
+    let last = feed.last_fetched_at
+    if last <= 0 {
+        return true
+    }
+    if now_unix < last {
+        return false
+    }
+    // Safe checked subtraction: `now_unix >= last` and `last > 0` implies `now_unix - last` cannot overflow.
+    (now_unix - last).to_u64() >= interval
+}
+
 /// Poll all enabled feeds whose refresh interval has elapsed as of `now_unix`.
 /// Updates each polled feed's `last_fetched_at` and `last_error`, records matched GUIDs
 /// in `seen`, and returns deduplicated `RssMatch` items ready for `engine.add_magnet` / `torrent-add`.
@@ -744,13 +815,7 @@ needs { http.Client } {
         if !cfg.feeds[i].enabled {
             continue
         }
-        let interval = if cfg.feeds[i].interval_secs > 0 {
-            cfg.feeds[i].interval_secs
-        } else {
-            DEFAULT_RSS_INTERVAL_SECS
-        }
-        let last = cfg.feeds[i].last_fetched_at
-        if last > 0 && now_unix - last < interval.to_i64() {
+        if !is_feed_due(cfg.feeds[i], now_unix) {
             continue
         }
 
@@ -762,11 +827,58 @@ needs { http.Client } {
         let fetched = try fetch_feed(feed_url, timeout_ms, MAX_RSS_RESPONSE_BYTES)
         match fetched {
             .Err(err) => {
-                cfg.feeds[i].last_error = err.describe()
+                cfg.feeds[i].last_error = bitblood.search.redact_url_secrets(err.describe())
             }
             .Ok(items) => {
                 cfg.feeds[i].last_error = ""
                 collect_matches(feed_id, feed_name, items, cfg.rules, mut seen, mut matches)
+            }
+        }
+    }
+    matches
+}
+
+/// Same as `poll_due_feeds`, but does NOT mark matched items seen in `seen` yet so callers
+/// (e.g. `daemon.blood`) can mark each match seen via `mark_rss_match_seen` only after the
+/// torrent is successfully added.
+pub fn poll_due_feeds_deferred(
+    mut cfg: RssConfig,
+    seen: RssSeenStore,
+    now_unix: i64,
+    timeout_ms: u64,
+) -> Vec<RssMatch>
+needs { http.Client } {
+    let matches: Vec<RssMatch> = []
+    let batch_seen: std.SecureMap<str, ()> = std.SecureMap.with_key(rss_seen_sip_key())
+    for i in 0..cfg.feeds.len() {
+        if !cfg.feeds[i].enabled {
+            continue
+        }
+        if !is_feed_due(cfg.feeds[i], now_unix) {
+            continue
+        }
+
+        let feed_id = cfg.feeds[i].id.clone()
+        let feed_name = cfg.feeds[i].name.clone()
+        let feed_url = cfg.feeds[i].url.clone()
+        cfg.feeds[i].last_fetched_at = now_unix
+
+        let fetched = try fetch_feed(feed_url, timeout_ms, MAX_RSS_RESPONSE_BYTES)
+        match fetched {
+            .Err(err) => {
+                cfg.feeds[i].last_error = bitblood.search.redact_url_secrets(err.describe())
+            }
+            .Ok(items) => {
+                cfg.feeds[i].last_error = ""
+                collect_matches_without_marking(
+                    feed_id,
+                    feed_name,
+                    items,
+                    cfg.rules,
+                    seen,
+                    mut batch_seen,
+                    mut matches,
+                )
             }
         }
     }
@@ -787,7 +899,7 @@ needs { http.Client } {
     let fetched = try fetch_feed(feed.url, timeout_ms, MAX_RSS_RESPONSE_BYTES)
     match fetched {
         .Err(err) => {
-            feed.last_error = err.describe()
+            feed.last_error = bitblood.search.redact_url_secrets(err.describe())
         }
         .Ok(items) => {
             feed.last_error = ""
@@ -848,25 +960,67 @@ priv fn effective_guid(item: RssItem) -> str {
     item.title.clone()
 }
 
+priv fn collect_matches_without_marking(
+    feed_id: str,
+    feed_name: str,
+    items: Vec<RssItem>,
+    rules: Vec<RssRule>,
+    seen: RssSeenStore,
+    mut batch_seen: std.SecureMap<str, ()>,
+    mut matches: Vec<RssMatch>,
+) {
+    for j in 0..items.len() {
+        let item = items[j]
+        let key = effective_guid(item)
+        if key.is_empty() || item.torrent_url.is_empty() || seen.contains(key) || batch_seen.contains_str(key) {
+            continue
+        }
+        for r_idx in 0..rules.len() {
+            let rule = rules[r_idx]
+            if matches_rule(feed_id, item, rule) {
+                batch_seen.insert(key.clone(), ())
+                matches.push(RssMatch {
+                    feed_id: feed_id.clone(),
+                    feed_name: feed_name.clone(),
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    item: item.clone(),
+                    download_dir: rule.download_dir.clone(),
+                    label: rule.label.clone(),
+                    paused: rule.paused,
+                })
+                break
+            }
+        }
+    }
+}
+
 priv fn validate_feed_url(url: str) fails { RssError } {
     if url.is_empty() {
-        fail RssError.InvalidUrl { url: url.clone(), reason: "URL is empty" }
+        fail RssError.InvalidUrl { url: "", reason: "URL is empty" }
     }
     for i in 0..url.len() {
         let b = url.byte(i)
         if b <= 32u8 || b == 127u8 {
-            fail RssError.InvalidUrl { url: url.clone(), reason: "URL contains whitespace or control characters" }
+            fail RssError.InvalidUrl {
+                url: bitblood.search.redact_url_secrets(url),
+                reason: "URL contains whitespace or control characters",
+            }
         }
     }
-    let rest_start: u64 = if url.starts_with("http://") {
+    let lower = std.text.ascii_lower_str(url)
+    let rest_start: u64 = if lower.starts_with("http://") {
         7
-    } else if url.starts_with("https://") {
+    } else if lower.starts_with("https://") {
         8
     } else {
-        fail RssError.InvalidUrl { url: url.clone(), reason: "URL must start with http:// or https://" }
+        fail RssError.InvalidUrl {
+            url: bitblood.search.redact_url_secrets(url),
+            reason: "URL must start with http:// or https://",
+        }
     }
     if rest_start >= url.len() {
-        fail RssError.InvalidUrl { url: url.clone(), reason: "missing host" }
+        fail RssError.InvalidUrl { url: bitblood.search.redact_url_secrets(url), reason: "missing host" }
     }
     let host_end = url.len()
     for i in rest_start..url.len() {
@@ -877,7 +1031,39 @@ priv fn validate_feed_url(url: str) fails { RssError } {
         }
     }
     if host_end <= rest_start {
-        fail RssError.InvalidUrl { url: url.clone(), reason: "missing host" }
+        fail RssError.InvalidUrl { url: bitblood.search.redact_url_secrets(url), reason: "missing host" }
+    }
+}
+
+priv fn write_secret_json_atomic(path: str, json_text: str) needs { std.sys.Fs } fails { RssError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail RssError.Io { err: err },
+            }
+        }
+    }
+    let tmp = try {
+        std.sys.AtomicFile.create(path, 0o600u32)?
+    } catch {
+        err => fail RssError.Io { err: err },
+    }
+    let write_res = try tmp.write_all(std.bytes.of_str(json_text))
+    if write_res is .Err(e) {
+        std.sys.AtomicFile.abort(move tmp)
+        fail RssError.Io { err: e }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail RssError.Io { err: err },
     }
 }
 
@@ -1073,6 +1259,14 @@ priv fn parse_item_block(block: [u8], is_atom: bool) -> RssItem {
             continue
         }
 
+        // Skip rich-HTML body subtrees (`<description>`, `<content>`, `<summary>`, `<content:encoded>`)
+        // so embedded markup inside item descriptions never pollutes `<title>`, `<link>`, or `<size>`.
+        if local == "description" || local == "summary" || (local == "content" && !full_name.starts_with("media:")) || local == "encoded" {
+            let skip_res = find_closing_block(block, gt + 1, local)
+            pos = skip_res.1
+            continue
+        }
+
         // Container tags like `<torrent>...</torrent>` wrap nested child elements (`<contentLength>`, `<magnetURI>`, etc.):
         // step inside them so the main loop visits their children!
         if local == "torrent" {
@@ -1093,7 +1287,9 @@ priv fn parse_item_block(block: [u8], is_atom: bool) -> RssItem {
                 if !text_val.is_empty() {
                     if item.link.is_empty() { item.link = text_val.clone() }
                     let prio = classify_torrent_url(text_val, "", false)
-                    if prio > url_priority {
+                    // Only treat `<link>` as `torrent_url` when it is an actual magnet or `.torrent` URL,
+                    // never a generic HTML details page link.
+                    if prio >= 3u8 && prio > url_priority {
                         item.torrent_url = text_val
                         url_priority = prio
                     }
@@ -1123,10 +1319,7 @@ priv fn parse_item_block(block: [u8], is_atom: bool) -> RssItem {
         pos = gt + 1
     }
 
-    // Normalize fallbacks so every item has consistent torrent_url, link, and guid.
-    if item.torrent_url.is_empty() && !item.link.is_empty() {
-        item.torrent_url = item.link.clone()
-    }
+    // Normalize fallbacks: do NOT blindly copy a generic HTML details-page `<link>` into `torrent_url`.
     if item.link.is_empty() && !item.torrent_url.is_empty() {
         item.link = item.torrent_url.clone()
     }

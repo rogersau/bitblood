@@ -336,7 +336,19 @@ test "SOCKS5 reply code mapping covers 0x00..0x08 and wire builders validate inp
     assert bitblood.socks5.map_reply_code(0x42u8) == .Some(bitblood.socks5.Socks5Error.UnknownReplyCode { code: 0x42u8 })
 
     assert bitblood.socks5.build_greeting(false) == [0x05u8, 0x01u8, 0x00u8].to_vec()
-    assert bitblood.socks5.build_greeting(true) == [0x05u8, 0x02u8, 0x00u8, 0x02u8].to_vec()
+    // L3: When username/password credentials are configured, never offer AUTH_NONE (0x00) downgrade!
+    assert bitblood.socks5.build_greeting(true) == [0x05u8, 0x01u8, 0x02u8].to_vec()
+    // Verify Show redacts password!
+    let secret_cfg = bitblood.socks5.Socks5Config {
+        enabled: true,
+        host: "127.0.0.1",
+        port: 1080u16,
+        username: "alice",
+        password: "super-secret-password",
+    }
+    let shown = "${secret_cfg}"
+    assert !shown.contains("super-secret-password")
+    assert shown.contains("<redacted>")
 
     let auth = bitblood.socks5.build_userpass_auth("bob", "pw")?
     assert auth == [0x01u8, 3u8, 'b', 'o', 'b', 2u8, 'p', 'w'].to_vec()
@@ -993,5 +1005,83 @@ test "Live MSE/PE dial_mse_initiator falls back to plaintext under Preferred and
             assert reply == std.bytes.of_str("FALLBACK-OK")
         }
     }
+}
+
+test "Live MSE/PE Preferred falls back on fresh socket when peer immediately sends plaintext banner (M1)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+        let ih: [u8; 20] = [0x88u8; 20]
+
+        let conn_count = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move conn_count)
+
+        scope {
+            // Mock legacy peer that IMMEDIATELY writes `\x13BitTorrent protocol` on connection 1
+            // BEFORE checking whether initiator sent MSE PubA (causing dirty-socket desync if reused!),
+            // and on connection 2 reads a clean BT header and replies "FRESH-PLAIN".
+            let srv = fork {
+                let cc = conn_count.share()
+                defer std.sync.Shared.release_atomic(move cc)
+                for idx in 0..2 {
+                    let ready = try { bitblood.tracker.wait_readable(listener, 4000)? } catch { _ => false }
+                    if !ready { break }
+                    let c_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    if move c_opt is .Some(c) {
+                        defer std.sys.Net.close_quiet(move c)
+                        std.sync.Shared.with(cc) { a => a.store(idx + 1, std.sync.Ordering.Relaxed) }
+                        if idx == 0 {
+                            // Immediately send plaintext BitTorrent banner!
+                            let banner = std.bytes.Bytes.with_capacity(20)
+                            banner.push_byte(19u8)
+                            banner.push_str("BitTorrent protocol")
+                            let _ = try std.sys.Net.send(c, banner.view_of())
+                            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+                        } else {
+                            if recv_exact_test(c, 20, 3000) is .Some(hdr) {
+                                if bitblood.mse_stream.starts_with_bt_protocol_header(hdr) {
+                                    let _ = try std.sys.Net.send(c, std.bytes.of_str("FRESH-PLAIN"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            defer { let _ = std.tasks.Task.join(move srv) }
+
+            let stream = bitblood.mse_stream.dial_mse_initiator(
+                addr,
+                ih,
+                bitblood_proto.mse.EncryptionPolicy.Preferred,
+                3000,
+            )?
+            defer bitblood.mse_stream.MseTcpStream.close(move stream)
+            assert !stream.is_encrypted()
+
+            let bt_hdr = std.bytes.Bytes.with_capacity(20)
+            bt_hdr.push_byte(19u8)
+            bt_hdr.push_str("BitTorrent protocol")
+            stream.write_all(bt_hdr.view_of())?
+            let reply = stream.read_exact(11, 3000)?
+            assert reply == std.bytes.of_str("FRESH-PLAIN")
+        }
+
+        // Must have opened a 2nd fresh TCP connection instead of reusing the dirty MSE socket!
+        assert std.sync.Shared.with(conn_count) { a => a.load(std.sync.Ordering.Relaxed) } == 2
+    }
+}
+
+test "netbind.is_interface_up_state rejects down/non-IFF_UP interfaces and allows lo/wg0 unknown+UP" {
+    assert bitblood.netbind.is_interface_up_state(.Some("0x1003\n"), .Some("up\n"))
+    assert bitblood.netbind.is_interface_up_state(.Some("0x9\n"), .Some("unknown\n")) // lo / wg0
+    assert !bitblood.netbind.is_interface_up_state(.Some("0x1002\n"), .Some("down\n")) // !IFF_UP
+    assert !bitblood.netbind.is_interface_up_state(.Some("0x1003\n"), .Some("down\n")) // operstate down
+    assert !bitblood.netbind.is_interface_up_state(.Some("0x1003\n"), .Some("lowerlayerdown\n"))
+    assert !bitblood.netbind.is_interface_up_state(.Some("0x1003\n"), .Some("notpresent\n"))
 }
 

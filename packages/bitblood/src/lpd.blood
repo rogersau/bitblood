@@ -10,6 +10,7 @@ pub const LPD_ANNOUNCE_INTERVAL_MS: u64 = 300000
 pub const LPD_MAX_PACKET_BYTES: u64 = 2048
 /// Maximum datagrams drained in a single `poll` call to stay bounded under multicast floods.
 pub const LPD_MAX_POLL_PACKETS: u64 = 128
+pub const LPD_MAX_TRACKED_HASHES: u64 = 4096
 
 @derive(Eq, Show)
 pub enum LpdError {
@@ -72,11 +73,7 @@ pub fn format_lpd_announce(
         info_hash: info_hash,
         cookie: safe_cookie,
     }
-    try {
-        bitblood_proto.lpd.encode_lpd_announce(msg)?
-    } catch {
-        _ => [],
-    }
+    (try bitblood_proto.lpd.encode_lpd_announce(msg)).ok() ?? []
 }
 
 /// Parse a BEP 14 `BT-SEARCH * HTTP/1.1` datagram (delegating to `bitblood_proto.lpd.decode_lpd_announce`).
@@ -105,7 +102,8 @@ pub linear struct LpdService {
     pub target_addr: std.sys.SocketAddr,
     pub host_header: str,
     pub cookie: str,
-    pub last_announced_ms: Map<str, u64>,
+    pub last_announced_ms: std.SecureMap<str, u64>,
+    pub allow_loopback: bool,
 }
 
 /// Bind the standard BEP 14 multicast LPD service on `0.0.0.0:6771`, joining `239.192.152.143`.
@@ -121,6 +119,8 @@ pub fn LpdService.bind_custom(
     target_addr: std.sys.SocketAddr,
     join_multicast: bool,
 ) -> LpdService needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let cookie = generate_cookie()?
+    let last_announced: std.SecureMap<str, u64> = std.SecureMap.new()?
     let sock = std.sys.bind_udp(bind_addr)?
     if join_multicast {
         if target_addr.ip() is std.sys.IpAddr.V4(mcast_v4) {
@@ -138,17 +138,18 @@ pub fn LpdService.bind_custom(
     let bound_port = try {
         std.sys.Net.local_port(sock)?
     } catch {
-        _ => bind_addr.port(),
+        std.sys.IoError { .. } => bind_addr.port(),
     }
     let host_header = "${target_addr.ip().text()}:${target_addr.port()}"
-    let cookie = generate_cookie()
+    let allow_lo = !join_multicast && is_loopback_sockaddr(bind_addr)
     LpdService {
         sock: move sock,
         bind_port: bound_port,
         target_addr: target_addr,
         host_header: host_header,
         cookie: cookie,
-        last_announced_ms: Map.new(),
+        last_announced_ms: move last_announced,
+        allow_loopback: allow_lo,
     }
 }
 
@@ -179,6 +180,9 @@ pub fn LpdService.announce(
     let pkt = format_lpd_announce(svc.host_header, listen_port, info_hash, .Some(svc.cookie.clone()))
     let _ = std.sys.Net.send_to(svc.sock, svc.target_addr, pkt)?
     let ih_hex = bitblood_proto.metainfo.hash_to_hex(info_hash)
+    if svc.last_announced_ms.len() >= LPD_MAX_TRACKED_HASHES && !svc.last_announced_ms.contains_str(ih_hex) {
+        svc.last_announced_ms.clear()
+    }
     svc.last_announced_ms.insert(ih_hex, now_mono_ms())
     true
 }
@@ -231,7 +235,7 @@ pub fn LpdService.poll_discoveries(
     let poller = try {
         std.sys.Poll.open()?
     } catch {
-        _ => return found,
+        std.sys.IoError { .. } => return found,
     }
     defer {
         try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
@@ -241,7 +245,7 @@ pub fn LpdService.poll_discoveries(
         std.sys.Poll.register_fd(mut poller, svc.sock.borrow(), std.sys.Token { raw: 1 }, interest)?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     if !reg_ok {
         return found
@@ -260,7 +264,7 @@ pub fn LpdService.poll_discoveries(
         let n = try {
             std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000))?
         } catch {
-            _ => break,
+            std.sys.IoError { .. } => break,
         }
         if n == 0 {
             if max_ms == 0 || now_mono_ms() >= deadline_ms {
@@ -273,18 +277,14 @@ pub fn LpdService.poll_discoveries(
         let dinfo_opt: Option<std.sys.DatagramInfo> = try {
             .Some(std.sys.Net.recv_from(svc.sock, mut buf, LPD_MAX_PACKET_BYTES)?)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         let .Some(dinfo) = dinfo_opt else {
             continue
         }
         processed += 1
 
-        let pkt_opt: Option<LpdPacket> = try {
-            .Some(parse_lpd_packet(buf.view_of())?)
-        } catch {
-            _ => .None,
-        }
+        let pkt_opt: Option<LpdPacket> = (try parse_lpd_packet(buf.view_of())).ok()
         let .Some(pkt) = pkt_opt else {
             continue
         }
@@ -297,9 +297,13 @@ pub fn LpdService.poll_discoveries(
         }
 
         if dinfo.addr.ip() is std.sys.IpAddr.V4(v4) {
+            let oct = v4.octets()
+            if !is_valid_lpd_source_v4(oct, svc.allow_loopback) {
+                continue
+            }
             let entry = LpdDiscovery {
                 info_hash: pkt.info_hash,
-                peer_ip: v4.octets(),
+                peer_ip: oct,
                 port: pkt.port,
             }
             if !found.contains(entry) {
@@ -310,11 +314,41 @@ pub fn LpdService.poll_discoveries(
     found
 }
 
-priv fn generate_cookie() -> str needs { std.sys.Random } {
+/// Validate that an LPD datagram originates from a local/LAN IPv4 address (never public/unspecified/multicast).
+pub fn is_valid_lpd_source_v4(ip: [u8; 4], allow_loopback: bool) -> bool {
+    let b0 = ip[0]
+    let b1 = ip[1]
+    if b0 == 10u8 {
+        return true
+    }
+    if b0 == 172u8 && b1 >= 16u8 && b1 <= 31u8 {
+        return true
+    }
+    if b0 == 192u8 && b1 == 168u8 {
+        return true
+    }
+    if b0 == 169u8 && b1 == 254u8 {
+        // Reject cloud metadata IP 169.254.169.254 even on link-local.
+        return !(ip[2] == 169u8 && ip[3] == 254u8)
+    }
+    if allow_loopback && b0 == 127u8 {
+        return true
+    }
+    false
+}
+
+priv fn is_loopback_sockaddr(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        std.sys.IpAddr.V4(v4) => v4.octets()[0] == 127u8,
+        _ => false,
+    }
+}
+
+priv fn generate_cookie() -> str needs { std.sys.Random } fails { std.sys.IoError } {
     let raw = try {
         std.sys.Random.bytes(8)?
     } catch {
-        _ => [0xB1u8, 0x7Bu8, 0x10u8, 0x0Du8, 0x4Cu8, 0x50u8, 0x44u8, 0x01u8].to_vec(),
+        e => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: e.code }, path: "" },
     }
     std.text.to_hex(raw)
 }

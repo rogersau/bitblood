@@ -1,11 +1,14 @@
 namespace bloodvpn.daemon_tests
 
-// End-to-end loopback tests for BloodVPN:
+// End-to-end loopback & security regression tests for BloodVPN:
 //   1. Live SOCKS5 proxy (RFC 1928 + RFC 1929 auth, bad-auth rejection, full-duplex streaming & byte counters)
 //   2. Live HTTP CONNECT tunnel & plain HTTP forward proxy (407 auth enforcement, Proxy-Authorization stripping)
-//   3. Live RFC 6886 NAT-PMP UDP mapping exchange (Proton VPN style UDP+TCP lease)
-//   4. Live Control API (/health, /v1/publicip/ip, /v1/openvpn/portforwarded, /v1/status, /metrics, /)
-//   5. Live BitBlood / Transmission RPC port-sync (409 X-Transmission-Session-Id handshake + Basic Auth)
+//   3. Proxy SSRF rejection (127.0.0.1, ::1, 169.254.169.254, 10.0.0.1, wg0 self-IP, IPv4-mapped IPv6)
+//   4. Live RFC 6886 NAT-PMP UDP mapping exchange (Proton VPN style UDP+TCP lease)
+//   5. Live Control API (/health, /v1/publicip/ip, /v1/openvpn/portforwarded, /v1/status, /metrics, /) + XSS & security headers
+//   6. Live BitBlood / Transmission RPC port-sync (409 X-Transmission-Session-Id handshake + result=success check)
+//   7. Config env precedence (VPN_PROVIDER=custom + WIREGUARD_CONF + PIA_USER stays custom; FIREWALL_TEARDOWN_ON_EXIT=false)
+//   8. Supervisor secret scrubbing (TORRENT_SYNC_PASSWORD, PROXY_USER, etc.), SIGTERM forwarding & exit code propagation
 
 test "E2E: live SOCKS5 proxy with RFC 1929 auth and bidirectional streaming" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -50,21 +53,21 @@ test "E2E: live SOCKS5 proxy with RFC 1929 auth and bidirectional streaming" {
                     let _ = socks_port_ch.try_send(sp)
                     let auth = bloodvpn.proxy.ProxyAuthConfig {
                         username: "vpnuser",
-                        password: "vpnpass",
+                        password: std.Redacted.new("vpnpass"),
                         bind_ipv4: .None,
+                        allow_private_targets: true,
                     }
                     bloodvpn.proxy.serve_proxy_loop(move socks_fd, true, auth, sh, st)
                 }
             }
             defer {
-                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
                 let _ = std.tasks.Task.join(move socks_t)
             }
 
             let echo_port = echo_port_ch.recv()?
             let socks_port = socks_port_ch.recv()?
             assert echo_port > 0u16 && socks_port > 0u16
-            std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
 
             // 1. Connect with WRONG password -> must be rejected (status != 0)
             let bad_c = std.sys.Net.connect(
@@ -124,9 +127,9 @@ test "E2E: live SOCKS5 proxy with RFC 1929 auth and bidirectional streaming" {
             let echoed = std.bytes.Bytes.with_capacity(64)
             let _ = std.sys.Net.recv_upto(ok_c, mut echoed, 64)?
             assert std.text.from_utf8_lossy(echoed.view_of()) == "hello-bloodvpn-socks5"
+            let _ = try std.sys.Net.shutdown_write(ok_c)
 
-            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
-            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
         }
 
         let (tot, tx, rx) = std.sync.Shared.with_mutex(state) { st =>
@@ -189,21 +192,21 @@ test "E2E: live HTTP CONNECT and forward proxy with Basic auth and header stripp
                     let _ = hp_port_ch.try_send(hp)
                     let auth = bloodvpn.proxy.ProxyAuthConfig {
                         username: "proxyu",
-                        password: "proxyp",
+                        password: std.Redacted.new("proxyp"),
                         bind_ipv4: .None,
+                        allow_private_targets: true,
                     }
                     bloodvpn.proxy.serve_proxy_loop(move hp_fd, false, auth, sh, st)
                 }
             }
             defer {
-                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
                 let _ = std.tasks.Task.join(move hp_t)
             }
 
             let up_port = up_port_ch.recv()?
             let hp_port = hp_port_ch.recv()?
             assert up_port > 0u16 && hp_port > 0u16
-            std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
 
             // 1. Missing Proxy-Authorization -> 407 Proxy Authentication Required
             let c_noauth = std.sys.Net.connect(
@@ -250,8 +253,61 @@ test "E2E: live HTTP CONNECT and forward proxy with Basic auth and header stripp
             assert s2.contains("X-Custom: ok")
             assert !s2.contains("Proxy-Authorization")
 
-            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
-            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
+        }
+    }
+}
+
+test "Regression: proxy SSRF guard rejects loopback, metadata, RFC1918, CGNAT, ULA, and wg0 self-IP" {
+    provide { std.sys.Host } {
+        let wg_ip: Option<[u8; 4]> = .Some([198u8, 51u8, 100u8, 9u8])
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([127u8, 0u8, 0u8, 1u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([169u8, 254u8, 169u8, 254u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([10u8, 0u8, 0u8, 1u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([172u8, 16u8, 0u8, 1u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([192u8, 168u8, 1u8, 1u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([100u8, 64u8, 0u8, 1u8], wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([0u8, 0u8, 0u8, 0u8], wg_ip)
+        // Own wg0 tunnel IP must also be blocked!
+        assert bloodvpn.proxy.is_blocked_ssrf_v4([198u8, 51u8, 100u8, 9u8], wg_ip)
+        // Public IPv4 (different from wg0 IP) is allowed
+        assert !bloodvpn.proxy.is_blocked_ssrf_v4([1u8, 1u8, 1u8, 1u8], wg_ip)
+
+        let ip6_lo = std.sys.IpAddr.parse("::1")?
+        let ip6_unspec = std.sys.IpAddr.parse("::")?
+        let ip6_ll = std.sys.IpAddr.parse("fe80::1")?
+        let ip6_ula = std.sys.IpAddr.parse("fc00::1")?
+        let ip6_v4map = std.sys.IpAddr.parse("::ffff:127.0.0.1")?
+        let ip6_v4meta = std.sys.IpAddr.parse("::ffff:169.254.169.254")?
+        let ip6_pub = std.sys.IpAddr.parse("2606:4700:4700::1111")?
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_lo, wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_unspec, wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_ll, wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_ula, wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_v4map, wg_ip)
+        assert bloodvpn.proxy.is_blocked_ssrf_ip(ip6_v4meta, wg_ip)
+        assert !bloodvpn.proxy.is_blocked_ssrf_ip(ip6_pub, wg_ip)
+
+        // Live dial_upstream must immediately reject SSRF targets before dialing
+        match bloodvpn.proxy.dial_upstream("127.0.0.1", 80u16, wg_ip) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        match bloodvpn.proxy.dial_upstream("::1", 80u16, .None) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        match bloodvpn.proxy.dial_upstream("169.254.169.254", 80u16, wg_ip) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        match bloodvpn.proxy.dial_upstream("10.0.0.1", 80u16, wg_ip) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        match bloodvpn.proxy.dial_upstream("198.51.100.9", 80u16, wg_ip) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
         }
     }
 }
@@ -319,14 +375,14 @@ priv layer MockTransmissionRpc(
         }
         let body_str = std.text.from_utf8_lossy(req.body_bytes())
         if body_str.contains("\"peer-port\":51413") {
-            std.sync.Shared.with(seen_port) { a => a.store(51413, std.sync.Ordering.Relaxed) }
+            std.sync.Shared.with(seen_port) { a => a.store(51413, std.sync.Ordering.Release) }
         }
         http.Response.text(200u16, "{\"result\":\"success\"}")
             .with_header("Content-Type", "application/json")
     }
 }
 
-test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
+test "E2E: Control API security headers, XSS-safe dashboard, and Transmission RPC handshake" {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
@@ -334,6 +390,11 @@ test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
         tls.Unaudited,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
+        // Static XSS check on DASHBOARD_HTML: must NEVER use innerHTML, must use textContent & createElement
+        assert !bloodvpn.control.DASHBOARD_HTML.contains("innerHTML")
+        assert bloodvpn.control.DASHBOARD_HTML.contains("textContent")
+        assert bloodvpn.control.DASHBOARD_HTML.contains("createElement")
+
         let ctrl_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
         defer std.sync.Channel.release(move ctrl_port_ch)
         let rpc_port_ch: std.sync.Channel<u16> = std.sync.Channel.new(2)
@@ -372,18 +433,30 @@ test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
                     provide { bloodvpn.control.ControlApp(sh) } {
                         try {
                             http.serve_on(ctrl_l, opts) { _ms =>
-                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Acquire) }) {
                                     http.TickAction.Stop
                                 } else {
                                     http.TickAction.Continue
                                 }
                             }?
-                        } catch { _ => () }
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                std.sys.Stdio.eprintln("test ctrl serve io error: ${kind} (${path})")
+                            },
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sys.Stdio.eprintln("test ctrl route conflict")
+                            },
+                        }
                     }
                 }
             }
             defer {
-                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
                 let _ = std.tasks.Task.join(move ct)
             }
 
@@ -401,28 +474,47 @@ test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
                     provide { MockTransmissionRpc(sp) } {
                         try {
                             http.serve_on(rpc_l, opts) { _ms =>
-                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                if (std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Acquire) }) {
                                     http.TickAction.Stop
                                 } else {
                                     http.TickAction.Continue
                                 }
                             }?
-                        } catch { _ => () }
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                std.sys.Stdio.eprintln("test ctrl serve io error: ${kind} (${path})")
+                            },
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sys.Stdio.eprintln("test ctrl route conflict")
+                            },
+                        }
                     }
                 }
             }
             defer {
-                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
                 let _ = std.tasks.Task.join(move rt)
             }
 
             let ctrl_port = ctrl_port_ch.recv()?
             let rpc_port = rpc_port_ch.recv()?
             assert ctrl_port > 0u16 && rpc_port > 0u16
-            std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
+
+            let dash = http.Client.get("http://127.0.0.1:${ctrl_port}/", http.RequestOptions {})?
+            assert dash.status == 200u16
+            assert dash.header("x-frame-options") == .Some("DENY")
+            assert dash.header("x-content-type-options") == .Some("nosniff")
+            assert dash.header("content-security-policy").is_some()
 
             let h = http.Client.get("http://127.0.0.1:${ctrl_port}/health", http.RequestOptions {})?
             assert h.status == 200u16
+            assert h.header("x-frame-options") == .Some("DENY")
+            assert h.header("x-content-type-options") == .Some("nosniff")
 
             let pub_r = http.Client.get("http://127.0.0.1:${ctrl_port}/v1/publicip/ip", http.RequestOptions {})?
             assert std.text.from_utf8_lossy(pub_r.bytes()).contains("198.51.100.77")
@@ -443,38 +535,102 @@ test "E2E: Control API endpoints and Transmission RPC 409 port-sync handshake" {
                 2000,
             )
             assert sync_res is .Ok(_)
-            let synced = std.sync.Shared.with(seen_port) { a => a.load(std.sync.Ordering.Relaxed) }
+            let synced = std.sync.Shared.with(seen_port) { a => a.load(std.sync.Ordering.Acquire) }
             assert synced == 51413
 
-            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
         }
     }
 }
 
-test "E2E: supervisor scrubs VPN secrets, injects BITBLOOD_BIND_INTERFACE, and forwards SIGTERM" {
+test "Regression: config env precedence (VPN_PROVIDER=custom + WIREGUARD_CONF + PIA_USER stays custom)" {
+    // 1. Explicit VPN_PROVIDER=custom + WIREGUARD_CONF + PIA_USER/PIA_PASS must stay "custom"
+    let cfg1 = bloodvpn.config.load_from_pairs([
+        ("VPN_PROVIDER", "custom"),
+        ("WIREGUARD_CONF", "/config/wg0.conf"),
+        ("PIA_USER", "p12345"),
+        ("PIA_PASS", "supersecret"),
+    ])
+    assert cfg1.vpn_provider == "custom"
+    assert cfg1.wg_conf_path == "/config/wg0.conf"
+    assert !cfg1.firewall_teardown_on_exit
+
+    // 2. Even without VPN_PROVIDER, WIREGUARD_CONF present must prevent PIA auto-detection!
+    let cfg2 = bloodvpn.config.load_from_pairs([
+        ("WIREGUARD_CONF", "/config/wg0.conf"),
+        ("PIA_USER", "p12345"),
+        ("PIA_PASS", "supersecret"),
+    ])
+    assert cfg2.vpn_provider == "custom"
+
+    // 3. PIA_USER + PIA_PASS alone (no explicit provider, no WG conf/key) auto-detects "pia"
+    let cfg3 = bloodvpn.config.load_from_pairs([
+        ("PIA_USER", "p12345"),
+        ("PIA_PASS", "supersecret"),
+        ("FIREWALL_TEARDOWN_ON_EXIT", "true"),
+        ("TORRENT_SYNC_TYPE", "none"),
+    ])
+    assert cfg3.vpn_provider == "pia"
+    assert cfg3.firewall_teardown_on_exit
+    assert cfg3.torrent_sync_explicit_none
+}
+
+test "E2E: supervisor scrubs TORRENT_SYNC_PASSWORD & PROXY_USER, forwards SIGTERM, propagates exit code" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // Verify env scrubbing & BitBlood VPN-binding injection
-        let env_list = bloodvpn.supervisor.build_child_env("wg0", false)
+        // C5: verify scrubbing of ALL VPN, proxy, and torrent-sync credentials
+        let env_list = bloodvpn.supervisor.sanitize_child_env([
+            ("PATH", "/usr/bin:/bin"),
+            ("PIA_USER", "p123"),
+            ("PIA_PASS", "secret1"),
+            ("WIREGUARD_PRIVATE_KEY", "privkey"),
+            ("PROXY_USER", "puser"),
+            ("PROXY_PASSWORD", "ppass"),
+            ("HTTPPROXY_USER", "hpuser"),
+            ("HTTPPROXY_PASSWORD", "hppass"),
+            ("TORRENT_SYNC_USER", "tsuser"),
+            ("TORRENT_SYNC_PASSWORD", "tspass"),
+        ], "wg0", false)
         let saw_bind = false
         let saw_pf_off = false
+        let saw_path = false
         let saw_secret = false
         for i in 0..env_list.len() {
             let entry = env_list[i]
             if entry == "BITBLOOD_BIND_INTERFACE=wg0" { saw_bind = true }
             if entry == "BITBLOOD_PORT_FORWARDING_ENABLED=false" { saw_pf_off = true }
-            if entry.starts_with("PIA_PASS=") || entry.starts_with("WIREGUARD_PRIVATE_KEY=") {
+            if entry == "PATH=/usr/bin:/bin" { saw_path = true }
+            if entry.starts_with("PIA_PASS=")
+                || entry.starts_with("PIA_USER=")
+                || entry.starts_with("WIREGUARD_PRIVATE_KEY=")
+                || entry.starts_with("PROXY_USER=")
+                || entry.starts_with("PROXY_PASSWORD=")
+                || entry.starts_with("HTTPPROXY_USER=")
+                || entry.starts_with("HTTPPROXY_PASSWORD=")
+                || entry.starts_with("TORRENT_SYNC_USER=")
+                || entry.starts_with("TORRENT_SYNC_PASSWORD=")
+            {
                 saw_secret = true
             }
         }
-        assert saw_bind && saw_pf_off && !saw_secret
+        assert saw_bind && saw_pf_off && saw_path && !saw_secret
 
-        // Spawn a short-lived child (`sleep 30`), signal stop after 50ms -> must receive SIGTERM & exit fast!
+        // H10: child non-zero exit code is propagated cleanly
+        let stop_rc = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop_rc)
+        let wake_rc: std.sync.Channel<()> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move wake_rc)
+        let ws_rc = wake_rc.sink()
+        defer std.sync.Sink.release(move ws_rc)
+        let child_env = bloodvpn.supervisor.build_child_env("wg0", true)
+        let rc = bloodvpn.supervisor.run_supervised_child("/bin/sh", ["-c", "exit 7"], child_env, stop_rc, ws_rc)
+        assert rc == 7u8
+
+        // Spawn a short-lived child (`sleep 30`), signal stop -> must receive SIGTERM & exit fast!
         let stop = std.sync.Shared.new_atomic(false)
         defer std.sync.Shared.release_atomic(move stop)
         let wake_ch: std.sync.Channel<()> = std.sync.Channel.new(4)
         defer std.sync.Channel.release(move wake_ch)
 
-        let child_env = bloodvpn.supervisor.build_child_env("wg0", true)
         let t0 = std.sys.Clock.now()
         scope {
             let sup = fork {
@@ -482,12 +638,12 @@ test "E2E: supervisor scrubs VPN secrets, injects BITBLOOD_BIND_INTERFACE, and f
                 defer std.sync.Shared.release_atomic(move st)
                 let ws = wake_ch.sink()
                 defer std.sync.Sink.release(move ws)
-                bloodvpn.supervisor.run_supervised_child("/bin/sleep", ["30"], child_env.clone(), st, ws)
+                let _ = bloodvpn.supervisor.run_supervised_child("/bin/sleep", ["30"], child_env.clone(), st, ws)
             }
             defer { let _ = std.tasks.Task.join(move sup) }
 
-            std.sys.Clock.sleep(std.time.Duration { ns: 60000000 })
-            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = wake_ch.recv_timeout(60000000)
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Release) }
         }
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
         assert elapsed_ms < 3000

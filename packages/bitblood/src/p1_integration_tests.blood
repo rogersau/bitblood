@@ -162,10 +162,26 @@ priv fn run_mock_bep6_peer(
     ih: [u8; 20],
     payload_copy: [u8],
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
-    try {
-        let conn = std.sys.Net.accept(listener)?
+    // Under default EncryptionPolicy.Preferred, outbound peers attempt MSE first and fall back
+    // to a clean plaintext connection if rejected; accept up to 2 connections cleanly.
+    for _ in 0..2 {
+        let ready = try { bitblood.tracker.wait_readable(listener, 3000)? } catch { _ => false }
+        if !ready {
+            return false
+        }
+        let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        let .Some(conn) = move conn_opt else {
+            return false
+        }
         defer std.sys.Net.close_quiet(move conn)
         let rx = std.bytes.Bytes.with_capacity(4096)
+        if !read_exact_fd(conn, mut rx, 20, 3000) {
+            continue
+        }
+        if !bitblood.mse_stream.starts_with_bt_protocol_header(rx.view_of()) {
+            // Non-plaintext MSE probe: close so Preferred initiator opens fresh plaintext fallback!
+            continue
+        }
         if !read_exact_fd(conn, mut rx, bitblood_proto.wire.HANDSHAKE_LEN, 3000) {
             return false
         }
@@ -179,69 +195,72 @@ priv fn run_mock_bep6_peer(
             return false
         }
 
-        let srv_hs = bitblood_proto.wire.Handshake.new(ih, [0x77u8; 20], false)
-        srv_hs.set_fast_bit()
-        std.sys.Net.send(conn, bitblood_proto.wire.encode_handshake(srv_hs))?
+        return try {
+            let srv_hs = bitblood_proto.wire.Handshake.new(ih, [0x77u8; 20], false)
+            srv_hs.set_fast_bit()
+            std.sys.Net.send(conn, bitblood_proto.wire.encode_handshake(srv_hs))?
 
-        // Send BEP 6 HaveAll + SuggestPiece + AllowedFast + Unchoke (NO Bitfield!).
-        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
-        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.SuggestPiece { piece: 0u32 }))?
-        std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.AllowedFast { piece: 0u32 }))?
-        std.sys.Net.send(conn, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))?
+            // Send BEP 6 HaveAll + SuggestPiece + AllowedFast + Unchoke (NO Bitfield!).
+            std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.HaveAll))?
+            std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.SuggestPiece { piece: 0u32 }))?
+            std.sys.Net.send(conn, bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.AllowedFast { piece: 0u32 }))?
+            std.sys.Net.send(conn, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))?
 
-        // Reject the very first Request with BEP 6 RejectRequest, then fulfill all subsequent Requests!
-        let rejected_once = false
-        let served_pieces: u64 = 0
-        let saw_have_count: u64 = 0
-        for _ in 0..40 {
-            let f_opt = read_frame_fd(conn, mut rx, 3000)
-            let .Some(wmsg) = move f_opt else { break }
-            if wmsg is bitblood_proto.wire.WireMessage.Core { msg } {
-                match msg {
-                    bitblood_proto.wire.Message.Request { piece, offset, length } => {
-                        if !rejected_once {
-                            rejected_once = true
-                            std.sys.Net.send(
-                                conn,
-                                bitblood_proto.wire.encode_fast_message(
-                                    bitblood_proto.wire.FastMessage.RejectRequest {
-                                        index: piece,
-                                        begin: offset,
-                                        length: length,
-                                    },
-                                ),
-                            )?
-                        } else {
-                            let start = piece.to_u64() * 16384 + offset.to_u64()
-                            let end = start + length.to_u64()
-                            let blk = payload_copy[start..end].to_vec()
-                            std.sys.Net.send(
-                                conn,
-                                bitblood_proto.wire.encode_message(
-                                    bitblood_proto.wire.Message.Piece {
-                                        piece: piece,
-                                        offset: offset,
-                                        data: move blk,
-                                    },
-                                ),
-                            )?
-                            served_pieces += 1
-                        }
-                    },
-                    bitblood_proto.wire.Message.Have { .. } => {
-                        saw_have_count += 1
-                        if saw_have_count >= 2 {
-                            break
-                        }
-                    },
-                    _ => (),
+            // Reject the very first Request with BEP 6 RejectRequest, then fulfill all subsequent Requests!
+            let rejected_once = false
+            let served_pieces: u64 = 0
+            let saw_have_count: u64 = 0
+            for _ in 0..40 {
+                let f_opt = read_frame_fd(conn, mut rx, 3000)
+                let .Some(wmsg) = move f_opt else { break }
+                if wmsg is bitblood_proto.wire.WireMessage.Core { msg } {
+                    match msg {
+                        bitblood_proto.wire.Message.Request { piece, offset, length } => {
+                            if !rejected_once {
+                                rejected_once = true
+                                std.sys.Net.send(
+                                    conn,
+                                    bitblood_proto.wire.encode_fast_message(
+                                        bitblood_proto.wire.FastMessage.RejectRequest {
+                                            index: piece,
+                                            begin: offset,
+                                            length: length,
+                                        },
+                                    ),
+                                )?
+                            } else {
+                                let start = piece.to_u64() * 16384 + offset.to_u64()
+                                let end = start + length.to_u64()
+                                let blk = payload_copy[start..end].to_vec()
+                                std.sys.Net.send(
+                                    conn,
+                                    bitblood_proto.wire.encode_message(
+                                        bitblood_proto.wire.Message.Piece {
+                                            piece: piece,
+                                            offset: offset,
+                                            data: move blk,
+                                        },
+                                    ),
+                                )?
+                                served_pieces += 1
+                            }
+                        },
+                        bitblood_proto.wire.Message.Have { .. } => {
+                            saw_have_count += 1
+                            if saw_have_count >= 2 {
+                                break
+                            }
+                        },
+                        _ => (),
+                    }
                 }
             }
+            rejected_once && served_pieces >= 2
+        } catch {
+            _ => false,
         }
-        rejected_once && served_pieces >= 2
-    } catch {
-        _ => false,
     }
+    false
 }
 
 // ============================================================================
@@ -764,6 +783,7 @@ test "P1 integration: completion hook/webhook dispatch, RSS match enqueueing wit
                 script_torrent_done_enabled: true,
                 script_torrent_done_filename: hook_script.clone(),
                 webhook_url: "http://127.0.0.1:${http_port}/webhook",
+                allow_private_http: true,
             }
             let db_path = std.path.join(config_dir, "bitblood.db")
             let eng = bitblood.engine.EngineState.new(cfg, db_path)
@@ -851,8 +871,13 @@ test "P1 integration: completion hook/webhook dispatch, RSS match enqueueing wit
                     paused: false,
                 },
             ]
-            let rss_added = bitblood.daemon.process_rss_matches(shared, matches)
+            let seen_store = bitblood.rss.RssSeenStore.new(bitblood.rss.DEFAULT_MAX_SEEN_ENTRIES)
+            let (rss_added, rss_marked) = bitblood.daemon.process_rss_matches_with_seen(shared, matches, mut seen_store)
             assert rss_added == 2
+            assert rss_marked == 2
+            assert seen_store.contains("g1")
+            assert seen_store.contains("g2")
+            assert !seen_store.contains("g3") // rejected unconfined download_dir must NOT be marked seen
             std.sync.Shared.with_mutex(shared) { e =>
                 let mag_idx = e.find_by_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 assert mag_idx.is_some()

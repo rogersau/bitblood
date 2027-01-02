@@ -9,8 +9,14 @@ pub const QBIT_WEBAPI_VERSION: str = "2.9.3"
 /// Session cookie lifetime in seconds (24 hours).
 pub const SESSION_TTL_SECS: i64 = 86400
 
-/// Upper bound on concurrently retained SID sessions.
+/// Upper bound on concurrently retained SID sessions globally and per user.
 pub const MAX_SESSIONS: u64 = 1024
+pub const MAX_SESSIONS_PER_USER: u64 = 64
+
+/// Upper bounds on category and tag counts and name lengths (prevents memory DoS).
+pub const MAX_CATEGORIES: u64 = 256
+pub const MAX_TAGS: u64 = 256
+pub const MAX_CATEGORY_OR_TAG_LEN: u64 = 128
 
 /// Allowed multipart form framing overhead on top of `bitblood.rpc.MAX_TORRENT_BYTES`.
 pub const MAX_MULTIPART_OVERHEAD: u64 = 1048576
@@ -23,6 +29,8 @@ pub const ROUTE_QBIT_POST: u32 = 102u32
 pub struct QbitSession {
     pub sid: str,
     pub username: str,
+    pub role: bitblood.auth.UserRole = bitblood.auth.UserRole.Admin,
+    pub allowed_root: str = "",
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -48,12 +56,19 @@ pub struct SyncCheckpoint {
     pub qbit_meta_rev: u64,
 }
 
+priv fn qbit_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x69u8, 0x74u8, 0x42u8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8,
+        0x51u8, 0x62u8, 0x69u8, 0x74u8, 0x43u8, 0x61u8, 0x74u8, 0x31u8,
+    ])
+}
+
 /// Shared session cookie, category, tag, and sync `rid` store for the qBittorrent Web API v2 shim.
 pub struct QbitSessionStore {
     pub sessions: Vec<QbitSession>,
     pub categories: Vec<QbitCategory>,
     pub tags: Vec<str>,
-    pub torrent_categories: Map<str, str>,
+    pub torrent_categories: std.SecureMap<str, str>,
     pub rid_counter: i64,
     pub loaded_from_disk: bool,
     pub cached_free_space_bytes: u64 = 0,
@@ -61,6 +76,9 @@ pub struct QbitSessionStore {
     pub cached_free_space_at_s: i64 = 0,
     pub qbit_meta_rev: u64 = 1,
     pub sync_checkpoints: Vec<SyncCheckpoint> = [],
+    pub removed_categories_log: Vec<(u64, str)> = [],
+    pub removed_tags_log: Vec<(u64, str)> = [],
+    pub removed_meta_min_rev: u64 = 0,
     // Bounded full-response caches invalidated strictly on (engine_rev, qbit_meta_rev, now_s[, free_bytes]).
     pub info_cache_eng_rev: u64 = 0,
     pub info_cache_qrev: u64 = 0,
@@ -78,7 +96,7 @@ pub fn QbitSessionStore.new() -> QbitSessionStore {
         sessions: [],
         categories: [],
         tags: [],
-        torrent_categories: Map.new(),
+        torrent_categories: std.SecureMap.with_key(qbit_sip_key()),
         rid_counter: 0,
         loaded_from_disk: false,
         cached_free_space_bytes: 0,
@@ -86,6 +104,9 @@ pub fn QbitSessionStore.new() -> QbitSessionStore {
         cached_free_space_at_s: 0,
         qbit_meta_rev: 1,
         sync_checkpoints: [],
+        removed_categories_log: [],
+        removed_tags_log: [],
+        removed_meta_min_rev: 0,
         info_cache_eng_rev: 0,
         info_cache_qrev: 0,
         info_cache_now_s: 0,
@@ -95,6 +116,242 @@ pub fn QbitSessionStore.new() -> QbitSessionStore {
         maindata_full_free: 0,
         maindata_full_now_s: 0,
         maindata_full_suffix: "",
+    }
+}
+
+/// Deep-clone `QbitSessionStore` (used by `RpcApp` fallback adapter).
+pub fn QbitSessionStore.clone_store(src: QbitSessionStore) -> QbitSessionStore {
+    let sessions: Vec<QbitSession> = Vec.with_capacity(src.sessions.len())
+    for i in 0..src.sessions.len() {
+        let s = src.sessions[i]
+        sessions.push(QbitSession {
+            sid: s.sid.clone(),
+            username: s.username.clone(),
+            role: s.role,
+            allowed_root: s.allowed_root.clone(),
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+        })
+    }
+    let categories: Vec<QbitCategory> = Vec.with_capacity(src.categories.len())
+    for i in 0..src.categories.len() {
+        let c = src.categories[i]
+        categories.push(QbitCategory {
+            name: c.name.clone(),
+            save_path: c.save_path.clone(),
+        })
+    }
+    let cps: Vec<SyncCheckpoint> = Vec.with_capacity(src.sync_checkpoints.len())
+    for i in 0..src.sync_checkpoints.len() {
+        cps.push(src.sync_checkpoints[i])
+    }
+    let tcats: std.SecureMap<str, str> = std.SecureMap.with_key(qbit_sip_key())
+    src.torrent_categories.for_each { k, v => tcats.insert(k.clone(), v.clone()) }
+    let rm_cats: Vec<(u64, str)> = Vec.with_capacity(src.removed_categories_log.len())
+    for i in 0..src.removed_categories_log.len() {
+        rm_cats.push((src.removed_categories_log[i].0, src.removed_categories_log[i].1.clone()))
+    }
+    let rm_tags: Vec<(u64, str)> = Vec.with_capacity(src.removed_tags_log.len())
+    for i in 0..src.removed_tags_log.len() {
+        rm_tags.push((src.removed_tags_log[i].0, src.removed_tags_log[i].1.clone()))
+    }
+    QbitSessionStore {
+        sessions: move sessions,
+        categories: move categories,
+        tags: src.tags.clone(),
+        torrent_categories: move tcats,
+        rid_counter: src.rid_counter,
+        loaded_from_disk: src.loaded_from_disk,
+        cached_free_space_bytes: src.cached_free_space_bytes,
+        cached_free_space_dir: src.cached_free_space_dir.clone(),
+        cached_free_space_at_s: src.cached_free_space_at_s,
+        qbit_meta_rev: src.qbit_meta_rev,
+        sync_checkpoints: move cps,
+        removed_categories_log: move rm_cats,
+        removed_tags_log: move rm_tags,
+        removed_meta_min_rev: src.removed_meta_min_rev,
+        info_cache_eng_rev: 0,
+        info_cache_qrev: 0,
+        info_cache_now_s: 0,
+        info_cache_body: "",
+        maindata_full_eng_rev: 0,
+        maindata_full_qrev: 0,
+        maindata_full_free: 0,
+        maindata_full_now_s: 0,
+        maindata_full_suffix: "",
+    }
+}
+
+/// Merge delta changes from `base` -> `updated` into live `dst` without clobbering concurrent
+/// logins, logouts, or metadata mutations from other requests on `RpcApp`.
+pub fn QbitSessionStore.merge_delta(
+    mut dst: QbitSessionStore,
+    base: QbitSessionStore,
+    updated: QbitSessionStore,
+) {
+    // 1. Sessions removed in `updated` relative to `base` -> remove from `dst` (prevents logout resurrection).
+    for bi in 0..base.sessions.len() {
+        let bsid = base.sessions[bi].sid
+        let still_present = for ui in 0..updated.sessions.len() {
+            if updated.sessions[ui].sid == bsid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_present {
+            dst.invalidate_session(bsid)
+        }
+    }
+    // 2. Sessions added in `updated` relative to `base` -> add to `dst` (prevents lost login).
+    for ui in 0..updated.sessions.len() {
+        let us = updated.sessions[ui]
+        let was_in_base = for bi in 0..base.sessions.len() {
+            if base.sessions[bi].sid == us.sid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !was_in_base {
+            let already_in_dst = for di in 0..dst.sessions.len() {
+                if dst.sessions[di].sid == us.sid {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already_in_dst {
+                if dst.sessions.len() >= MAX_SESSIONS {
+                    let _ = try dst.sessions.swap_remove(0)
+                }
+                dst.sessions.push(QbitSession {
+                    sid: us.sid.clone(),
+                    username: us.username.clone(),
+                    role: us.role,
+                    allowed_root: us.allowed_root.clone(),
+                    created_at: us.created_at,
+                    expires_at: us.expires_at,
+                })
+            }
+        }
+    }
+    // 3. Monotonic counters & metadata changes.
+    if updated.loaded_from_disk {
+        dst.loaded_from_disk = true
+    }
+    if updated.rid_counter > base.rid_counter {
+        dst.rid_counter += (updated.rid_counter - base.rid_counter)
+    }
+    if updated.sync_checkpoints.len() > base.sync_checkpoints.len() {
+        for ci in base.sync_checkpoints.len()..updated.sync_checkpoints.len() {
+            let cp = updated.sync_checkpoints[ci]
+            record_sync_checkpoint(mut dst, cp.rid, cp.engine_rev, cp.qbit_meta_rev)
+        }
+    }
+    if updated.qbit_meta_rev > base.qbit_meta_rev {
+        // Apply category removals & additions/edits
+        for bi in 0..base.categories.len() {
+            let cname = base.categories[bi].name
+            if find_category_idx(updated.categories, cname).is_none() {
+                if find_category_idx(dst.categories, cname) is .Some(didx) {
+                    let _ = try dst.categories.remove(didx)
+                }
+            }
+        }
+        for ui in 0..updated.categories.len() {
+            let uc = updated.categories[ui]
+            if find_category_idx(dst.categories, uc.name) is .Some(didx) {
+                dst.categories[didx].save_path = uc.save_path.clone()
+            } else if dst.categories.len() < MAX_CATEGORIES {
+                dst.categories.push(QbitCategory { name: uc.name.clone(), save_path: uc.save_path.clone() })
+            }
+        }
+        // Apply tag removals & additions
+        for bi in 0..base.tags.len() {
+            let tname = base.tags[bi]
+            if !updated.tags.contains(tname) {
+                let di: u64 = 0
+                while di < dst.tags.len() {
+                    if dst.tags[di] == tname {
+                        let _ = try dst.tags.remove(di)
+                    } else {
+                        di += 1
+                    }
+                }
+            }
+        }
+        for ui in 0..updated.tags.len() {
+            let tname = updated.tags[ui]
+            if !dst.tags.contains(tname) && dst.tags.len() < MAX_TAGS {
+                dst.tags.push(tname.clone())
+            }
+        }
+        // Apply torrent_categories removals & additions
+        let base_rm: Vec<str> = []
+        base.torrent_categories.for_each { k, _v =>
+            if !updated.torrent_categories.contains_str(k) {
+                base_rm.push(k.clone())
+            }
+        }
+        for ri in 0..base_rm.len() {
+            let _ = dst.torrent_categories.remove(base_rm[ri])
+        }
+        updated.torrent_categories.for_each { k, v =>
+            let changed = match base.torrent_categories.get_view_str(k) {
+                .Some(bv) => bv != v,
+                .None => true,
+            }
+            if changed {
+                dst.torrent_categories.insert(k.clone(), v.clone())
+            }
+        }
+        dst.qbit_meta_rev += (updated.qbit_meta_rev - base.qbit_meta_rev)
+        if updated.removed_categories_log.len() > base.removed_categories_log.len() {
+            for ri in base.removed_categories_log.len()..updated.removed_categories_log.len() {
+                record_removed_category(mut dst, updated.removed_categories_log[ri].1)
+            }
+        }
+        if updated.removed_tags_log.len() > base.removed_tags_log.len() {
+            for ri in base.removed_tags_log.len()..updated.removed_tags_log.len() {
+                record_removed_tag(mut dst, updated.removed_tags_log[ri].1)
+            }
+        }
+    }
+    if updated.cached_free_space_at_s > dst.cached_free_space_at_s {
+        dst.cached_free_space_bytes = updated.cached_free_space_bytes
+        dst.cached_free_space_dir = updated.cached_free_space_dir.clone()
+        dst.cached_free_space_at_s = updated.cached_free_space_at_s
+    }
+}
+
+priv fn record_removed_category(mut store: QbitSessionStore, name: str) {
+    store.removed_categories_log.push((store.qbit_meta_rev, name.clone()))
+    if store.removed_categories_log.len() > 256 {
+        if store.removed_categories_log[0].0 > store.removed_meta_min_rev {
+            store.removed_meta_min_rev = store.removed_categories_log[0].0
+        }
+        let _ = try store.removed_categories_log.remove(0)
+    }
+}
+
+priv fn record_removed_tag(mut store: QbitSessionStore, name: str) {
+    store.removed_tags_log.push((store.qbit_meta_rev, name.clone()))
+    if store.removed_tags_log.len() > 256 {
+        if store.removed_tags_log[0].0 > store.removed_meta_min_rev {
+            store.removed_meta_min_rev = store.removed_tags_log[0].0
+        }
+        let _ = try store.removed_tags_log.remove(0)
+    }
+}
+
+priv fn update_sync_checkpoint_rev(mut store: QbitSessionStore, rid: i64, engine_rev: u64, qbit_meta_rev: u64) {
+    for i in 0..store.sync_checkpoints.len() {
+        if store.sync_checkpoints[i].rid == rid {
+            store.sync_checkpoints[i].engine_rev = engine_rev
+            store.sync_checkpoints[i].qbit_meta_rev = qbit_meta_rev
+            return
+        }
     }
 }
 
@@ -133,21 +390,49 @@ pub fn QbitSessionStore.prune_expired(mut store: QbitSessionStore, now_s: i64) {
     }
 }
 
-/// Mint a new cryptographically random 24-hour SID session for `username`.
+/// Mint a new cryptographically random 24-hour SID session for `username` with default Admin role.
 /// Fails closed (returns `.None`) if the host CSPRNG fails.
 pub fn QbitSessionStore.create_session(
     mut store: QbitSessionStore,
     username: str,
     now_s: i64,
 ) -> Option<str> needs { std.sys.Random } {
+    store.create_session_with_auth(username, bitblood.auth.UserRole.Admin, "", now_s)
+}
+
+/// Mint a new cryptographically random 24-hour SID session carrying RBAC `role` and `allowed_root`,
+/// capping concurrent sessions per user (`MAX_SESSIONS_PER_USER`) and globally (`MAX_SESSIONS`).
+pub fn QbitSessionStore.create_session_with_auth(
+    mut store: QbitSessionStore,
+    username: str,
+    role: bitblood.auth.UserRole,
+    allowed_root: str,
+    now_s: i64,
+) -> Option<str> needs { std.sys.Random } {
     store.prune_expired(now_s)
+    // Enforce per-user session cap by evicting the oldest session for `username`.
+    let user_count: u64 = 0
+    let oldest_user_idx: Option<u64> = .None
+    for i in 0..store.sessions.len() {
+        if store.sessions[i].username == username {
+            if oldest_user_idx.is_none() {
+                oldest_user_idx = .Some(i)
+            }
+            user_count += 1
+        }
+    }
+    if user_count >= MAX_SESSIONS_PER_USER {
+        if oldest_user_idx is .Some(idx) {
+            let _ = try store.sessions.remove(idx)
+        }
+    }
     if store.sessions.len() >= MAX_SESSIONS {
         let _ = try store.sessions.remove(0)
     }
     let raw_opt: Option<Vec<u8>> = try {
         .Some(std.sys.Random.bytes(24)?)
     } catch {
-        _ => .None,
+        std.os.Errno { .. } => .None,
     }
     let .Some(raw) = raw_opt else {
         return .None
@@ -156,10 +441,38 @@ pub fn QbitSessionStore.create_session(
     store.sessions.push(QbitSession {
         sid: sid.clone(),
         username: username.clone(),
+        role: role,
+        allowed_root: allowed_root.clone(),
         created_at: now_s,
         expires_at: now_s + SESSION_TTL_SECS,
     })
     .Some(sid)
+}
+
+/// Validate a SID cookie in constant time, returning the matching session's `(username, role, allowed_root)`.
+pub fn QbitSessionStore.lookup_session(
+    mut store: QbitSessionStore,
+    sid: str,
+    now_s: i64,
+) -> Option<(str, bitblood.auth.UserRole, str)> {
+    store.prune_expired(now_s)
+    if sid.is_empty() {
+        return .None
+    }
+    let sid_bytes = std.bytes.of_str(sid)
+    let matched_idx: Option<u64> = .None
+    for i in 0..store.sessions.len() {
+        if std.crypto.ct_eq(sid_bytes, std.bytes.of_str(store.sessions[i].sid)) {
+            if store.sessions[i].expires_at > now_s {
+                matched_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = matched_idx else {
+        return .None
+    }
+    let s = store.sessions[idx]
+    .Some((s.username.clone(), s.role, s.allowed_root.clone()))
 }
 
 /// Validate a SID cookie in constant time, pruning expired sessions.
@@ -168,20 +481,7 @@ pub fn QbitSessionStore.validate_session(
     sid: str,
     now_s: i64,
 ) -> bool {
-    store.prune_expired(now_s)
-    if sid.is_empty() {
-        return false
-    }
-    let sid_bytes = std.bytes.of_str(sid)
-    let matched = false
-    for i in 0..store.sessions.len() {
-        if std.crypto.ct_eq(std.bytes.of_str(store.sessions[i].sid), sid_bytes) {
-            if store.sessions[i].expires_at > now_s {
-                matched = true
-            }
-        }
-    }
-    matched
+    store.lookup_session(sid, now_s).is_some()
 }
 
 /// Invalidate a SID session (used by `POST /api/v2/auth/logout`).
@@ -232,15 +532,13 @@ pub fn handle_qbit_http_checked(
     req: http.Request,
     check_enabled: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
-    let path_str = try {
-        std.text.from_utf8_slice(req.path())?
-    } catch {
-        _ => "",
+    let path_str = match try std.text.from_utf8_slice(req.path()) {
+        .Ok(s) => s,
+        .Err(std.Malformed { .. }) => return http.Response.text(400u16, "Invalid UTF-8 path"),
     }
-    let query_str = try {
-        std.text.from_utf8_slice(req.query())?
-    } catch {
-        _ => "",
+    let query_str = match try std.text.from_utf8_slice(req.query()) {
+        .Ok(s) => s,
+        .Err(std.Malformed { .. }) => return http.Response.text(400u16, "Invalid UTF-8 query"),
     }
     handle_qbit_request_inner(engine, sessions, req.method(), path_str, query_str, req, check_enabled)
 }
@@ -257,6 +555,148 @@ pub fn handle_qbit_request(
     handle_qbit_request_inner(engine, sessions, method, path, query, req, false)
 }
 
+priv fn is_qbit_mutating_endpoint(endpoint: str) -> bool {
+    endpoint == "auth/login"
+        || endpoint == "auth/logout"
+        || endpoint == "app/setPreferences"
+        || endpoint == "transfer/toggleSpeedLimitsMode"
+        || endpoint == "transfer/setDownloadLimit"
+        || endpoint == "transfer/setUploadLimit"
+        || endpoint == "torrents/add"
+        || endpoint == "torrents/pause"
+        || endpoint == "torrents/stop"
+        || endpoint == "torrents/resume"
+        || endpoint == "torrents/start"
+        || endpoint == "torrents/delete"
+        || endpoint == "torrents/recheck"
+        || endpoint == "torrents/reannounce"
+        || endpoint == "torrents/setLocation"
+        || endpoint == "torrents/addTags"
+        || endpoint == "torrents/removeTags"
+        || endpoint == "torrents/setCategory"
+        || endpoint == "torrents/toggleSequentialDownload"
+        || endpoint == "torrents/toggleFirstLastPiecePrio"
+        || endpoint == "torrents/filePrio"
+        || endpoint == "torrents/topPrio"
+        || endpoint == "torrents/increasePrio"
+        || endpoint == "torrents/decreasePrio"
+        || endpoint == "torrents/bottomPrio"
+        || endpoint == "torrents/createCategory"
+        || endpoint == "torrents/editCategory"
+        || endpoint == "torrents/removeCategories"
+        || endpoint == "torrents/createTags"
+        || endpoint == "torrents/deleteTags"
+}
+
+/// Extract normalized `host[:port]` authority from an `Origin` or `Referer` URL header.
+priv fn extract_origin_host_port(header_val: str) -> Option<str> {
+    let s = std.text.trim(header_val)
+    if s.is_empty() || std.text.ascii_lower_str(s) == "null" {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(s)
+    let start: u64 = if low.starts_with("http://") {
+        7
+    } else if low.starts_with("https://") {
+        8
+    } else {
+        return .None
+    }
+    if start >= s.len() {
+        return .None
+    }
+    let end = s.len()
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    if end <= start {
+        return .None
+    }
+    let auth = std.text.ascii_lower_str(slice_str(s, start, end))
+    if auth.contains("@") {
+        return .None
+    }
+    .Some(auth)
+}
+
+/// Validate `Origin` / `Referer` on mutating `/api/v2/*` requests to defeat cross-origin CSRF.
+priv fn check_qbit_origin_csrf(req: http.Request, cfg: bitblood.config.DaemonConfig) -> Option<http.Response> {
+    let host_hdr = std.text.ascii_lower_str(std.text.trim(req.header("host") ?? (req.header("Host") ?? "")))
+    let origin_hdr = req.header("origin") ?? (req.header("Origin") ?? "")
+    let referer_hdr = req.header("referer") ?? (req.header("Referer") ?? "")
+
+    let check_hdr = if !std.text.trim(origin_hdr).is_empty() {
+        origin_hdr
+    } else if !std.text.trim(referer_hdr).is_empty() {
+        referer_hdr
+    } else {
+        return .None
+    }
+
+    let .Some(orig_auth) = extract_origin_host_port(check_hdr) else {
+        return .Some(
+            http.Response.text(403u16, "Forbidden: invalid Origin/Referer")
+                .with_header("Content-Type", "text/plain; charset=utf-8"),
+        )
+    }
+
+    // Exact Host match (when Host header is present) OR allowed host when Host whitelist matches.
+    if !host_hdr.is_empty() {
+        if orig_auth == host_hdr {
+            return .None
+        }
+        // Also allow matching hostname when default port is omitted vs explicit.
+        let orig_host = strip_authority_port(orig_auth)
+        let req_host = strip_authority_port(host_hdr)
+        if !orig_host.is_empty() && orig_host == req_host {
+            return .None
+        }
+        return .Some(
+            http.Response.text(403u16, "Forbidden: cross-origin request rejected")
+                .with_header("Content-Type", "text/plain; charset=utf-8"),
+        )
+    }
+    if cfg.rpc_host_whitelist_enabled && !bitblood.rpc.is_host_allowed(orig_auth, cfg) {
+        return .Some(
+            http.Response.text(403u16, "Forbidden: cross-origin request rejected")
+                .with_header("Content-Type", "text/plain; charset=utf-8"),
+        )
+    }
+    .None
+}
+
+priv fn strip_authority_port(auth: str) -> str {
+    if auth.starts_with("[") {
+        if find_byte(auth, ']') is .Some(end_i) {
+            return slice_str(auth, 1, end_i)
+        }
+        return ""
+    }
+    if find_byte(auth, ':') is .Some(ci) {
+        return slice_str(auth, 0, ci)
+    }
+    auth.clone()
+}
+
+priv fn check_qbit_role(
+    role_opt: Option<bitblood.auth.UserRole>,
+    action: bitblood.auth.AuthAction,
+) -> Option<http.Response> {
+    if role_opt is .Some(role) {
+        if !bitblood.auth.role_allows(role, action) {
+            return .Some(
+                http.Response.text(403u16, "Forbidden")
+                    .with_header("Content-Type", "text/plain; charset=utf-8"),
+            )
+        }
+    }
+    .None
+}
+
 priv fn handle_qbit_request_inner(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
@@ -267,11 +707,13 @@ priv fn handle_qbit_request_inner(
     check_enabled: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     let meta_loaded = std.sync.Shared.with_mutex(sessions) { st => st.loaded_from_disk }
-    let (enabled, cfg_dir, host_wl_en, auth_req) = std.sync.Shared.with_mutex(engine) { eng =>
+    let (enabled, cfg_dir, host_wl_en, ip_wl_en, multi_user_en, auth_req) = std.sync.Shared.with_mutex(engine) { eng =>
         (
             !check_enabled || eng.config.qbit_api_enabled,
             if meta_loaded { "" } else { eng.config.config_dir.clone() },
             eng.config.rpc_host_whitelist_enabled,
+            eng.config.rpc_whitelist_enabled,
+            eng.config.multi_user_enabled,
             eng.config.rpc_authentication_required,
         )
     }
@@ -282,31 +724,104 @@ priv fn handle_qbit_request_inner(
         ensure_meta_loaded(sessions, cfg_dir)
     }
 
-    // DNS-rebinding Host header protection (honors daemon config).
+    // DNS-rebinding Host header protection: fail closed even when Host header is missing/empty!
     if host_wl_en {
         let host_hdr = req.header("host") ?? (req.header("Host") ?? "")
-        if !host_hdr.is_empty() {
-            let cfg_h = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-            if !bitblood.rpc.is_host_allowed(host_hdr, cfg_h) {
-                return http.Response.text(421u16, "Misdirected Request")
-                    .with_header("Content-Type", "text/plain; charset=utf-8")
-            }
+        let cfg_h = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+        if !bitblood.rpc.is_host_allowed(host_hdr, cfg_h) {
+            return http.Response.text(421u16, "Misdirected Request")
+                .with_header("Content-Type", "text/plain; charset=utf-8")
         }
+    }
+
+    // IP whitelist protection (fail-closed when peer IP is unavailable).
+    if ip_wl_en {
+        return http.Response.text(403u16, "Forbidden")
+            .with_header("Content-Type", "text/plain; charset=utf-8")
     }
 
     let endpoint = normalize_qbit_endpoint(path)
 
+    // CSRF defense: EVERY mutating endpoint + auth/login + auth/logout MUST use POST
+    // and pass Origin/Referer host validation!
+    if is_qbit_mutating_endpoint(endpoint) {
+        if method != http.Method.Post {
+            return http.Response.text(405u16, "Method Not Allowed")
+                .with_header("Allow", "POST")
+                .with_header("Content-Type", "text/plain; charset=utf-8")
+        }
+        let cfg_csrf = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+        if check_qbit_origin_csrf(req, cfg_csrf) is .Some(err_resp) {
+            return err_resp
+        }
+    }
+
     // Auth endpoints
     if endpoint == "auth/login" {
         let cfg_login = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-        return handle_auth_login(cfg_login, sessions, query, req)
+        return handle_auth_login(cfg_login, sessions, req)
     }
     if endpoint == "auth/logout" {
         return handle_auth_logout(sessions, req)
     }
 
-    // Enforce SID cookie on all other /api/v2/* endpoints when authentication is required.
-    if auth_req {
+    // Authenticate caller:
+    // - When multi_user_enabled == true: authenticate via SID cookie OR X-Api-Key/Bearer/Basic/Proxy
+    //   against `bitblood.auth.AuthStore`, capturing `role` and `allowed_root` for RBAC & confinement!
+    // - Otherwise when rpc_authentication_required == true: require valid SID cookie.
+    let role_opt: Option<bitblood.auth.UserRole> = .None
+    let allowed_root = ""
+
+    if multi_user_en {
+        let cfg_mu = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+        let store = match try bitblood.auth.load_auth_store_strict(cfg_mu.config_dir) {
+            .Ok(s) => s,
+            .Err(_) => {
+                return http.Response.text(500u16, "Internal Server Error")
+                    .with_header("Content-Type", "text/plain; charset=utf-8")
+            }
+        }
+        let authed_via_sid = false
+        let cookie_hdr = req.header("cookie") ?? (req.header("Cookie") ?? "")
+        if extract_sid_cookie(cookie_hdr) is .Some(sid) {
+            let now_s = bitblood.engine.now_unix_secs()
+            let sess_opt = std.sync.Shared.with_mutex(sessions) { mut st =>
+                st.lookup_session(sid, now_s)
+            }
+            if sess_opt is .Some((uname, s_role, s_root)) {
+                // Re-check user is still enabled in AuthStore (revoked/disabled accounts lose access immediately).
+                if store.find_user(uname) is .Some(acct) {
+                    if acct.enabled {
+                        role_opt = .Some(acct.role)
+                        allowed_root = acct.allowed_root.clone()
+                        authed_via_sid = true
+                    } else {
+                        return http.Response.text(403u16, "Forbidden")
+                            .with_header("Content-Type", "text/plain; charset=utf-8")
+                    }
+                } else {
+                    let _ = (s_role, s_root)
+                }
+            }
+        }
+        if !authed_via_sid {
+            let auth_res = store.authenticate_request(
+                req,
+                cfg_mu.trusted_proxy_auth_enabled,
+                cfg_mu.trusted_proxy_user_header,
+            )
+            match auth_res {
+                bitblood.auth.AuthResult.Authenticated { role, allowed_root: aroot, .. } => {
+                    role_opt = .Some(role)
+                    allowed_root = aroot
+                }
+                _ => {
+                    return http.Response.text(403u16, "Forbidden")
+                        .with_header("Content-Type", "text/plain; charset=utf-8")
+                }
+            }
+        }
+    } else if auth_req {
         let cookie_hdr = req.header("cookie") ?? (req.header("Cookie") ?? "")
         let sid_opt = extract_sid_cookie(cookie_hdr)
         let now_s = bitblood.engine.now_unix_secs()
@@ -325,153 +840,197 @@ priv fn handle_qbit_request_inner(
 
     // App endpoints
     if endpoint == "app/version" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return text_ok(QBIT_APP_VERSION)
     }
     if endpoint == "app/webapiVersion" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return text_ok(QBIT_WEBAPI_VERSION)
     }
     if endpoint == "app/buildInfo" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return json_ok("{\"qt\":\"6.6.0\",\"libtorrent\":\"2.0.10.0\",\"boost\":\"1.84.0\",\"openssl\":\"3.2.0\",\"zlib\":\"1.3.1\",\"bitness\":64,\"platform\":\"linux\"}")
     }
     if endpoint == "app/defaultSavePath" {
-        let dl_dir = std.sync.Shared.with_mutex(engine) { eng => eng.config.download_dir.clone() }
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
+        let dl_dir = if !allowed_root.is_empty() {
+            allowed_root.clone()
+        } else {
+            std.sync.Shared.with_mutex(engine) { eng => eng.config.download_dir.clone() }
+        }
         return text_ok(dl_dir)
     }
     if endpoint == "app/preferences" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_app_preferences(engine)
     }
     if endpoint == "app/setPreferences" {
-        return handle_app_set_preferences(engine, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_app_set_preferences(engine, req, allowed_root)
     }
 
     // Transfer endpoints
     if endpoint == "transfer/info" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_transfer_info(engine)
     }
     if endpoint == "transfer/speedLimitsMode" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         let alt = std.sync.Shared.with_mutex(engine) { eng => eng.alt_speed_active }
         return text_ok(if alt { "1" } else { "0" })
     }
     if endpoint == "transfer/toggleSpeedLimitsMode" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
         return handle_toggle_speed_limits_mode(engine)
     }
     if endpoint == "transfer/downloadLimit" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         let lim = effective_dl_limit_bps(engine)
         return text_ok("${lim}")
     }
     if endpoint == "transfer/uploadLimit" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         let lim = effective_ul_limit_bps(engine)
         return text_ok("${lim}")
     }
     if endpoint == "transfer/setDownloadLimit" {
-        return handle_set_transfer_limit(engine, query, req, true)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_set_transfer_limit(engine, req, true)
     }
     if endpoint == "transfer/setUploadLimit" {
-        return handle_set_transfer_limit(engine, query, req, false)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_set_transfer_limit(engine, req, false)
     }
 
     // Sync endpoints
     if endpoint == "sync/maindata" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_sync_maindata(engine, sessions, query, req)
     }
     if endpoint == "sync/torrentPeers" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrent_peers(engine, sessions, query, req)
     }
 
     // Torrents query endpoints
     if endpoint == "torrents/info" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrents_info(engine, sessions, query, req)
     }
     if endpoint == "torrents/properties" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrent_properties(engine, query, req)
     }
     if endpoint == "torrents/files" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrent_files(engine, query, req)
     }
     if endpoint == "torrents/trackers" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrent_trackers(engine, query, req)
     }
     if endpoint == "torrents/peers" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_torrent_peers(engine, sessions, query, req)
     }
 
-    // Torrents add & action endpoints
+    // Torrents add & action endpoints (all POST-only, body params only)
     if endpoint == "torrents/add" {
-        if method != http.Method.Post {
-            return http.Response.text(405u16, "Method Not Allowed")
-        }
-        return handle_torrents_add(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_add(engine, sessions, req, allowed_root)
     }
     if endpoint == "torrents/pause" || endpoint == "torrents/stop" {
-        return handle_torrents_start_stop(engine, query, req, false)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_start_stop(engine, req, false)
     }
     if endpoint == "torrents/resume" || endpoint == "torrents/start" {
-        return handle_torrents_start_stop(engine, query, req, true)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_start_stop(engine, req, true)
     }
     if endpoint == "torrents/delete" {
-        return handle_torrents_delete(engine, sessions, query, req)
+        return handle_torrents_delete(engine, sessions, req, role_opt)
     }
     if endpoint == "torrents/recheck" {
-        return handle_torrents_recheck(engine, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_recheck(engine, req)
     }
     if endpoint == "torrents/reannounce" {
-        return handle_torrents_reannounce(engine, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_reannounce(engine, req)
     }
     if endpoint == "torrents/setLocation" {
-        return handle_torrents_set_location(engine, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_set_location(engine, req, allowed_root)
     }
     if endpoint == "torrents/addTags" {
-        return handle_torrents_add_tags(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_add_tags(engine, sessions, req)
     }
     if endpoint == "torrents/removeTags" {
-        return handle_torrents_remove_tags(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_remove_tags(engine, sessions, req)
     }
     if endpoint == "torrents/setCategory" {
-        return handle_torrents_set_category(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_set_category(engine, sessions, req)
     }
     if endpoint == "torrents/toggleSequentialDownload" {
-        return handle_torrents_toggle_seq_or_fl(engine, query, req, true)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_toggle_seq_or_fl(engine, req, true)
     }
     if endpoint == "torrents/toggleFirstLastPiecePrio" {
-        return handle_torrents_toggle_seq_or_fl(engine, query, req, false)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_toggle_seq_or_fl(engine, req, false)
     }
     if endpoint == "torrents/filePrio" {
-        return handle_torrents_file_prio(engine, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_file_prio(engine, req)
     }
     if endpoint == "torrents/topPrio" {
-        return handle_torrents_queue_prio(engine, query, req, 0)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_queue_prio(engine, req, 0)
     }
     if endpoint == "torrents/increasePrio" {
-        return handle_torrents_queue_prio(engine, query, req, 1)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_queue_prio(engine, req, 1)
     }
     if endpoint == "torrents/decreasePrio" {
-        return handle_torrents_queue_prio(engine, query, req, 2)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_queue_prio(engine, req, 2)
     }
     if endpoint == "torrents/bottomPrio" {
-        return handle_torrents_queue_prio(engine, query, req, 3)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(r) { return r }
+        return handle_torrents_queue_prio(engine, req, 3)
     }
 
     // Categories & Tags endpoints
     if endpoint == "torrents/categories" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_get_categories(sessions)
     }
     if endpoint == "torrents/createCategory" {
-        return handle_create_or_edit_category(engine, sessions, query, req, false)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_create_or_edit_category(engine, sessions, req, false, allowed_root)
     }
     if endpoint == "torrents/editCategory" {
-        return handle_create_or_edit_category(engine, sessions, query, req, true)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_create_or_edit_category(engine, sessions, req, true, allowed_root)
     }
     if endpoint == "torrents/removeCategories" {
-        return handle_remove_categories(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_remove_categories(engine, sessions, req)
     }
     if endpoint == "torrents/tags" {
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.Read) is .Some(r) { return r }
         return handle_get_tags(engine, sessions)
     }
     if endpoint == "torrents/createTags" {
-        return handle_create_tags(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_create_tags(engine, sessions, req)
     }
     if endpoint == "torrents/deleteTags" {
-        return handle_delete_tags(engine, sessions, query, req)
+        if check_qbit_role(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(r) { return r }
+        return handle_delete_tags(engine, sessions, req)
     }
 
     http.Response.text(404u16, "Not Found")
@@ -483,34 +1042,56 @@ priv fn handle_qbit_request_inner(
 priv fn handle_auth_login(
     cfg: bitblood.config.DaemonConfig,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Clock, std.sys.Random } {
-    let params = extract_request_params(query, req)
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // Login credentials MUST come from POST body only (never URL query string).
+    let params = extract_body_params(req)
     let username = param_get(params, "username") ?? ""
     let password = param_get(params, "password") ?? ""
 
-    let authed = if !cfg.rpc_authentication_required {
-        true
-    } else {
+    let sess_role = bitblood.auth.UserRole.Admin
+    let sess_root = ""
+
+    if cfg.multi_user_enabled {
+        let store = match try bitblood.auth.load_auth_store_strict(cfg.config_dir) {
+            .Ok(s) => s,
+            .Err(_) => {
+                return http.Response.text(500u16, "Internal Server Error")
+                    .with_header("Content-Type", "text/plain; charset=utf-8")
+            }
+        }
+        if !store.verify_password(username, password) {
+            return text_ok("Fails.")
+        }
+        let .Some(acct) = store.find_user(username) else {
+            return text_ok("Fails.")
+        }
+        if !acct.enabled {
+            return text_ok("Fails.")
+        }
+        sess_role = acct.role
+        sess_root = acct.allowed_root.clone()
+    } else if cfg.rpc_authentication_required {
+        // Fail closed if rpc_password is empty while authentication is required.
+        if cfg.rpc_password.is_empty() {
+            return text_ok("Fails.")
+        }
         let user_ok = std.crypto.ct_eq(std.bytes.of_str(username), std.bytes.of_str(cfg.rpc_username))
         let pass_ok = bitblood.config.verify_rpc_password(cfg.rpc_password, password)
-        user_ok && pass_ok
-    }
-
-    if !authed {
-        return text_ok("Fails.")
+        if !(user_ok && pass_ok) {
+            return text_ok("Fails.")
+        }
     }
 
     let now_s = bitblood.engine.now_unix_secs()
     let sid_opt = std.sync.Shared.with_mutex(sessions) { mut st =>
-        st.create_session(username, now_s)
+        st.create_session_with_auth(username, sess_role, sess_root, now_s)
     }
     let .Some(sid) = sid_opt else {
         return http.Response.text(500u16, "Internal Server Error")
             .with_header("Content-Type", "text/plain; charset=utf-8")
     }
-    let cookie = "SID=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECS}"
+    let cookie = "SID=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_SECS}"
     text_ok("Ok.")
         .with_header("Set-Cookie", cookie)
 }
@@ -526,19 +1107,28 @@ priv fn handle_auth_logout(
         }
     }
     text_ok("Ok.")
-        .with_header("Set-Cookie", "SID=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        .with_header("Set-Cookie", "SID=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
 }
 
 // --- App Handlers ---
+
+priv fn bps_to_kbps_clamped(v: u64) -> u64 {
+    let kbps = v / 1000 + (if v % 1000 > 0 { 1 } else { 0 })
+    std.num.min(kbps, bitblood.config.MAX_SPEED_LIMIT_KBPS)
+}
+
+priv fn kbps_to_bps_safe(kbps: u64) -> u64 {
+    std.num.min(kbps, bitblood.config.MAX_SPEED_LIMIT_KBPS) * 1000
+}
 
 priv fn handle_app_preferences(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
 ) -> http.Response {
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let dl_lim: u64 = if cfg.speed_limit_down_enabled { cfg.speed_limit_down_kbps * 1000 } else { 0 }
-    let up_lim: u64 = if cfg.speed_limit_up_enabled { cfg.speed_limit_up_kbps * 1000 } else { 0 }
-    let alt_dl: u64 = cfg.alt_speed_down * 1000
-    let alt_up: u64 = cfg.alt_speed_up * 1000
+    let dl_lim: u64 = if cfg.speed_limit_down_enabled { kbps_to_bps_safe(cfg.speed_limit_down_kbps) } else { 0 }
+    let up_lim: u64 = if cfg.speed_limit_up_enabled { kbps_to_bps_safe(cfg.speed_limit_up_kbps) } else { 0 }
+    let alt_dl: u64 = kbps_to_bps_safe(cfg.alt_speed_down)
+    let alt_up: u64 = kbps_to_bps_safe(cfg.alt_speed_up)
     let enc_num: i64 = if cfg.encryption == "required" {
         1
     } else if cfg.encryption == "tolerated" {
@@ -547,7 +1137,8 @@ priv fn handle_app_preferences(
         0
     }
     let ratio = cfg.seed_ratio_limit_x100.to_f64() / 100.0
-    let max_active = cfg.download_queue_size * 2
+    let clamped_q = std.num.min(cfg.download_queue_size, bitblood.config.MAX_DOWNLOAD_QUEUE_SIZE)
+    let max_active = clamped_q * 2
 
     let out = std.bytes.Bytes.new()
     out.push_str("{")
@@ -573,8 +1164,8 @@ priv fn handle_app_preferences(
     out.push_str("\"alt_up_limit\":${alt_up},")
     out.push_str("\"scheduler_enabled\":${json_bool(cfg.alt_speed_time_enabled)},")
     out.push_str("\"queueing_enabled\":${json_bool(cfg.download_queue_enabled)},")
-    out.push_str("\"max_active_downloads\":${cfg.download_queue_size},")
-    out.push_str("\"max_active_uploads\":${cfg.download_queue_size},")
+    out.push_str("\"max_active_downloads\":${clamped_q},")
+    out.push_str("\"max_active_uploads\":${clamped_q},")
     out.push_str("\"max_active_torrents\":${max_active},")
     out.push_str("\"start_paused_enabled\":${json_bool(!cfg.start_added_torrents)},")
     out.push_str("\"max_ratio_enabled\":${json_bool(cfg.seed_ratio_limited)},")
@@ -590,24 +1181,23 @@ priv fn handle_app_preferences(
 
 priv fn handle_app_set_preferences(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
+    user_allowed_root: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let json_raw_opt = param_get(params, "json")
     let raw_str = if json_raw_opt is .Some(s) {
         s
     } else {
-        try {
-            std.text.from_utf8_slice(req.body_bytes())?
-        } catch {
-            _ => "",
+        match try std.text.from_utf8_slice(req.body_bytes()) {
+            .Ok(s) => s,
+            .Err(std.Malformed { .. }) => "",
         }
     }
     let root_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(raw_str)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = root_opt else {
         return http.Response.text(400u16, "Invalid JSON")
@@ -617,11 +1207,12 @@ priv fn handle_app_set_preferences(
     }
 
     let cur_cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let allowed: Vec<str> = [cur_cfg.download_dir.clone(), cur_cfg.incomplete_dir.clone()]
+    let base_allowed: Vec<str> = [cur_cfg.download_dir.clone(), cur_cfg.incomplete_dir.clone()]
+    let allowed = bitblood.rpc.apply_user_allowed_root(base_allowed, user_allowed_root)
 
     let save_path_opt: Option<str> = .None
     if j_str(root, "save_path") is .Some(sp) {
-        let .Some(confined) = bitblood.rpc.validate_confined_path(sp, allowed.clone()) else {
+        let .Some(confined) = bitblood.rpc.validate_confined_path(sp, allowed) else {
             return http.Response.text(400u16, "Invalid save_path")
         }
         save_path_opt = .Some(confined)
@@ -637,10 +1228,23 @@ priv fn handle_app_set_preferences(
     let now_s = bitblood.engine.now_unix_secs()
     let now_ns = std.sys.Clock.now()
     let (updated_cfg, db_path, q_rows) = std.sync.Shared.with_mutex(engine) { mut eng =>
-        if save_path_opt is .Some(sp) { eng.config.download_dir = sp }
-        if temp_path_opt is .Some(tp) { eng.config.incomplete_dir = tp }
-        if j_bool(root, "temp_path_enabled") is .Some(v) { eng.config.incomplete_dir_enabled = v }
-        if j_bool(root, "incomplete_files_ext") is .Some(v) { eng.config.rename_partial_files = v }
+        let path_policy_changed = false
+        if save_path_opt is .Some(sp) {
+            if eng.config.download_dir != sp { path_policy_changed = true }
+            eng.config.download_dir = sp
+        }
+        if temp_path_opt is .Some(tp) {
+            if eng.config.incomplete_dir != tp { path_policy_changed = true }
+            eng.config.incomplete_dir = tp
+        }
+        if j_bool(root, "temp_path_enabled") is .Some(v) {
+            if eng.config.incomplete_dir_enabled != v { path_policy_changed = true }
+            eng.config.incomplete_dir_enabled = v
+        }
+        if j_bool(root, "incomplete_files_ext") is .Some(v) {
+            if eng.config.rename_partial_files != v { path_policy_changed = true }
+            eng.config.rename_partial_files = v
+        }
         if j_u64(root, "listen_port") is .Some(v) {
             if v <= 65535 { eng.config.peer_port = v.to_u16() }
         }
@@ -657,16 +1261,22 @@ priv fn handle_app_set_preferences(
                 eng.config.encryption = "preferred"
             }
         }
-        if j_u64(root, "max_connec") is .Some(v) { eng.config.peer_limit_global = v }
-        if j_u64(root, "max_connec_per_torrent") is .Some(v) { eng.config.peer_limit_per_torrent = v }
-        if j_u64(root, "max_uploads_per_torrent") is .Some(v) { eng.config.upload_slots_per_torrent = v }
+        if j_u64(root, "max_connec") is .Some(v) {
+            eng.config.peer_limit_global = std.num.min(v, bitblood.config.MAX_PEER_LIMIT)
+        }
+        if j_u64(root, "max_connec_per_torrent") is .Some(v) {
+            eng.config.peer_limit_per_torrent = std.num.min(v, bitblood.config.MAX_PEER_LIMIT)
+        }
+        if j_u64(root, "max_uploads_per_torrent") is .Some(v) {
+            eng.config.upload_slots_per_torrent = std.num.min(v, bitblood.config.MAX_PEER_LIMIT)
+        }
         if j_i64(root, "dl_limit") is .Some(v) {
             if v <= 0 {
                 eng.config.speed_limit_down_enabled = false
                 eng.config.speed_limit_down_kbps = 0
             } else {
                 eng.config.speed_limit_down_enabled = true
-                eng.config.speed_limit_down_kbps = (v.to_u64() + 999) / 1000
+                eng.config.speed_limit_down_kbps = bps_to_kbps_clamped(v.to_u64())
             }
         }
         if j_i64(root, "up_limit") is .Some(v) {
@@ -675,21 +1285,31 @@ priv fn handle_app_set_preferences(
                 eng.config.speed_limit_up_kbps = 0
             } else {
                 eng.config.speed_limit_up_enabled = true
-                eng.config.speed_limit_up_kbps = (v.to_u64() + 999) / 1000
+                eng.config.speed_limit_up_kbps = bps_to_kbps_clamped(v.to_u64())
             }
         }
-        if j_u64(root, "alt_dl_limit") is .Some(v) { eng.config.alt_speed_down = (v + 999) / 1000 }
-        if j_u64(root, "alt_up_limit") is .Some(v) { eng.config.alt_speed_up = (v + 999) / 1000 }
+        if j_u64(root, "alt_dl_limit") is .Some(v) { eng.config.alt_speed_down = bps_to_kbps_clamped(v) }
+        if j_u64(root, "alt_up_limit") is .Some(v) { eng.config.alt_speed_up = bps_to_kbps_clamped(v) }
         if j_bool(root, "scheduler_enabled") is .Some(v) { eng.config.alt_speed_time_enabled = v }
         if j_bool(root, "queueing_enabled") is .Some(v) { eng.config.download_queue_enabled = v }
-        if j_u64(root, "max_active_downloads") is .Some(v) { eng.config.download_queue_size = v }
+        if j_u64(root, "max_active_downloads") is .Some(v) {
+            eng.config.download_queue_size = std.num.min(v, bitblood.config.MAX_DOWNLOAD_QUEUE_SIZE)
+        }
         if j_bool(root, "start_paused_enabled") is .Some(v) { eng.config.start_added_torrents = !v }
         if j_bool(root, "max_ratio_enabled") is .Some(v) { eng.config.seed_ratio_limited = v }
         if j_f64(root, "max_ratio") is .Some(v) {
-            if v >= 0.0 { eng.config.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
+            if v >= 0.0 && v <= 1000000.0 { eng.config.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
         }
         if j_bool(root, "max_inactive_seeding_time_enabled") is .Some(v) { eng.config.seed_idle_limited = v }
-        if j_u64(root, "max_inactive_seeding_time") is .Some(v) { eng.config.seed_idle_limit = v }
+        if j_u64(root, "max_inactive_seeding_time") is .Some(v) {
+            eng.config.seed_idle_limit = std.num.min(v, bitblood.config.MAX_SEED_IDLE_LIMIT_MIN)
+        }
+
+        if path_policy_changed {
+            for ti in 0..eng.torrents.len() {
+                eng.torrents[ti].meta_gen += 1
+            }
+        }
 
         eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
         eng.set_global_seed_idle(eng.config.seed_idle_limited, eng.config.seed_idle_limit)
@@ -697,6 +1317,7 @@ priv fn handle_app_set_preferences(
         eng.sync_rate_limiters(now_ns)
         eng.mark_server_changed()
         eng.queue_dirty = true
+        eng.coord_wake_seq += 1
         let q_changed = eng.enforce_download_queue()
         let rows: Vec<bitblood.state.SavedTorrent> = []
         for qi in 0..q_changed.len() {
@@ -712,7 +1333,7 @@ priv fn handle_app_set_preferences(
         try {
             bitblood.config.save_settings(updated_cfg)?
         } catch {
-            _ => (),
+            std.sys.IoError { .. } => return http.Response.text(500u16, "Failed to persist settings"),
         }
     }
     text_ok("")
@@ -726,7 +1347,7 @@ priv fn effective_dl_limit_bps(
     let now_s = bitblood.engine.now_unix_secs()
     std.sync.Shared.with_mutex(engine) { eng =>
         let (dl_en, dl_kbps, _, _) = eng.effective_speed_limits(now_s)
-        if dl_en { dl_kbps * 1000 } else { 0 }
+        if dl_en { kbps_to_bps_safe(dl_kbps) } else { 0 }
     }
 }
 
@@ -736,7 +1357,7 @@ priv fn effective_ul_limit_bps(
     let now_s = bitblood.engine.now_unix_secs()
     std.sync.Shared.with_mutex(engine) { eng =>
         let (_, _, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
-        if ul_en { ul_kbps * 1000 } else { 0 }
+        if ul_en { kbps_to_bps_safe(ul_kbps) } else { 0 }
     }
 }
 
@@ -753,8 +1374,8 @@ priv fn handle_transfer_info(
         }
         let (cur, _) = eng.current_and_cumulative_stats(now_s)
         let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
-        let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
-        let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
+        let eff_dl: u64 = if dl_en { kbps_to_bps_safe(dl_kbps) } else { 0 }
+        let eff_ul: u64 = if ul_en { kbps_to_bps_safe(ul_kbps) } else { 0 }
         (dls, ups, cur.downloaded_bytes, cur.uploaded_bytes, eff_dl, eff_ul)
     }
     let body = "{\"dl_info_speed\":${dl_speed},\"dl_info_data\":${dl_data},\"up_info_speed\":${up_speed},\"up_info_data\":${up_data},\"dl_rate_limit\":${dl_lim},\"up_rate_limit\":${up_lim},\"dht_nodes\":0,\"connection_status\":\"connected\"}"
@@ -776,13 +1397,14 @@ priv fn handle_toggle_speed_limits_mode(
         let _ = eng.update_alt_speed_state(now_s, now_ns)
         eng.sync_rate_limiters(now_ns)
         eng.mark_server_changed()
+        eng.coord_wake_seq += 1
         eng.config.clone()
     }
     if !updated_cfg.config_dir.is_empty() {
         try {
             bitblood.config.save_settings(updated_cfg)?
         } catch {
-            _ => (),
+            std.sys.IoError { .. } => return http.Response.text(500u16, "Failed to persist settings"),
         }
     }
     text_ok("")
@@ -790,15 +1412,19 @@ priv fn handle_toggle_speed_limits_mode(
 
 priv fn handle_set_transfer_limit(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
     is_download: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let .Some(lim_str) = param_get(params, "limit") else {
         return http.Response.text(400u16, "Missing limit")
     }
-    let lim_opt: Option<i64> = try { .Some(std.num.parse_i64(std.text.trim(lim_str))?) } catch { _ => .None }
+    let lim_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(std.text.trim(lim_str))?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
     let .Some(lim_val) = lim_opt else {
         return http.Response.text(400u16, "Invalid limit")
     }
@@ -807,7 +1433,7 @@ priv fn handle_set_transfer_limit(
     let now_ns = std.sys.Clock.now()
     let updated_cfg = std.sync.Shared.with_mutex(engine) { mut eng =>
         let enabled = lim_val > 0
-        let kbps: u64 = if lim_val > 0 { (lim_val.to_u64() + 999) / 1000 } else { 0 }
+        let kbps: u64 = if lim_val > 0 { bps_to_kbps_clamped(lim_val.to_u64()) } else { 0 }
         if is_download {
             if eng.alt_speed_active {
                 eng.config.alt_speed_down = kbps
@@ -828,13 +1454,14 @@ priv fn handle_set_transfer_limit(
         let _ = eng.update_alt_speed_state(now_s, now_ns)
         eng.sync_rate_limiters(now_ns)
         eng.mark_server_changed()
+        eng.coord_wake_seq += 1
         eng.config.clone()
     }
     if !updated_cfg.config_dir.is_empty() {
         try {
             bitblood.config.save_settings(updated_cfg)?
         } catch {
-            _ => (),
+            std.sys.IoError { .. } => return http.Response.text(500u16, "Failed to persist settings"),
         }
     }
     text_ok("")
@@ -858,7 +1485,12 @@ priv fn parse_rid_fast(query: str, req: http.Request) -> i64 {
     }
     let params = extract_request_params(query, req)
     if param_get(params, "rid") is .Some(s) {
-        try { std.num.parse_i64(std.text.trim(s))? } catch { _ => 0 }
+        try {
+            std.num.parse_i64(std.text.trim(s))?
+        } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow => 0,
+        }
     } else {
         0
     }
@@ -928,30 +1560,37 @@ priv fn handle_sync_maindata(
         (eng.state_version, eng.server_state_rev, eng.removed_torrents_min_rev, eng.config.download_dir.clone())
     }
 
-    let (cp_opt, cur_qbit_rev, next_rid, cached_free_opt, has_cats, cat_map, cats, base_tags): (
+    let (cp_opt, cur_qbit_rev, next_rid, cached_free_opt, has_cats, cat_map, cats, base_tags, rm_cats, rm_tags, rm_meta_min_rev): (
         Option<SyncCheckpoint>,
         u64,
         i64,
         Option<u64>,
         bool,
-        Map<str, str>,
+        std.SecureMap<str, str>,
         Vec<QbitCategory>,
         Vec<str>,
+        Vec<str>,
+        Vec<str>,
+        u64,
     ) = std.sync.Shared.with_mutex(sessions) { mut st =>
         let found_cp = find_sync_checkpoint(st.sync_checkpoints, client_rid)
         let qrev = st.qbit_meta_rev
+        let meta_min = st.removed_meta_min_rev
         st.rid_counter += 1
         let nrid = st.rid_counter
         record_sync_checkpoint(mut st, nrid, cur_eng_rev, qrev)
 
         // O(1) idle delta fast path: NOTHING changed since client_rid!
         let is_unchanged = if found_cp is .Some(cp) {
-            cp.engine_rev == cur_eng_rev && cp.qbit_meta_rev == qrev && rm_min_rev <= cp.engine_rev
+            cp.engine_rev == cur_eng_rev
+                && cp.qbit_meta_rev == qrev
+                && rm_min_rev <= cp.engine_rev
+                && meta_min <= cp.qbit_meta_rev
         } else {
             false
         }
         if is_unchanged {
-            return (found_cp, qrev, nrid, Option.None, false, Map.new(), [], [])
+            return (found_cp, qrev, nrid, Option.None, false, std.SecureMap.with_key(qbit_sip_key()), [], [], [], [], meta_min)
         }
 
         let cf: Option<u64> = if st.cached_free_space_at_s > 0
@@ -963,8 +1602,9 @@ priv fn handle_sync_maindata(
         } else {
             .None
         }
+        let prev_qrev: u64 = if found_cp is .Some(cp) { cp.qbit_meta_rev } else { 0 }
         let need_cats_meta = if found_cp is .Some(cp) {
-            qrev > cp.qbit_meta_rev || rm_min_rev > cp.engine_rev
+            qrev > cp.qbit_meta_rev || rm_min_rev > cp.engine_rev || meta_min > cp.qbit_meta_rev
         } else {
             true
         }
@@ -981,19 +1621,43 @@ priv fn handle_sync_maindata(
             []
         }
         let t_copy: Vec<str> = if need_cats_meta { st.tags.clone() } else { [] }
-        let (hc, cmap): (bool, Map<str, str>) = if st.torrent_categories.len() == 0 {
-            (false, Map.new())
+        let rm_c: Vec<str> = []
+        let rm_t: Vec<str> = []
+        if found_cp.is_some() && qrev > prev_qrev {
+            for ri in 0..st.removed_categories_log.len() {
+                if st.removed_categories_log[ri].0 > prev_qrev {
+                    let cname = st.removed_categories_log[ri].1
+                    if find_category_idx(st.categories, cname).is_none() && !rm_c.contains(cname) {
+                        rm_c.push(cname.clone())
+                    }
+                }
+            }
+            for ri in 0..st.removed_tags_log.len() {
+                if st.removed_tags_log[ri].0 > prev_qrev {
+                    let tname = st.removed_tags_log[ri].1
+                    if !st.tags.contains(tname) && !rm_t.contains(tname) {
+                        rm_t.push(tname.clone())
+                    }
+                }
+            }
+        }
+        let (hc, cmap): (bool, std.SecureMap<str, str>) = if st.torrent_categories.len() == 0 {
+            (false, std.SecureMap.with_key(qbit_sip_key()))
         } else {
-            let m: Map<str, str> = Map.new()
+            let m: std.SecureMap<str, str> = std.SecureMap.with_key(qbit_sip_key())
             st.torrent_categories.for_each { k, v => m.insert(k.clone(), v.clone()) }
             (true, move m)
         }
-        (found_cp, qrev, nrid, cf, hc, move cmap, move c_copy, move t_copy)
+        (found_cp, qrev, nrid, cf, hc, move cmap, move c_copy, move t_copy, move rm_c, move rm_t, meta_min)
     }
 
     // Fast O(1) idle delta return (~32 bytes, ZERO torrent iteration, ZERO disk/df calls!).
     if cp_opt is .Some(cp) {
-        if cp.engine_rev == cur_eng_rev && cp.qbit_meta_rev == cur_qbit_rev && rm_min_rev <= cp.engine_rev {
+        if cp.engine_rev == cur_eng_rev
+            && cp.qbit_meta_rev == cur_qbit_rev
+            && rm_min_rev <= cp.engine_rev
+            && rm_meta_min_rev <= cp.qbit_meta_rev
+        {
             let out = std.bytes.Bytes.with_capacity(48)
             out.push_str("{\"rid\":")
             out.push_i64(next_rid)
@@ -1002,7 +1666,11 @@ priv fn handle_sync_maindata(
         }
     }
 
-    let is_full = if cp_opt is .Some(cp) { rm_min_rev > cp.engine_rev } else { true }
+    let is_full = if cp_opt is .Some(cp) {
+        rm_min_rev > cp.engine_rev || rm_meta_min_rev > cp.qbit_meta_rev
+    } else {
+        true
+    }
     let prev_eng_rev: u64 = if cp_opt is .Some(cp) { cp.engine_rev } else { 0 }
     let prev_qbit_rev: u64 = if cp_opt is .Some(cp) { cp.qbit_meta_rev } else { 0 }
     let include_server_state = is_full || cur_server_rev > prev_eng_rev
@@ -1013,11 +1681,9 @@ priv fn handle_sync_maindata(
     } else if cached_free_opt is .Some(fb) {
         fb
     } else {
-        let fresh: u64 = try {
-            let fs = bitblood.storage.free_space(dl_dir)?
-            fs.free_bytes
-        } catch {
-            _ => 0,
+        let fresh: u64 = match try bitblood.storage.free_space(dl_dir) {
+            .Ok(fs) => fs.free_bytes,
+            .Err(_) => 0,
         }
         std.sync.Shared.with_mutex(sessions) { mut st =>
             st.cached_free_space_bytes = fresh
@@ -1051,12 +1717,16 @@ priv fn handle_sync_maindata(
         }
     }
 
-    let (body, full_suffix_opt): (str, Option<str>) = std.sync.Shared.with_mutex(engine) { mut eng =>
+    // Read the authoritative `serialized_eng_rev` from the SAME engine lock that builds the payload!
+    let (body, full_suffix_opt, serialized_eng_rev): (str, Option<str>, u64) = std.sync.Shared.with_mutex(engine) { mut eng =>
+        let snap_eng_rev = eng.state_version
+        let eff_full = is_full || (cp_opt is .Some(cp) && eng.removed_torrents_min_rev > cp.engine_rev)
+        let eff_server_state = eff_full || eng.server_state_rev > prev_eng_rev
         let n = eng.torrents.len()
-        let cap: u64 = if is_full { n * 960 + 640 } else { 2048 }
+        let cap: u64 = if eff_full { n * 960 + 640 } else { 2048 }
         let suffix_buf = std.bytes.Bytes.with_capacity(cap)
 
-        if include_server_state {
+        if eff_server_state {
             let dls: u64 = 0
             let ups: u64 = 0
             let peers_total: u64 = 0
@@ -1067,8 +1737,8 @@ priv fn handle_sync_maindata(
             }
             let (cur, cum) = eng.current_and_cumulative_stats(now_s)
             let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
-            let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
-            let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
+            let eff_dl: u64 = if dl_en { kbps_to_bps_safe(dl_kbps) } else { 0 }
+            let eff_ul: u64 = if ul_en { kbps_to_bps_safe(ul_kbps) } else { 0 }
             suffix_buf.push_str(",\"server_state\":")
             push_qbit_server_state(
                 mut suffix_buf,
@@ -1093,7 +1763,7 @@ priv fn handle_sync_maindata(
         let frag = std.bytes.Bytes.with_capacity(1024)
         for i in 0..n {
             let rev = eng.torrents[i].updated_rev
-            let changed = is_full || rev > prev_eng_rev || cur_qbit_rev > prev_qbit_rev
+            let changed = eff_full || rev > prev_eng_rev || cur_qbit_rev > prev_qbit_rev
             if !changed {
                 continue
             }
@@ -1120,7 +1790,7 @@ priv fn handle_sync_maindata(
             } else {
                 let cat = if has_cats {
                     let h_low = fast_ascii_lower(eng.torrents[i].info_hash_hex)
-                    if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                    if cat_map.get_view_str(h_low) is .Some(c) { c.to_owned() } else { "" }
                 } else {
                     ""
                 }
@@ -1141,12 +1811,12 @@ priv fn handle_sync_maindata(
         }
         if emitted_t > 0 {
             suffix_buf.push_byte('}')
-        } else if is_full {
+        } else if eff_full {
             suffix_buf.push_str(",\"torrents\":{}")
         }
 
         // Emit `torrents_removed` in delta responses when torrents were deleted since prev_eng_rev.
-        if !is_full && eng.removed_torrents_log.len() > 0 {
+        if !eff_full && eng.removed_torrents_log.len() > 0 {
             let emitted_rm: u64 = 0
             for ri in 0..eng.removed_torrents_log.len() {
                 let (rm_rev, rm_hash) = eng.removed_torrents_log[ri]
@@ -1178,12 +1848,28 @@ priv fn handle_sync_maindata(
             sort_strings(mut tags)
             suffix_buf.push_str(",\"categories\":")
             encode_categories_json(cats, mut suffix_buf)
+            if !eff_full && rm_cats.len() > 0 {
+                suffix_buf.push_str(",\"categories_removed\":[")
+                for ci in 0..rm_cats.len() {
+                    if ci > 0 { suffix_buf.push_byte(',') }
+                    push_qbit_json_str(mut suffix_buf, rm_cats[ci])
+                }
+                suffix_buf.push_byte(']')
+            }
             suffix_buf.push_str(",\"tags\":[")
             for ti in 0..tags.len() {
                 if ti > 0 { suffix_buf.push_byte(',') }
                 push_qbit_json_str(mut suffix_buf, tags[ti])
             }
             suffix_buf.push_byte(']')
+            if !eff_full && rm_tags.len() > 0 {
+                suffix_buf.push_str(",\"tags_removed\":[")
+                for ti in 0..rm_tags.len() {
+                    if ti > 0 { suffix_buf.push_byte(',') }
+                    push_qbit_json_str(mut suffix_buf, rm_tags[ti])
+                }
+                suffix_buf.push_byte(']')
+            }
         }
 
         suffix_buf.push_byte('}')
@@ -1192,21 +1878,25 @@ priv fn handle_sync_maindata(
         out.push_str("{\"rid\":")
         out.push_i64(next_rid)
         out.push_str(",\"full_update\":")
-        out.push_str(json_bool(is_full))
+        out.push_str(json_bool(eff_full))
         out.push_str(suffix_str)
         let full_body = out.into_str() ?? "{}"
-        let cache_opt: Option<str> = if is_full && eng.state_version == cur_eng_rev {
+        let cache_opt: Option<str> = if eff_full {
             .Some(move suffix_str)
         } else {
             .None
         }
-        (move full_body, move cache_opt)
+        (move full_body, move cache_opt, snap_eng_rev)
     }
 
-    if full_suffix_opt is .Some(sfx) {
-        std.sync.Shared.with_mutex(sessions) { mut st =>
+    std.sync.Shared.with_mutex(sessions) { mut st =>
+        // Reconcile the checkpoint to the EXACT engine_rev serialized above (zero TOCTOU gap!).
+        if serialized_eng_rev != cur_eng_rev {
+            update_sync_checkpoint_rev(mut st, next_rid, serialized_eng_rev, cur_qbit_rev)
+        }
+        if full_suffix_opt is .Some(sfx) {
             if st.qbit_meta_rev == cur_qbit_rev {
-                st.maindata_full_eng_rev = cur_eng_rev
+                st.maindata_full_eng_rev = serialized_eng_rev
                 st.maindata_full_qrev = cur_qbit_rev
                 st.maindata_full_free = free_bytes
                 st.maindata_full_now_s = now_s
@@ -1232,19 +1922,19 @@ priv fn handle_torrents_info(
     // 2) Incremental per-torrent cached prefix assembly on 1-torrent mutation or 1s clock tick!
     if query.is_empty() && req.body_bytes().len() == 0 {
         let cur_eng_rev = std.sync.Shared.with_mutex(engine) { eng => eng.state_version }
-        let (cached_hit, cur_qrev, has_cats, cat_map): (Option<str>, u64, bool, Map<str, str>) =
+        let (cached_hit, cur_qrev, has_cats, cat_map): (Option<str>, u64, bool, std.SecureMap<str, str>) =
             std.sync.Shared.with_mutex(sessions) { st =>
                 if st.info_cache_eng_rev == cur_eng_rev
                     && st.info_cache_qrev == st.qbit_meta_rev
                     && st.info_cache_now_s == now_s
                     && !st.info_cache_body.is_empty()
                 {
-                    return (.Some(st.info_cache_body.clone()), st.qbit_meta_rev, false, Map.new())
+                    return (.Some(st.info_cache_body.clone()), st.qbit_meta_rev, false, std.SecureMap.with_key(qbit_sip_key()))
                 }
                 if st.torrent_categories.len() == 0 {
-                    (.None, st.qbit_meta_rev, false, Map.new())
+                    (.None, st.qbit_meta_rev, false, std.SecureMap.with_key(qbit_sip_key()))
                 } else {
-                    let m: Map<str, str> = Map.new()
+                    let m: std.SecureMap<str, str> = std.SecureMap.with_key(qbit_sip_key())
                     st.torrent_categories.for_each { k, v => m.insert(k.clone(), v.clone()) }
                     (.None, st.qbit_meta_rev, true, move m)
                 }
@@ -1269,7 +1959,7 @@ priv fn handle_torrents_info(
                 } else {
                     let cat = if has_cats {
                         let h_low = fast_ascii_lower(eng.torrents[i].info_hash_hex)
-                        if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                        if cat_map.get_view_str(h_low) is .Some(c) { c.to_owned() } else { "" }
                     } else {
                         ""
                     }
@@ -1312,12 +2002,12 @@ priv fn handle_torrents_info(
     let sort_field = param_get(params, "sort") ?? ""
     let reverse = (param_get(params, "reverse") ?? "false") == "true"
     let limit_opt: Option<i64> = if param_get(params, "limit") is .Some(s) {
-        try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+        try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
     } else {
         .None
     }
     let offset_opt: Option<i64> = if param_get(params, "offset") is .Some(s) {
-        try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+        try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
     } else {
         .None
     }
@@ -1340,7 +2030,6 @@ priv fn handle_torrents_info(
         .None
     }
 
-    let now_s = bitblood.engine.now_unix_secs()
     let (_, _, _, _, _, _, _, _, _, _, _, _, all_items) = collect_engine_state_for_qbit(engine, sessions, now_s)
 
     let filtered_idx: Vec<u64> = []
@@ -1376,11 +2065,16 @@ priv fn handle_torrents_info(
         reverse_u64_vec(mut filtered_idx)
     }
 
+    // Overflow-safe offset & limit slicing (guards against `offset == i64::MIN` and `limit == i64::MAX`).
     let total = filtered_idx.len()
     let start_idx: u64 = if offset_opt is .Some(off) {
         if off < 0 {
-            let abs_off = (0 - off).to_u64()
-            if abs_off >= total { 0 } else { total - abs_off }
+            if off == std.i64.MIN || off <= -(total.to_i64()) {
+                0
+            } else {
+                let abs_off = (-off).to_u64()
+                if abs_off >= total { 0 } else { total - abs_off }
+            }
         } else {
             let uoff = off.to_u64()
             if uoff >= total { total } else { uoff }
@@ -1392,8 +2086,9 @@ priv fn handle_torrents_info(
         if lim <= 0 {
             start_idx
         } else {
-            let cand = start_idx + lim.to_u64()
-            if cand > total { total } else { cand }
+            let rem = total - start_idx
+            let ulim = lim.to_u64()
+            if ulim >= rem { total } else { start_idx + ulim }
         }
     } else {
         total
@@ -1507,7 +2202,12 @@ priv fn handle_torrent_files(
             let parts = std.text.split(idxs_s, "|")
             let out_i: Vec<u64> = []
             for i in 0..parts.len() {
-                let parsed_idx: Option<u64> = try { .Some(std.num.parse_u64(std.text.trim(parts[i]))?) } catch { _ => .None }
+                let parsed_idx: Option<u64> = try {
+                    .Some(std.num.parse_u64(std.text.trim(parts[i]))?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow => .None,
+                }
                 if parsed_idx is .Some(n) {
                     out_i.push(n)
                 }
@@ -1535,16 +2235,18 @@ priv fn handle_torrent_files(
                 }
                 if emitted > 0 { out.push_byte(',') }
                 let f = m.files[fi]
-                let rel_name = if m.is_multi_file {
-                    let cur = m.name.clone()
+                let rel_buf = std.bytes.Bytes.new()
+                rel_buf.push_str(m.name)
+                if m.is_multi_file {
                     for pi in 0..f.path.len() {
-                        cur = "${cur}/${f.path[pi]}"
+                        rel_buf.push_byte('/')
+                        rel_buf.push_str(f.path[pi])
                     }
-                    cur
-                } else {
-                    m.name.clone()
                 }
-                let done_bytes = if t.picker is .Some(p) {
+                let rel_name = try { rel_buf.to_str()? } catch { std.Malformed { .. } => m.name.clone() }
+                let done_bytes = if t.finalized {
+                    f.length
+                } else if t.picker is .Some(p) {
                     compute_file_bytes_completed(f.offset, f.length, m.piece_length, p.have)
                 } else {
                     0
@@ -1737,13 +2439,13 @@ priv fn handle_torrent_peers(
     json_ok(body)
 }
 
-// --- Torrents Add & Mutation Handlers ---
+// --- Torrents Add & Mutation Handlers (POST body params only) ---
 
 priv fn handle_torrents_add(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
+    user_allowed_root: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let raw_body = req.body_bytes()
     if raw_body.len() > bitblood.rpc.MAX_TORRENT_BYTES + MAX_MULTIPART_OVERHEAD {
@@ -1751,7 +2453,7 @@ priv fn handle_torrents_add(
     }
 
     let ct = req.header("content-type") ?? (req.header("Content-Type") ?? "")
-    let fields: Vec<(str, str)> = parse_form_urlencoded(query)
+    let fields: Vec<(str, str)> = []
     let uploaded_torrents: Vec<Vec<u8>> = []
 
     if extract_multipart_boundary(ct) is .Some(boundary) {
@@ -1766,19 +2468,17 @@ priv fn handle_torrents_add(
                     uploaded_torrents.push(p.data.clone())
                 }
             } else {
-                let val_str = try {
-                    std.text.from_utf8_slice(p.data)?
-                } catch {
-                    _ => "",
+                let val_str = match try std.text.from_utf8_slice(p.data) {
+                    .Ok(s) => s,
+                    .Err(std.Malformed { .. }) => "",
                 }
                 fields.push((p.name.clone(), val_str))
             }
         }
     } else {
-        let body_str = try {
-            std.text.from_utf8_slice(raw_body)?
-        } catch {
-            _ => "",
+        let body_str = match try std.text.from_utf8_slice(raw_body) {
+            .Ok(s) => s,
+            .Err(std.Malformed { .. }) => "",
         }
         let body_pairs = parse_form_urlencoded(body_str)
         for i in 0..body_pairs.len() {
@@ -1787,13 +2487,18 @@ priv fn handle_torrents_add(
     }
 
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let base_allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let allowed = bitblood.rpc.apply_user_allowed_root(base_allowed, user_allowed_root)
 
     let category = std.text.trim(param_get(fields, "category") ?? "")
+    if category.len() > MAX_CATEGORY_OR_TAG_LEN {
+        return http.Response.text(400u16, "Category name too long")
+    }
     let savepath_raw = std.text.trim(param_get(fields, "savepath") ?? "")
     let dl_dir: Option<str> = if !savepath_raw.is_empty() {
         let .Some(confined) = bitblood.rpc.validate_confined_path(savepath_raw, allowed) else {
-            return http.Response.text(400u16, "Fails.")
+            let status_code = if !user_allowed_root.is_empty() { 403u16 } else { 400u16 }
+            return http.Response.text(status_code, "Fails.")
         }
         .Some(confined)
     } else if !category.is_empty() {
@@ -1804,15 +2509,32 @@ priv fn handle_torrents_add(
             if !cp.is_empty() {
                 if bitblood.rpc.validate_confined_path(cp, allowed) is .Some(confined) {
                     .Some(confined)
+                } else if !user_allowed_root.is_empty() {
+                    return http.Response.text(403u16, "Fails.")
                 } else {
                     .None
                 }
+            } else if !user_allowed_root.is_empty() {
+                let .Some(confined_u) = bitblood.rpc.validate_confined_path(user_allowed_root, allowed) else {
+                    return http.Response.text(403u16, "Fails.")
+                }
+                .Some(confined_u)
             } else {
                 .None
             }
+        } else if !user_allowed_root.is_empty() {
+            let .Some(confined_u) = bitblood.rpc.validate_confined_path(user_allowed_root, allowed) else {
+                return http.Response.text(403u16, "Fails.")
+            }
+            .Some(confined_u)
         } else {
             .None
         }
+    } else if !user_allowed_root.is_empty() {
+        let .Some(confined_u) = bitblood.rpc.validate_confined_path(user_allowed_root, allowed) else {
+            return http.Response.text(403u16, "Fails.")
+        }
+        .Some(confined_u)
     } else {
         .None
     }
@@ -1837,7 +2559,7 @@ priv fn handle_torrents_add(
     }
 
     let tags_raw = param_get(fields, "tags") ?? ""
-    let labels = split_csv_trimmed(tags_raw)
+    let labels = split_csv_trimmed_bounded(tags_raw)
 
     let added_count: u64 = 0
     let added_hashes: Vec<str> = []
@@ -1882,7 +2604,7 @@ priv fn handle_torrents_add(
                     }
                 }
             } else if low.starts_with("http://") || low.starts_with("https://") {
-                if bitblood.rpc.fetch_torrent_url(u) is .Ok(raw_t) {
+                if bitblood.rpc.fetch_torrent_url_with_policy(u, cfg.allow_private_http) is .Ok(raw_t) {
                     let add_res: Result<bitblood.engine.AddResult, bitblood_proto.metainfo.MetainfoError> =
                         std.sync.Shared.with_mutex(engine) { mut eng =>
                             try eng.add_torrent_bytes(raw_t, dl_dir.clone(), paused, labels.clone())
@@ -1910,7 +2632,7 @@ priv fn handle_torrents_add(
     if !category.is_empty() || labels.len() > 0 {
         std.sync.Shared.with_mutex(sessions) { mut st =>
             if !category.is_empty() {
-                if find_category_idx(st.categories, category).is_none() {
+                if find_category_idx(st.categories, category).is_none() && st.categories.len() < MAX_CATEGORIES {
                     st.categories.push(QbitCategory { name: category.clone(), save_path: "" })
                 }
                 for hi in 0..added_hashes.len() {
@@ -1918,13 +2640,15 @@ priv fn handle_torrents_add(
                 }
             }
             for li in 0..labels.len() {
-                if !st.tags.contains(labels[li]) {
+                if !st.tags.contains(labels[li]) && st.tags.len() < MAX_TAGS {
                     st.tags.push(labels[li].clone())
                 }
             }
             st.qbit_meta_rev += 1
         }
-        persist_meta(sessions, cfg.config_dir)
+        if persist_meta(sessions, cfg.config_dir) is .Err(msg) {
+            return http.Response.text(500u16, msg)
+        }
     }
 
     text_ok("Ok.")
@@ -1932,16 +2656,16 @@ priv fn handle_torrents_add(
 
 priv fn handle_torrents_start_stop(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
     start: bool,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let ids = resolve_qbit_hashes(engine, hashes)
     if ids.len() > 0 {
         std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.set_status_for_ids(.Some(ids), start)
+            eng.coord_wake_seq += 1
         }
     }
     text_ok("")
@@ -1950,12 +2674,20 @@ priv fn handle_torrents_start_stop(
 priv fn handle_torrents_delete(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
+    role_opt: Option<bitblood.auth.UserRole>,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let del_files = std.text.ascii_lower_str(std.text.trim(param_get(params, "deleteFiles") ?? "false")) == "true"
+    let required_action = if del_files {
+        bitblood.auth.AuthAction.DeleteData
+    } else {
+        bitblood.auth.AuthAction.WriteTorrents
+    }
+    if check_qbit_role(role_opt, required_action) is .Some(err_resp) {
+        return err_resp
+    }
     let (ids, removed_hashes, cfg_dir) = std.sync.Shared.with_mutex(engine) { mut eng =>
         let matched_ids = resolve_hashes_locked(eng, hashes)
         let rm_hashes: Vec<str> = []
@@ -1966,6 +2698,10 @@ priv fn handle_torrents_delete(
         }
         if matched_ids.len() > 0 {
             eng.remove_torrents(matched_ids, del_files)
+            for ri in 0..rm_hashes.len() {
+                let _ = eng.torrent_prefs_cache.remove(rm_hashes[ri])
+            }
+            eng.coord_wake_seq += 1
         }
         (move matched_ids, move rm_hashes, eng.config.config_dir.clone())
     }
@@ -1976,22 +2712,24 @@ priv fn handle_torrents_delete(
             }
             st.qbit_meta_rev += 1
         }
-        persist_meta(sessions, cfg_dir)
+        if persist_meta(sessions, cfg_dir) is .Err(msg) {
+            return http.Response.text(500u16, msg)
+        }
     }
     text_ok("")
 }
 
 priv fn handle_torrents_recheck(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
 ) -> http.Response {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let ids = resolve_qbit_hashes(engine, hashes)
     if ids.len() > 0 {
         std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.verify_torrents(.Some(ids))
+            eng.coord_wake_seq += 1
         }
     }
     text_ok("")
@@ -1999,10 +2737,9 @@ priv fn handle_torrents_recheck(
 
 priv fn handle_torrents_reannounce(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
 ) -> http.Response {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let ids = resolve_qbit_hashes(engine, hashes)
     if ids.len() > 0 {
@@ -2031,10 +2768,10 @@ priv struct QbitMoveJob {
 
 priv fn handle_torrents_set_location(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
+    user_allowed_root: str,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let loc_raw = std.text.trim(param_get(params, "location") ?? "")
     if loc_raw.is_empty() {
@@ -2042,7 +2779,8 @@ priv fn handle_torrents_set_location(
     }
 
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let base_allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let allowed = bitblood.rpc.apply_user_allowed_root(base_allowed, user_allowed_root)
     let .Some(confined_loc) = bitblood.rpc.validate_confined_path(loc_raw, allowed) else {
         return http.Response.text(403u16, "Location outside allowed directories")
     }
@@ -2094,10 +2832,12 @@ priv fn handle_torrents_set_location(
             for mi in 0..moved_ids.len() {
                 if eng.find_by_id(moved_ids[mi]) is .Some(idx) {
                     eng.torrents[idx].download_dir = confined_loc.clone()
+                    eng.torrents[idx].meta_gen += 1
                     eng.mark_torrent_changed(idx)
                     eng.persist_by_index(idx)
                 }
             }
+            eng.coord_wake_seq += 1
         }
     }
 
@@ -2110,12 +2850,11 @@ priv fn handle_torrents_set_location(
 priv fn handle_torrents_add_tags(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
-    let add_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    let add_tags = split_csv_trimmed_bounded(param_get(params, "tags") ?? "")
     if add_tags.len() == 0 {
         return text_ok("")
     }
@@ -2126,7 +2865,7 @@ priv fn handle_torrents_add_tags(
             if !ids.contains(eng.torrents[i].id) { continue }
             let changed = false
             for ti in 0..add_tags.len() {
-                if !eng.torrents[i].labels.contains(add_tags[ti]) {
+                if !eng.torrents[i].labels.contains(add_tags[ti]) && eng.torrents[i].labels.len() < MAX_TAGS {
                     eng.torrents[i].labels.push(add_tags[ti].clone())
                     changed = true
                 }
@@ -2141,28 +2880,30 @@ priv fn handle_torrents_add_tags(
 
     std.sync.Shared.with_mutex(sessions) { mut st =>
         for ti in 0..add_tags.len() {
-            if !st.tags.contains(add_tags[ti]) {
+            if !st.tags.contains(add_tags[ti]) && st.tags.len() < MAX_TAGS {
                 st.tags.push(add_tags[ti].clone())
             }
         }
         st.qbit_meta_rev += 1
     }
-    persist_meta(sessions, cfg_dir)
+    if persist_meta(sessions, cfg_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
 priv fn handle_torrents_remove_tags(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    _sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
+    sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
-    let rem_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    let rem_tags = split_csv_trimmed_bounded(param_get(params, "tags") ?? "")
 
-    std.sync.Shared.with_mutex(engine) { mut eng =>
+    let any_changed = std.sync.Shared.with_mutex(engine) { mut eng =>
         let ids = resolve_hashes_locked(eng, hashes)
+        let mutated = false
         for i in 0..eng.torrents.len() {
             if !ids.contains(eng.torrents[i].id) { continue }
             if rem_tags.len() == 0 {
@@ -2170,6 +2911,7 @@ priv fn handle_torrents_remove_tags(
                     eng.torrents[i].labels = []
                     eng.mark_torrent_changed(i)
                     eng.persist_by_index(i)
+                    mutated = true
                 }
             } else {
                 let next_labels: Vec<str> = []
@@ -2186,8 +2928,15 @@ priv fn handle_torrents_remove_tags(
                     eng.torrents[i].labels = move next_labels
                     eng.mark_torrent_changed(i)
                     eng.persist_by_index(i)
+                    mutated = true
                 }
             }
+        }
+        mutated
+    }
+    if any_changed {
+        std.sync.Shared.with_mutex(sessions) { mut st =>
+            st.qbit_meta_rev += 1
         }
     }
     text_ok("")
@@ -2196,12 +2945,14 @@ priv fn handle_torrents_remove_tags(
 priv fn handle_torrents_set_category(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let category = std.text.trim(param_get(params, "category") ?? "")
+    if category.len() > MAX_CATEGORY_OR_TAG_LEN {
+        return http.Response.text(400u16, "Category name too long")
+    }
 
     let (matched_hashes, cfg_dir) = std.sync.Shared.with_mutex(engine) { eng =>
         let ids = resolve_hashes_locked(eng, hashes)
@@ -2214,8 +2965,11 @@ priv fn handle_torrents_set_category(
         (move out, eng.config.config_dir.clone())
     }
 
-    std.sync.Shared.with_mutex(sessions) { mut st =>
+    let cap_exceeded = std.sync.Shared.with_mutex(sessions) { mut st =>
         if !category.is_empty() && find_category_idx(st.categories, category).is_none() {
+            if st.categories.len() >= MAX_CATEGORIES {
+                return true
+            }
             st.categories.push(QbitCategory { name: category.clone(), save_path: "" })
         }
         for i in 0..matched_hashes.len() {
@@ -2226,18 +2980,23 @@ priv fn handle_torrents_set_category(
             }
         }
         st.qbit_meta_rev += 1
+        false
     }
-    persist_meta(sessions, cfg_dir)
+    if cap_exceeded {
+        return http.Response.text(400u16, "Maximum category count exceeded")
+    }
+    if persist_meta(sessions, cfg_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
 priv fn handle_torrents_toggle_seq_or_fl(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
     toggle_seq: bool,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let ids = resolve_qbit_hashes(engine, hashes)
     std.sync.Shared.with_mutex(engine) { mut eng =>
@@ -2259,10 +3018,9 @@ priv fn handle_torrents_toggle_seq_or_fl(
 
 priv fn handle_torrents_file_prio(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let .Some(hash_raw) = param_get(params, "hash") else {
         return http.Response.text(400u16, "Missing hash")
     }
@@ -2272,7 +3030,12 @@ priv fn handle_torrents_file_prio(
     let .Some(prio_raw) = param_get(params, "priority") else {
         return http.Response.text(400u16, "Missing priority")
     }
-    let prio_opt: Option<i64> = try { .Some(std.num.parse_i64(std.text.trim(prio_raw))?) } catch { _ => .None }
+    let prio_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(std.text.trim(prio_raw))?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
     let .Some(prio) = prio_opt else {
         return http.Response.text(400u16, "Invalid priority")
     }
@@ -2285,7 +3048,12 @@ priv fn handle_torrents_file_prio(
     for i in 0..id_parts.len() {
         let s = std.text.trim(id_parts[i])
         if s.is_empty() { continue }
-        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(s)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
         let .Some(n) = n_opt else {
             return http.Response.text(400u16, "Invalid file index")
         }
@@ -2339,11 +3107,10 @@ priv fn handle_torrents_file_prio(
 
 priv fn handle_torrents_queue_prio(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
-    query: str,
     req: http.Request,
     op: i64,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let hashes = param_get(params, "hashes") ?? ""
     let ids = resolve_qbit_hashes(engine, hashes)
     if ids.len() > 0 {
@@ -2357,6 +3124,7 @@ priv fn handle_torrents_queue_prio(
             } else {
                 eng.queue_move_bottom(ids)
             }
+            eng.coord_wake_seq += 1
         }
     }
     text_ok("")
@@ -2385,20 +3153,21 @@ priv fn handle_get_categories(
 priv fn handle_create_or_edit_category(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
     is_edit: bool,
+    user_allowed_root: str,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let name = std.text.trim(param_get(params, "category") ?? "")
     let save_raw = std.text.trim(param_get(params, "savePath") ?? "")
-    if name.is_empty() {
-        return http.Response.text(400u16, "Category name is empty")
+    if name.is_empty() || name.len() > MAX_CATEGORY_OR_TAG_LEN {
+        return http.Response.text(400u16, "Category name is empty or too long")
     }
 
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
     let confined_save = if !save_raw.is_empty() {
-        let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+        let base_allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+        let allowed = bitblood.rpc.apply_user_allowed_root(base_allowed, user_allowed_root)
         let .Some(c) = bitblood.rpc.validate_confined_path(save_raw, allowed) else {
             return http.Response.text(400u16, "Invalid savePath")
         }
@@ -2414,6 +3183,8 @@ priv fn handle_create_or_edit_category(
             200u16
         } else if is_edit {
             409u16
+        } else if st.categories.len() >= MAX_CATEGORIES {
+            400u16
         } else {
             st.categories.push(QbitCategory {
                 name: name.clone(),
@@ -2424,20 +3195,24 @@ priv fn handle_create_or_edit_category(
         }
     }
 
-    if status_code != 200u16 {
+    if status_code == 409u16 {
         return http.Response.text(409u16, "Category does not exist")
     }
-    persist_meta(sessions, cfg.config_dir)
+    if status_code != 200u16 {
+        return http.Response.text(400u16, "Maximum category count exceeded")
+    }
+    if persist_meta(sessions, cfg.config_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
 priv fn handle_remove_categories(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
+    let params = extract_body_params(req)
     let raw_cats = param_get(params, "categories") ?? ""
     let to_remove = split_lines_trimmed(raw_cats)
     if to_remove.len() == 0 {
@@ -2445,9 +3220,11 @@ priv fn handle_remove_categories(
     }
     let cfg_dir = std.sync.Shared.with_mutex(engine) { eng => eng.config.config_dir.clone() }
     std.sync.Shared.with_mutex(sessions) { mut st =>
+        let removed_names: Vec<str> = []
         let i: u64 = 0
         while i < st.categories.len() {
             if to_remove.contains(st.categories[i].name) {
+                removed_names.push(st.categories[i].name.clone())
                 let _ = try st.categories.remove(i)
             } else {
                 i += 1
@@ -2463,8 +3240,13 @@ priv fn handle_remove_categories(
             let _ = st.torrent_categories.remove(keys_to_clear[ki])
         }
         st.qbit_meta_rev += 1
+        for ri in 0..removed_names.len() {
+            record_removed_category(mut st, removed_names[ri])
+        }
     }
-    persist_meta(sessions, cfg_dir)
+    if persist_meta(sessions, cfg_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
@@ -2490,32 +3272,32 @@ priv fn handle_get_tags(
 priv fn handle_create_tags(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
-    let new_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    let params = extract_body_params(req)
+    let new_tags = split_csv_trimmed_bounded(param_get(params, "tags") ?? "")
     let cfg_dir = std.sync.Shared.with_mutex(engine) { eng => eng.config.config_dir.clone() }
     std.sync.Shared.with_mutex(sessions) { mut st =>
         for i in 0..new_tags.len() {
-            if !st.tags.contains(new_tags[i]) {
+            if !st.tags.contains(new_tags[i]) && st.tags.len() < MAX_TAGS {
                 st.tags.push(new_tags[i].clone())
             }
         }
         st.qbit_meta_rev += 1
     }
-    persist_meta(sessions, cfg_dir)
+    if persist_meta(sessions, cfg_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
 priv fn handle_delete_tags(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
-    query: str,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    let params = extract_request_params(query, req)
-    let del_tags = split_csv_trimmed(param_get(params, "tags") ?? "")
+    let params = extract_body_params(req)
+    let del_tags = split_csv_trimmed_bounded(param_get(params, "tags") ?? "")
     if del_tags.len() == 0 {
         return text_ok("")
     }
@@ -2542,17 +3324,24 @@ priv fn handle_delete_tags(
     }
 
     std.sync.Shared.with_mutex(sessions) { mut st =>
+        let removed_names: Vec<str> = []
         let i: u64 = 0
         while i < st.tags.len() {
             if del_tags.contains(st.tags[i]) {
+                removed_names.push(st.tags[i].clone())
                 let _ = try st.tags.remove(i)
             } else {
                 i += 1
             }
         }
         st.qbit_meta_rev += 1
+        for ri in 0..removed_names.len() {
+            record_removed_tag(mut st, removed_names[ri])
+        }
     }
-    persist_meta(sessions, cfg_dir)
+    if persist_meta(sessions, cfg_dir) is .Err(msg) {
+        return http.Response.text(500u16, msg)
+    }
     text_ok("")
 }
 
@@ -2563,11 +3352,11 @@ priv fn collect_engine_state_for_qbit(
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
     now_s: i64,
 ) -> (u64, u64, u64, u64, u64, u64, u64, u64, bool, bool, u64, str, Vec<QbitTorrentItem>) {
-    let (has_cats, cat_map): (bool, Map<str, str>) = std.sync.Shared.with_mutex(sessions) { st =>
+    let (has_cats, cat_map): (bool, std.SecureMap<str, str>) = std.sync.Shared.with_mutex(sessions) { st =>
         if st.torrent_categories.len() == 0 {
-            (false, Map.new())
+            (false, std.SecureMap.with_key(qbit_sip_key()))
         } else {
-            let m: Map<str, str> = Map.new()
+            let m: std.SecureMap<str, str> = std.SecureMap.with_key(qbit_sip_key())
             st.torrent_categories.for_each { k, v =>
                 m.insert(k.clone(), v.clone())
             }
@@ -2588,7 +3377,7 @@ priv fn collect_engine_state_for_qbit(
             peers_total += snap.peers_connected
             let cat = if has_cats {
                 let h_low = fast_ascii_lower(snap.info_hash_hex)
-                if cat_map.get_view(h_low) is .Some(c) { c.to_owned() } else { "" }
+                if cat_map.get_view_str(h_low) is .Some(c) { c.to_owned() } else { "" }
             } else {
                 ""
             }
@@ -2617,8 +3406,8 @@ priv fn collect_engine_state_for_qbit(
         }
         let (cur, cum) = eng.current_and_cumulative_stats(now_s)
         let (dl_en, dl_kbps, ul_en, ul_kbps) = eng.effective_speed_limits(now_s)
-        let eff_dl: u64 = if dl_en { dl_kbps * 1000 } else { 0 }
-        let eff_ul: u64 = if ul_en { ul_kbps * 1000 } else { 0 }
+        let eff_dl: u64 = if dl_en { kbps_to_bps_safe(dl_kbps) } else { 0 }
+        let eff_ul: u64 = if ul_en { kbps_to_bps_safe(ul_kbps) } else { 0 }
         (
             dls,
             ups,
@@ -3245,7 +4034,7 @@ priv fn encode_categories_json(cats: Vec<QbitCategory>, mut out: std.bytes.Bytes
     out.push_byte('}')
 }
 
-// --- Sorting ---
+// --- Sorting (O(N log N) via Vec.sort / Vec.sort_by) ---
 
 priv fn compare_qbit_items(a: QbitTorrentItem, b: QbitTorrentItem, field: str) -> i64 {
     if field == "name" { return cmp_str(a.snap.name, b.snap.name) }
@@ -3261,27 +4050,34 @@ priv fn compare_qbit_items(a: QbitTorrentItem, b: QbitTorrentItem, field: str) -
     if field == "downloaded" { return cmp_u64(a.snap.downloaded, b.snap.downloaded) }
     if field == "added_on" { return cmp_i64(a.snap.added_at, b.snap.added_at) }
     if field == "completion_on" { return cmp_i64(a.snap.done_at, b.snap.done_at) }
-    if field == "priority" { return cmp_i64(a.snap.queue_position, b.snap.queue_position) }
-    if field == "eta" { return cmp_i64(a.snap.eta, b.snap.eta) }
+    if field == "priority" {
+        let pa: i64 = if a.snap.is_finished { 0 } else { a.snap.queue_position + 1 }
+        let pb: i64 = if b.snap.is_finished { 0 } else { b.snap.queue_position + 1 }
+        return cmp_i64(pa, pb)
+    }
+    if field == "eta" {
+        let ea: i64 = if a.snap.eta < 0 { 8640000 } else { a.snap.eta }
+        let eb: i64 = if b.snap.eta < 0 { 8640000 } else { b.snap.eta }
+        return cmp_i64(ea, eb)
+    }
     if field == "progress" { return cmp_f64(a.snap.percent_done, b.snap.percent_done) }
     if field == "ratio" { return cmp_f64(a.ratio, b.ratio) }
     cmp_i64(a.snap.id, b.snap.id)
 }
 
 priv fn sort_qbit_indices(items: Vec<QbitTorrentItem>, mut idxs: Vec<u64>, field: str, reverse: bool) {
-    let n = idxs.len()
-    if n < 2 {
+    if idxs.len() < 2 {
         return
     }
-    for i in 0..n {
-        let j: u64 = 0
-        while j + 1 < n - i {
-            let c = compare_qbit_items(items[idxs[j]], items[idxs[j + 1]], field)
-            let swap_needed = if reverse { c < 0 } else { c > 0 }
-            if swap_needed {
-                idxs.swap(j, j + 1)
-            }
-            j += 1
+    idxs.sort_by { ia, ib =>
+        let c = compare_qbit_items(items[ia], items[ib], field)
+        let eff = if reverse { -c } else { c }
+        if eff < 0 {
+            std.Ordering.Less
+        } else if eff > 0 {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
         }
     }
 }
@@ -3296,17 +4092,10 @@ priv fn reverse_u64_vec(mut xs: Vec<u64>) {
 }
 
 priv fn sort_strings(mut xs: Vec<str>) {
-    let n = xs.len()
-    if n < 2 { return }
-    for i in 0..n {
-        let j: u64 = 0
-        while j + 1 < n - i {
-            if cmp_str(xs[j], xs[j + 1]) > 0 {
-                xs.swap(j, j + 1)
-            }
-            j += 1
-        }
+    if xs.len() < 2 {
+        return
     }
+    xs.sort()
 }
 
 // --- Cookie, Form, and Multipart Parsers ---
@@ -3406,6 +4195,10 @@ pub fn parse_multipart_form(body: [u8], boundary: str) -> Vec<MultipartPart> {
         if cur + 1 < body.len() && body[cur] == '-' && body[cur + 1] == '-' {
             break
         }
+        // Skip optional trailing linear whitespace (RFC 2046 §5.1.1) after `--boundary` before CRLF/LF.
+        while cur < body.len() && (body[cur] == ' ' || body[cur] == '\t') {
+            cur += 1
+        }
         // Skip CRLF or LF after boundary line
         if cur + 1 < body.len() && body[cur] == '\r' && body[cur + 1] == '\n' {
             cur += 2
@@ -3444,10 +4237,9 @@ pub fn parse_multipart_form(body: [u8], boundary: str) -> Vec<MultipartPart> {
         }
 
         if found_sep && data_start <= part_end {
-            let hdr_str = try {
-                std.text.from_utf8_slice(body[cur..header_end])?
-            } catch {
-                _ => "",
+            let hdr_str = match try std.text.from_utf8_slice(body[cur..header_end]) {
+                .Ok(s) => s,
+                .Err(std.Malformed { .. }) => "",
             }
             let (pname, pfilename) = parse_content_disposition(hdr_str)
             let pdata: Vec<u8> = Vec.with_capacity(part_end - data_start)
@@ -3466,6 +4258,33 @@ pub fn parse_multipart_form(body: [u8], boundary: str) -> Vec<MultipartPart> {
     out
 }
 
+/// Split a header line on `;` outside double-quoted strings (honoring `\"` escapes) so
+/// quoted values like `filename="a;b.torrent"` are preserved intact.
+priv fn split_semicolon_respecting_quotes(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let start: u64 = 0
+    let in_quotes = false
+    let escaped = false
+    for i in 0..n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == '\\' && in_quotes {
+            escaped = true
+        } else if b == '"' {
+            in_quotes = !in_quotes
+        } else if b == ';' && !in_quotes {
+            out.push(slice_str(line, start, i))
+            start = i + 1
+        }
+    }
+    if start <= n {
+        out.push(slice_str(line, start, n))
+    }
+    out
+}
+
 priv fn parse_content_disposition(headers: str) -> (str, Option<str>) {
     let name = ""
     let filename: Option<str> = .None
@@ -3473,7 +4292,7 @@ priv fn parse_content_disposition(headers: str) -> (str, Option<str>) {
     for i in 0..lines.len() {
         let low = std.text.ascii_lower_str(lines[i])
         if low.starts_with("content-disposition:") {
-            let segs = std.text.split(lines[i], ";")
+            let segs = split_semicolon_respecting_quotes(lines[i])
             for si in 0..segs.len() {
                 let s = std.text.trim(segs[si])
                 let s_low = std.text.ascii_lower_str(s)
@@ -3491,14 +4310,28 @@ priv fn parse_content_disposition(headers: str) -> (str, Option<str>) {
 priv fn unquote_param(raw: str) -> str {
     let s = std.text.trim(raw)
     if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
-        slice_str(s, 1, s.len() - 1)
+        let inner = slice_str(s, 1, s.len() - 1)
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                out.push_byte(inner.byte(i + 1))
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        out.to_str() ?? inner
     } else {
         s
     }
 }
 
-priv fn extract_request_params(query: str, req: http.Request) -> Vec<(str, str)> {
-    let params = parse_form_urlencoded(query)
+/// Extract form parameters from POST request body ONLY (used by all mutating endpoints & login).
+priv fn extract_body_params(req: http.Request) -> Vec<(str, str)> {
+    let params: Vec<(str, str)> = []
     let raw_body = req.body_bytes()
     if raw_body.len() == 0 {
         return params
@@ -3508,16 +4341,31 @@ priv fn extract_request_params(query: str, req: http.Request) -> Vec<(str, str)>
         let parts = parse_multipart_form(raw_body, boundary)
         for i in 0..parts.len() {
             if parts[i].filename.is_none() {
-                let v = try { std.text.from_utf8_slice(parts[i].data)? } catch { _ => "" }
+                let v = match try std.text.from_utf8_slice(parts[i].data) {
+                    .Ok(s) => s,
+                    .Err(std.Malformed { .. }) => "",
+                }
                 params.push((parts[i].name.clone(), v))
             }
         }
         return params
     }
-    let body_str = try { std.text.from_utf8_slice(raw_body)? } catch { _ => "" }
+    let body_str = match try std.text.from_utf8_slice(raw_body) {
+        .Ok(s) => s,
+        .Err(std.Malformed { .. }) => "",
+    }
     let body_pairs = parse_form_urlencoded(body_str)
     for i in 0..body_pairs.len() {
         params.push((body_pairs[i].0.clone(), body_pairs[i].1.clone()))
+    }
+    params
+}
+
+priv fn extract_request_params(query: str, req: http.Request) -> Vec<(str, str)> {
+    let params = parse_form_urlencoded(query)
+    let body_params = extract_body_params(req)
+    for i in 0..body_params.len() {
+        params.push((body_params[i].0.clone(), body_params[i].1.clone()))
     }
     params
 }
@@ -3564,7 +4412,8 @@ priv fn ensure_meta_loaded(
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(meta_file_path(config_dir))?)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
     }
     std.sync.Shared.with_mutex(sessions) { mut st =>
         if st.loaded_from_disk {
@@ -3577,7 +4426,7 @@ priv fn ensure_meta_loaded(
         let root_opt: Option<std.json.Value> = try {
             .Some(std.json.decode<std.json.Value>(raw)?)
         } catch {
-            _ => .None,
+            std.json.Bad { .. } => .None,
         }
         let .Some(root) = root_opt else {
             return
@@ -3585,11 +4434,15 @@ priv fn ensure_meta_loaded(
         if root.get_view("categories") is .Some(cats_v) {
             if cats_v.is_array() {
                 for i in 0..cats_v.len() {
+                    if st.categories.len() >= MAX_CATEGORIES { break }
                     if cats_v.at_view(i) is .Some(item) {
                         let owned = item.to_owned()
                         if j_str(owned, "name") is .Some(name) {
                             let sp = j_str(owned, "savePath") ?? ""
-                            if !name.is_empty() && find_category_idx(st.categories, name).is_none() {
+                            if !name.is_empty()
+                                && name.len() <= MAX_CATEGORY_OR_TAG_LEN
+                                && find_category_idx(st.categories, name).is_none()
+                            {
                                 st.categories.push(QbitCategory { name: name, save_path: sp })
                             }
                         }
@@ -3600,9 +4453,10 @@ priv fn ensure_meta_loaded(
         if root.get_view("tags") is .Some(tags_v) {
             if tags_v.is_array() {
                 for i in 0..tags_v.len() {
+                    if st.tags.len() >= MAX_TAGS { break }
                     if tags_v.at_view(i) is .Some(tv) {
                         if tv.as_str() is .Some(t) {
-                            if !t.is_empty() && !st.tags.contains(t) {
+                            if !t.is_empty() && t.len() <= MAX_CATEGORY_OR_TAG_LEN && !st.tags.contains(t) {
                                 st.tags.push(t)
                             }
                         }
@@ -3616,7 +4470,7 @@ priv fn ensure_meta_loaded(
                     for i in 0..keys.len() {
                         let k = keys.get(i).clone()
                         if values.get(i).as_str() is .Some(v) {
-                            if !st.torrent_categories.contains(k) {
+                            if !st.torrent_categories.contains_str(k) {
                                 st.torrent_categories.insert(k, v)
                             }
                         }
@@ -3632,9 +4486,9 @@ priv fn ensure_meta_loaded(
 priv fn persist_meta(
     sessions: std.sync.Shared<std.sync.Mutex<QbitSessionStore>>,
     config_dir: str,
-) needs { std.sys.Fs } {
+) -> Result<(), str> needs { std.sys.Fs } {
     if config_dir.is_empty() {
-        return
+        return .Ok(())
     }
     let payload = std.sync.Shared.with_mutex(sessions) { st =>
         let out = std.bytes.Bytes.new()
@@ -3657,8 +4511,9 @@ priv fn persist_meta(
     try {
         std.sys.Fs.make_dir_all(config_dir)?
         std.sys.Fs.write_atomic(meta_file_path(config_dir), std.bytes.of_str(payload))?
+        .Ok(())
     } catch {
-        _ => (),
+        err => .Err("failed to persist qbit_meta.json: ${err}"),
     }
 }
 
@@ -3797,17 +4652,24 @@ priv fn json_ok(move body: str) -> http.Response {
         .with_header("Content-Type", "application/json; charset=utf-8")
 }
 
-priv fn split_csv_trimmed(raw: str) -> Vec<str> {
+priv fn split_csv_trimmed_bounded(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     if raw.is_empty() { return out }
     let parts = std.text.split(raw, ",")
     for i in 0..parts.len() {
         let s = std.text.trim(parts[i])
-        if !s.is_empty() && !out.contains(s) {
+        if !s.is_empty() && s.len() <= MAX_CATEGORY_OR_TAG_LEN && !out.contains(s) {
             out.push(s)
+            if out.len() >= MAX_TAGS {
+                break
+            }
         }
     }
     out
+}
+
+priv fn split_csv_trimmed(raw: str) -> Vec<str> {
+    split_csv_trimmed_bounded(raw)
 }
 
 priv fn split_lines_trimmed(raw: str) -> Vec<str> {
@@ -3883,10 +4745,9 @@ priv fn slice_str(s: str, start: u64, end: u64) -> str {
         return ""
     }
     let bs = std.bytes.of_str(s)
-    try {
-        std.text.from_utf8_slice(bs[start..end])?
-    } catch {
-        _ => "",
+    match try std.text.from_utf8_slice(bs[start..end]) {
+        .Ok(out) => out,
+        .Err(std.Malformed { .. }) => "",
     }
 }
 

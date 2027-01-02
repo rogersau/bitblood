@@ -1,6 +1,7 @@
 namespace bitblood_proto.tracker
 
 pub const UDP_PROTOCOL_ID: u64 = 0x41727101980u64
+pub const MAX_TRACKER_PEERS: u64 = 512
 
 @derive(Copy, Eq, Show)
 pub enum AnnounceEvent {
@@ -141,26 +142,30 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
     let peers6: Vec<bitblood_proto.wire.PeerAddr6> = []
     if val.dict_get("peers") is .Some(pv) {
         if pv.as_bytes_view() is .Some(compact) {
-            let decoded = bitblood_proto.wire.decode_compact_peers_v4(compact)
-            for i in 0..decoded.len() {
-                peers.push(decoded[i])
-            }
+            peers = decode_compact_v4_capped(compact, MAX_TRACKER_PEERS)
         } else if pv.as_list_view() is .Some(list) {
             for i in 0..list.len() {
+                if peers.len() >= MAX_TRACKER_PEERS && peers6.len() >= MAX_TRACKER_PEERS {
+                    break
+                }
                 let item = list[i]
                 if item.dict_get_str("ip") is .Some(ip_str) {
                     if item.dict_get_int("port") is .Some(port_i) {
                         if port_i > 0 && port_i <= 65535 {
                             if parse_ipv4(ip_str) is .Some(ip) {
-                                peers.push(bitblood_proto.wire.PeerAddr {
-                                    ip: ip,
-                                    port: port_i.to_u16(),
-                                })
+                                if peers.len() < MAX_TRACKER_PEERS {
+                                    peers.push(bitblood_proto.wire.PeerAddr {
+                                        ip: ip,
+                                        port: port_i.to_u16(),
+                                    })
+                                }
                             } else if parse_ipv6(ip_str) is .Some(ip6) {
-                                peers6.push(bitblood_proto.wire.PeerAddr6 {
-                                    ip: ip6,
-                                    port: port_i.to_u16(),
-                                })
+                                if peers6.len() < MAX_TRACKER_PEERS {
+                                    peers6.push(bitblood_proto.wire.PeerAddr6 {
+                                        ip: ip6,
+                                        port: port_i.to_u16(),
+                                    })
+                                }
                             }
                         }
                     }
@@ -171,8 +176,11 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
     // BEP 7 IPv6 compact peers (`peers6`: 18-byte entries = 16B IPv6 + 2B BE port).
     if val.dict_get("peers6") is .Some(pv6) {
         if pv6.as_bytes_view() is .Some(compact6) {
-            let decoded6 = bitblood_proto.wire.decode_compact_peers_v6(compact6)
+            let decoded6 = decode_compact_v6_capped(compact6, MAX_TRACKER_PEERS)
             for i in 0..decoded6.len() {
+                if peers6.len() >= MAX_TRACKER_PEERS {
+                    break
+                }
                 peers6.push(decoded6[i])
             }
         }
@@ -196,7 +204,7 @@ pub fn parse_http_announce_response(raw: [u8]) -> AnnounceResponse fails { Track
 // ---------------------------------------------------------------------------
 
 pub fn parse_udp_tracker_url(url: str) -> (str, u16) fails { TrackerError } {
-    if !url.starts_with("udp://") {
+    if !starts_with_udp_scheme(url) {
         fail TrackerError.BadUrl { url: url.clone() }
     }
     let rest = url[6..url.len()].clone()
@@ -212,13 +220,45 @@ pub fn parse_udp_tracker_url(url: str) -> (str, u16) fails { TrackerError } {
     } catch {
         NotFound => before_slash,
     }
-    let colon = try {
-        host_port.find(":")?
-    } catch {
-        NotFound => fail TrackerError.BadUrl { url: url.clone() },
+    if host_port.is_empty() {
+        fail TrackerError.BadUrl { url: url.clone() }
     }
-    let host = host_port[0..colon].clone()
-    let port_str = host_port[(colon + 1)..host_port.len()].clone()
+    let (host, port_str): (str, str) = if host_port.byte(0) == '[' {
+        let rb = try {
+            host_port.find("]:")?
+        } catch {
+            NotFound => fail TrackerError.BadUrl { url: url.clone() },
+        }
+        if rb <= 1 {
+            fail TrackerError.BadUrl { url: url.clone() }
+        }
+        let h = host_port[1..rb].clone()
+        if parse_ipv6(h).is_none() {
+            fail TrackerError.BadUrl { url: url.clone() }
+        }
+        (h, host_port[(rb + 2)..host_port.len()].clone())
+    } else {
+        let colon = try {
+            host_port.find(":")?
+        } catch {
+            NotFound => fail TrackerError.BadUrl { url: url.clone() },
+        }
+        let h = host_port[0..colon].clone()
+        let ps = host_port[(colon + 1)..host_port.len()].clone()
+        if ps.contains(":") {
+            fail TrackerError.BadUrl { url: url.clone() }
+        }
+        (h, ps)
+    }
+    if port_str.is_empty() || port_str.len() > 5 {
+        fail TrackerError.BadUrl { url: url.clone() }
+    }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' {
+            fail TrackerError.BadUrl { url: url.clone() }
+        }
+    }
     let port_u64 = try {
         std.num.parse_u64(port_str)?
     } catch {
@@ -228,6 +268,60 @@ pub fn parse_udp_tracker_url(url: str) -> (str, u16) fails { TrackerError } {
         fail TrackerError.BadUrl { url: url.clone() }
     }
     (host, port_u64.to_u16())
+}
+
+priv fn starts_with_udp_scheme(url: str) -> bool {
+    if url.len() < 6 {
+        return false
+    }
+    let want: [u8; 6] = ['u', 'd', 'p', ':', '/', '/']
+    for i in 0..6 {
+        let b = url.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lo != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_compact_v4_capped(data: [u8], limit: u64) -> Vec<bitblood_proto.wire.PeerAddr> {
+    let total = data.len() / 6
+    let out: Vec<bitblood_proto.wire.PeerAddr> = Vec.with_capacity(std.num.min(total, limit))
+    for i in 0..total {
+        if out.len() >= limit {
+            break
+        }
+        let off = i * 6
+        let port = (data[off + 4].to_u16() << 8u16) | data[off + 5].to_u16()
+        if port > 0u16 {
+            out.push(bitblood_proto.wire.PeerAddr {
+                ip: [data[off], data[off + 1], data[off + 2], data[off + 3]],
+                port: port,
+            })
+        }
+    }
+    out
+}
+
+priv fn decode_compact_v6_capped(data: [u8], limit: u64) -> Vec<bitblood_proto.wire.PeerAddr6> {
+    let total = data.len() / 18
+    let out: Vec<bitblood_proto.wire.PeerAddr6> = Vec.with_capacity(std.num.min(total, limit))
+    for i in 0..total {
+        if out.len() >= limit {
+            break
+        }
+        let off = i * 18
+        let port = (data[off + 16].to_u16() << 8u16) | data[off + 17].to_u16()
+        if port > 0u16 {
+            let ip: [u8; 16] = [0u8; 16]
+            for j in 0..16 {
+                ip[j] = data[off + j]
+            }
+            out.push(bitblood_proto.wire.PeerAddr6 { ip: ip, port: port })
+        }
+    }
+    out
 }
 
 pub fn encode_udp_connect(tx_id: u32) -> Vec<u8> {
@@ -300,7 +394,7 @@ pub fn decode_udp_announce(raw: [u8], expected_tx: u32) -> AnnounceResponse fail
     let interval = read_u32_be(raw, 8).to_u64()
     let incomplete = read_u32_be(raw, 12)
     let complete = read_u32_be(raw, 16)
-    let peers = bitblood_proto.wire.decode_compact_peers_v4(raw[20..raw.len()])
+    let peers = decode_compact_v4_capped(raw[20..raw.len()], MAX_TRACKER_PEERS)
     AnnounceResponse {
         interval: if interval > 0 { interval } else { 1800 },
         min_interval: .None,

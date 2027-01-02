@@ -7,6 +7,10 @@ pub const MAX_METADATA_SIZE: u64 = 16777216 // 16 MiB BEP 9 OOM DoS cap
 pub const LOCAL_EXT_UT_METADATA: u8 = 1u8
 pub const LOCAL_EXT_UT_PEX: u8 = 2u8
 pub const FAST_EXTENSION_BIT: u8 = 0x04u8 // BEP 6 reserved byte 7 bit 2
+pub const V2_EXTENSION_BIT: u8 = 0x10u8   // BEP 52 reserved byte 7 bit 4
+pub const MAX_PEX_PEERS: u64 = 50         // BEP 11 per-message added/dropped peer cap
+pub const MAX_HASH_REQUEST_LEN: u32 = 512u32 // BEP 52 max hashes per hash request
+pub const MAX_MERKLE_LAYER: u32 = 63u32   // BEP 52 max Merkle tree height
 
 @derive(Copy, Eq, Show)
 pub enum WireError {
@@ -192,6 +196,23 @@ pub fn Handshake.supports_fast(h: Handshake) -> bool {
     (h.reserved[7] & FAST_EXTENSION_BIT) != 0u8
 }
 
+/// Check whether the BEP 52 BitTorrent v2 reserved bit (`0x10` in byte 7) is set.
+pub fn Handshake.supports_v2(h: Handshake) -> bool {
+    (h.reserved[7] & V2_EXTENSION_BIT) != 0u8
+}
+
+/// Return a copy of `h` with the BEP 52 BitTorrent v2 reserved bit (`0x10` in byte 7) set.
+pub fn Handshake.with_v2_support(h: Handshake) -> Handshake {
+    let out = h
+    out.reserved[7] = out.reserved[7] | V2_EXTENSION_BIT
+    out
+}
+
+/// Set the BEP 52 BitTorrent v2 reserved bit (`0x10` in byte 7) in place.
+pub fn Handshake.set_v2_bit(mut h: Handshake) {
+    h.reserved[7] = h.reserved[7] | V2_EXTENSION_BIT
+}
+
 pub fn encode_handshake(h: Handshake) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(HANDSHAKE_LEN)
     out.push_byte(19u8)
@@ -228,7 +249,7 @@ pub fn decode_handshake(raw: [u8]) -> Handshake fails { WireError } {
     }
 }
 
-/// BEP 3 + BEP 5 + BEP 10 peer wire messages.
+/// BEP 3 + BEP 5 + BEP 6 + BEP 10 + BEP 52 peer wire messages.
 @derive(Eq, Show)
 pub enum Message {
     KeepAlive,
@@ -243,12 +264,22 @@ pub enum Message {
     Cancel { piece: u32, offset: u32, length: u32 },
     Port { port: u16 },
     Extended { ext_id: u8, payload: Vec<u8> },
+    Fast { msg: FastMessage },
+    Hash { msg: HashMessage },
 }
 
 pub fn encode_message(msg: Message) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     encode_message_into(msg, mut out)
     out.into_vec()
+}
+
+priv fn saturating_u32_add(a: u64, b: u64) -> u32 {
+    if a > 0xFFFFFFFFu64 || b > 0xFFFFFFFFu64 - a {
+        0xFFFFFFFFu32
+    } else {
+        (a + b).to_u32()
+    }
 }
 
 pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
@@ -278,7 +309,7 @@ pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
             out.push_u32_be(piece)
         },
         Message.Bitfield { bytes } => {
-            out.push_u32_be((1 + bytes.len()).to_u32())
+            out.push_u32_be(saturating_u32_add(1, bytes.len()))
             out.push_byte(5u8)
             out.push_bytes(bytes)
         },
@@ -290,7 +321,7 @@ pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
             out.push_u32_be(length)
         },
         Message.Piece { piece, offset, data } => {
-            out.push_u32_be((9 + data.len()).to_u32())
+            out.push_u32_be(saturating_u32_add(9, data.len()))
             out.push_byte(7u8)
             out.push_u32_be(piece)
             out.push_u32_be(offset)
@@ -309,16 +340,18 @@ pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) {
             out.push_u16_be(port)
         },
         Message.Extended { ext_id, payload } => {
-            out.push_u32_be((2 + payload.len()).to_u32())
+            out.push_u32_be(saturating_u32_add(2, payload.len()))
             out.push_byte(20u8)
             out.push_byte(ext_id)
             out.push_bytes(payload)
         },
+        Message.Fast { msg: fast_msg } => encode_fast_message_into(fast_msg, mut out),
+        Message.Hash { msg: hash_msg } => encode_hash_message_into(hash_msg, mut out),
     }
 }
 
 pub fn encode_piece_header_into(piece: u32, offset: u32, data_len: u32, mut out: std.bytes.Bytes) {
-    out.push_u32_be(9u32 + data_len)
+    out.push_u32_be(saturating_u32_add(9, data_len.to_u64()))
     out.push_byte(7u8)
     out.push_u32_be(piece)
     out.push_u32_be(offset)
@@ -469,7 +502,131 @@ pub fn try_decode_frame_zc(buf: [u8]) -> Option<(FrameHeader, u64)> fails { Wire
     .Some((hdr, total))
 }
 
+/// Zero-copy decoded wire frame covering BEP 3/5/6/10 AND BEP 52 hash exchange (IDs 21..=23).
+@derive(Copy, Eq, Show)
+pub enum ZeroCopyFrame {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have { piece: u32 },
+    Bitfield { data_start: u64, data_len: u64 },
+    Request { piece: u32, offset: u32, length: u32 },
+    Piece { piece: u32, offset: u32, data_start: u64, data_len: u64 },
+    Cancel { piece: u32, offset: u32, length: u32 },
+    Port { port: u16 },
+    Extended { ext_id: u8, data_start: u64, data_len: u64 },
+    Fast { msg: FastMessage },
+    HashRequest { root_start: u64, base_layer: u32, index: u32, length: u32, proof_layers: u32 },
+    Hashes { root_start: u64, base_layer: u32, index: u32, length: u32, proof_layers: u32, hashes_start: u64, hashes_len: u64 },
+    HashReject { root_start: u64, base_layer: u32, index: u32, length: u32, proof_layers: u32 },
+}
+
+/// Zero-copy BEP 3/5/6/10/52 frame parser supporting core, Fast (13..=17), and Hash (21..=23) messages.
+pub fn try_decode_zero_copy_frame(buf: [u8]) -> Option<(ZeroCopyFrame, u64)> fails { WireError } {
+    if buf.len() < 4 {
+        return .None
+    }
+    let frame_len = read_u32_be(buf, 0)
+    if frame_len > MAX_FRAME_LEN {
+        fail WireError.FrameTooLarge { len: frame_len }
+    }
+    let total = 4 + frame_len.to_u64()
+    if buf.len() < total {
+        return .None
+    }
+    if frame_len == 0u32 {
+        return .Some((ZeroCopyFrame.KeepAlive, 4))
+    }
+    let id = buf[4]
+    let plen = total - 5
+    if id == 21u8 || id == 22u8 || id == 23u8 {
+        if plen < 48 {
+            fail WireError.InvalidPayload
+        }
+        let base_layer = read_u32_be(buf, 37)
+        let index = read_u32_be(buf, 41)
+        let length = read_u32_be(buf, 45)
+        let proof_layers = read_u32_be(buf, 49)
+        if !validate_hash_params(base_layer, index, length, proof_layers) {
+            fail WireError.InvalidPayload
+        }
+        if id == 21u8 {
+            if plen != 48 {
+                fail WireError.InvalidPayload
+            }
+            return .Some((
+                ZeroCopyFrame.HashRequest {
+                    root_start: 5,
+                    base_layer: base_layer,
+                    index: index,
+                    length: length,
+                    proof_layers: proof_layers,
+                },
+                total,
+            ))
+        }
+        if id == 23u8 {
+            if plen != 48 {
+                fail WireError.InvalidPayload
+            }
+            return .Some((
+                ZeroCopyFrame.HashReject {
+                    root_start: 5,
+                    base_layer: base_layer,
+                    index: index,
+                    length: length,
+                    proof_layers: proof_layers,
+                },
+                total,
+            ))
+        }
+        // ID 22: Hashes (48 + 32 * k, 1 <= k <= length + proof_layers).
+        let hbytes = plen - 48
+        if hbytes == 0 || (hbytes % 32) != 0 {
+            fail WireError.InvalidPayload
+        }
+        let hcount = hbytes / 32
+        if hcount > length.to_u64() + proof_layers.to_u64() {
+            fail WireError.InvalidPayload
+        }
+        return .Some((
+            ZeroCopyFrame.Hashes {
+                root_start: 5,
+                base_layer: base_layer,
+                index: index,
+                length: length,
+                proof_layers: proof_layers,
+                hashes_start: 53,
+                hashes_len: hbytes,
+            },
+            total,
+        ))
+    }
+    let .Some((hdr, consumed)) = try_decode_frame_zc(buf)? else {
+        return .None
+    }
+    let zc = match hdr {
+        FrameHeader.KeepAlive => ZeroCopyFrame.KeepAlive,
+        FrameHeader.Choke => ZeroCopyFrame.Choke,
+        FrameHeader.Unchoke => ZeroCopyFrame.Unchoke,
+        FrameHeader.Interested => ZeroCopyFrame.Interested,
+        FrameHeader.NotInterested => ZeroCopyFrame.NotInterested,
+        FrameHeader.Have { piece } => ZeroCopyFrame.Have { piece: piece },
+        FrameHeader.Bitfield { data_start, data_len } => ZeroCopyFrame.Bitfield { data_start: data_start, data_len: data_len },
+        FrameHeader.Request { piece, offset, length } => ZeroCopyFrame.Request { piece: piece, offset: offset, length: length },
+        FrameHeader.Piece { piece, offset, data_start, data_len } => ZeroCopyFrame.Piece { piece: piece, offset: offset, data_start: data_start, data_len: data_len },
+        FrameHeader.Cancel { piece, offset, length } => ZeroCopyFrame.Cancel { piece: piece, offset: offset, length: length },
+        FrameHeader.Port { port } => ZeroCopyFrame.Port { port: port },
+        FrameHeader.Extended { ext_id, data_start, data_len } => ZeroCopyFrame.Extended { ext_id: ext_id, data_start: data_start, data_len: data_len },
+        FrameHeader.Fast { msg: fmsg } => ZeroCopyFrame.Fast { msg: fmsg },
+    }
+    .Some((zc, consumed))
+}
+
 /// Attempt to decode one complete length-prefixed frame from `buf`.
+/// Supports BEP 3/5/10 core messages, BEP 6 Fast messages (IDs 13..=17), and BEP 52 Hash messages (IDs 21..=23).
 /// Returns `.None` if `buf` does not yet hold the full frame; otherwise `.Some((msg, bytes_consumed))`.
 pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError } {
     if buf.len() < 4 {
@@ -538,6 +695,7 @@ pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError }
             if payload.len() != 2 { fail WireError.InvalidPayload }
             Message.Port { port: read_u16_be(payload, 0) }
         },
+        13u8 | 14u8 | 15u8 | 16u8 | 17u8 => Message.Fast { msg: decode_fast_payload(id, payload)? },
         20u8 => {
             if payload.len() < 1 { fail WireError.InvalidPayload }
             Message.Extended {
@@ -545,13 +703,14 @@ pub fn try_decode_frame(buf: [u8]) -> Option<(Message, u64)> fails { WireError }
                 payload: payload[1..payload.len()].to_vec(),
             }
         },
+        21u8 | 22u8 | 23u8 => Message.Hash { msg: decode_hash_payload(id, payload)? },
         _ => fail WireError.InvalidMessageId { id: id },
     }
     .Some((msg, total))
 }
 
 // ---------------------------------------------------------------------------
-// BEP 6 Fast Extension Messages
+// BEP 6 Fast Extension & BEP 52 Hash Exchange Messages
 // ---------------------------------------------------------------------------
 
 /// BEP 6 Fast Extension wire messages (IDs 13..=17).
@@ -564,11 +723,181 @@ pub enum FastMessage {
     AllowedFast { piece: u32 },
 }
 
-/// Unified peer wire message wrapper covering both core BEP 3/5/10 messages and BEP 6 Fast messages.
+/// BEP 52 BitTorrent v2 Merkle hash exchange messages (IDs 21..=23).
+@derive(Eq)
+pub enum HashMessage {
+    HashRequest {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    Hashes {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<[u8; 32]>,
+    },
+    HashReject {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+}
+
+impl std.Show for HashMessage {
+    fn show(x: HashMessage, mut s: str) {
+        match x {
+            HashMessage.HashRequest { base_layer, index, length, proof_layers, .. } => {
+                s.push("HashRequest(layer=${base_layer}, index=${index}, len=${length}, proof=${proof_layers})")
+            },
+            HashMessage.Hashes { base_layer, index, length, proof_layers, hashes, .. } => {
+                s.push("Hashes(layer=${base_layer}, index=${index}, len=${length}, proof=${proof_layers}, count=${hashes.len()})")
+            },
+            HashMessage.HashReject { base_layer, index, length, proof_layers, .. } => {
+                s.push("HashReject(layer=${base_layer}, index=${index}, len=${length}, proof=${proof_layers})")
+            },
+        }
+    }
+}
+
+/// Unified peer wire message wrapper covering core BEP 3/5/10, BEP 6 Fast, and BEP 52 Hash messages.
 @derive(Eq, Show)
 pub enum WireMessage {
     Core { msg: Message },
     Fast { msg: FastMessage },
+    Hash { msg: HashMessage },
+}
+
+pub fn encode_hash_message(msg: HashMessage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_hash_message_into(msg, mut out)
+    out.into_vec()
+}
+
+pub fn encode_hash_message_into(msg: HashMessage, mut out: std.bytes.Bytes) {
+    match msg {
+        HashMessage.HashRequest { pieces_root, base_layer, index, length, proof_layers } => {
+            out.push_u32_be(49u32)
+            out.push_byte(21u8)
+            out.push_bytes(pieces_root)
+            out.push_u32_be(base_layer)
+            out.push_u32_be(index)
+            out.push_u32_be(length)
+            out.push_u32_be(proof_layers)
+        },
+        HashMessage.Hashes { pieces_root, base_layer, index, length, proof_layers, hashes } => {
+            let hbytes = hashes.len() * 32
+            out.push_u32_be(saturating_u32_add(49, hbytes))
+            out.push_byte(22u8)
+            out.push_bytes(pieces_root)
+            out.push_u32_be(base_layer)
+            out.push_u32_be(index)
+            out.push_u32_be(length)
+            out.push_u32_be(proof_layers)
+            for i in 0..hashes.len() {
+                out.push_bytes(hashes[i])
+            }
+        },
+        HashMessage.HashReject { pieces_root, base_layer, index, length, proof_layers } => {
+            out.push_u32_be(49u32)
+            out.push_byte(23u8)
+            out.push_bytes(pieces_root)
+            out.push_u32_be(base_layer)
+            out.push_u32_be(index)
+            out.push_u32_be(length)
+            out.push_u32_be(proof_layers)
+        },
+    }
+}
+
+priv fn validate_hash_params(base_layer: u32, index: u32, length: u32, proof_layers: u32) -> bool {
+    if length == 0u32 || length > MAX_HASH_REQUEST_LEN || (length & (length - 1u32)) != 0u32 {
+        return false
+    }
+    if (index % length) != 0u32 {
+        return false
+    }
+    if base_layer > MAX_MERKLE_LAYER || proof_layers > MAX_MERKLE_LAYER {
+        return false
+    }
+    true
+}
+
+priv fn decode_hash_payload(id: u8, payload: [u8]) -> HashMessage fails { WireError } {
+    if payload.len() < 48 {
+        fail WireError.InvalidPayload
+    }
+    let root: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        root[i] = payload[i]
+    }
+    let base_layer = read_u32_be(payload, 32)
+    let index = read_u32_be(payload, 36)
+    let length = read_u32_be(payload, 40)
+    let proof_layers = read_u32_be(payload, 44)
+    if !validate_hash_params(base_layer, index, length, proof_layers) {
+        fail WireError.InvalidPayload
+    }
+    match id {
+        21u8 => {
+            if payload.len() != 48 {
+                fail WireError.InvalidPayload
+            }
+            HashMessage.HashRequest {
+                pieces_root: root,
+                base_layer: base_layer,
+                index: index,
+                length: length,
+                proof_layers: proof_layers,
+            }
+        },
+        22u8 => {
+            let hbytes = payload.len() - 48
+            if hbytes == 0 || (hbytes % 32) != 0 {
+                fail WireError.InvalidPayload
+            }
+            let hcount = hbytes / 32
+            if hcount > length.to_u64() + proof_layers.to_u64() {
+                fail WireError.InvalidPayload
+            }
+            let hashes: Vec<[u8; 32]> = Vec.with_capacity(hcount)
+            for i in 0..hcount {
+                let off = 48 + i * 32
+                let h: [u8; 32] = [0u8; 32]
+                for k in 0..32 {
+                    h[k] = payload[off + k]
+                }
+                hashes.push(h)
+            }
+            HashMessage.Hashes {
+                pieces_root: root,
+                base_layer: base_layer,
+                index: index,
+                length: length,
+                proof_layers: proof_layers,
+                hashes: move hashes,
+            }
+        },
+        23u8 => {
+            if payload.len() != 48 {
+                fail WireError.InvalidPayload
+            }
+            HashMessage.HashReject {
+                pieces_root: root,
+                base_layer: base_layer,
+                index: index,
+                length: length,
+                proof_layers: proof_layers,
+            }
+        },
+        _ => fail WireError.InvalidMessageId { id: id },
+    }
 }
 
 pub fn encode_fast_message(msg: FastMessage) -> Vec<u8> {
@@ -615,8 +944,9 @@ pub fn encode_wire_message(msg: WireMessage) -> Vec<u8> {
 
 pub fn encode_wire_message_into(msg: WireMessage, mut out: std.bytes.Bytes) {
     match msg {
-        WireMessage.Core { msg } => encode_message_into(msg, mut out),
-        WireMessage.Fast { msg } => encode_fast_message_into(msg, mut out),
+        WireMessage.Core { msg: core_msg } => encode_message_into(core_msg, mut out),
+        WireMessage.Fast { msg: fast_msg } => encode_fast_message_into(fast_msg, mut out),
+        WireMessage.Hash { msg: hash_msg } => encode_hash_message_into(hash_msg, mut out),
     }
 }
 
@@ -642,7 +972,7 @@ pub fn try_decode_fast_frame(buf: [u8]) -> Option<(FastMessage, u64)> fails { Wi
     .Some((msg, total))
 }
 
-/// Attempt to decode any BEP 3/5/6/10 peer wire frame from `buf`.
+/// Attempt to decode any BEP 3/5/6/10/52 peer wire frame from `buf`.
 pub fn try_decode_frame_v2(buf: [u8]) -> Option<(WireMessage, u64)> fails { WireError } {
     if buf.len() < 4 {
         return .None
@@ -663,6 +993,11 @@ pub fn try_decode_frame_v2(buf: [u8]) -> Option<(WireMessage, u64)> fails { Wire
         let payload = buf[5..total]
         let fast = decode_fast_payload(id, payload)?
         return .Some((WireMessage.Fast { msg: fast }, total))
+    }
+    if id >= 21u8 && id <= 23u8 {
+        let payload = buf[5..total]
+        let hmsg = decode_hash_payload(id, payload)?
+        return .Some((WireMessage.Hash { msg: hmsg }, total))
     }
     if try_decode_frame(buf)? is .Some((core_msg, consumed)) {
         .Some((WireMessage.Core { msg: core_msg }, consumed))
@@ -748,7 +1083,7 @@ pub fn encode_ext_handshake(
     })
     root.push(bitblood_proto.bencode.DictEntry {
         key: std.bytes.of_str("v"),
-        value: bitblood_proto.bencode.Value.from_str("BitBlood 0.1.1"),
+        value: bitblood_proto.bencode.Value.from_str("BitBlood 0.1.2"),
     })
     if metadata_size is .Some(sz) {
         root.push(bitblood_proto.bencode.DictEntry {
@@ -763,6 +1098,10 @@ pub fn decode_ext_handshake(payload: [u8]) -> ExtensionHandshake fails { WireErr
     let val = try {
         bitblood_proto.bencode.decode(payload)?
     } catch {
+        _ => fail WireError.InvalidPayload,
+    }
+    match val {
+        bitblood_proto.bencode.Value.Dict { .. } => (),
         _ => fail WireError.InvalidPayload,
     }
     let ut_metadata_id: Option<u8> = .None
@@ -864,6 +1203,10 @@ pub fn decode_metadata_msg(raw: [u8]) -> MetadataMsg fails { WireError } {
     } catch {
         _ => fail WireError.InvalidPayload,
     }
+    match dict {
+        bitblood_proto.bencode.Value.Dict { .. } => (),
+        _ => fail WireError.InvalidPayload,
+    }
     let msg_type = dict.dict_get_int("msg_type") ?? -1
     let piece_i = dict.dict_get_int("piece") ?? -1
     if piece_i < 0 {
@@ -871,6 +1214,9 @@ pub fn decode_metadata_msg(raw: [u8]) -> MetadataMsg fails { WireError } {
     }
     let piece = piece_i.to_u64()
     if msg_type == 0 {
+        if consumed != raw.len() {
+            fail WireError.InvalidPayload
+        }
         MetadataMsg.Request { piece: piece }
     } else if msg_type == 1 {
         let total_i = dict.dict_get_int("total_size") ?? -1
@@ -881,25 +1227,40 @@ pub fn decode_metadata_msg(raw: [u8]) -> MetadataMsg fails { WireError } {
         if total_sz > MAX_METADATA_SIZE {
             fail WireError.MetadataTooLarge { size: total_sz }
         }
+        let piece_count = (total_sz - 1) / METADATA_PIECE_SIZE + 1
+        if piece >= piece_count {
+            fail WireError.InvalidPayload
+        }
+        let payload_slice = raw[consumed..raw.len()]
+        let expected_len = std.num.min(METADATA_PIECE_SIZE, total_sz - piece * METADATA_PIECE_SIZE)
+        if payload_slice.len() > METADATA_PIECE_SIZE || payload_slice.len() != expected_len {
+            fail WireError.InvalidPayload
+        }
         MetadataMsg.Data {
             piece: piece,
             total_size: total_sz,
-            payload: raw[consumed..raw.len()].to_vec(),
+            payload: payload_slice.to_vec(),
         }
     } else if msg_type == 2 {
+        if consumed != raw.len() {
+            fail WireError.InvalidPayload
+        }
         MetadataMsg.Reject { piece: piece }
     } else {
         fail WireError.InvalidPayload
     }
 }
 
-/// Assembles BEP 9 `ut_metadata` 16 KiB slices and verifies SHA-1 against the magnet `info_hash`.
+/// Assembles BEP 9 `ut_metadata` 16 KiB slices lazily (allocating each piece only on arrival)
+/// and verifies constant-time SHA-1 (V1/hybrid) and/or SHA-256 (V2/hybrid) against the magnet hash.
 pub struct MetadataAssembler {
     pub info_hash: [u8; 20],
+    pub info_hash_v2: Option<[u8; 32]> = .None,
+    pub has_v1: bool = true,
     pub total_size: u64,
     pub piece_count: u64,
     pub received: Vec<bool>,
-    pub buf: Vec<u8>,
+    pub pieces: Vec<Option<Vec<u8>>>,
 }
 
 pub fn MetadataAssembler.new(info_hash: [u8; 20], total_size: u64) -> MetadataAssembler fails { WireError } {
@@ -909,13 +1270,59 @@ pub fn MetadataAssembler.new(info_hash: [u8; 20], total_size: u64) -> MetadataAs
     if total_size > MAX_METADATA_SIZE {
         fail WireError.MetadataTooLarge { size: total_size }
     }
-    let count = (total_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE
+    let count = (total_size - 1) / METADATA_PIECE_SIZE + 1
     MetadataAssembler {
         info_hash: info_hash,
+        info_hash_v2: .None,
+        has_v1: true,
         total_size: total_size,
         piece_count: count,
         received: Vec.filled(count, false),
-        buf: Vec.filled(total_size, 0u8),
+        pieces: Vec.filled(count, .None),
+    }
+}
+
+/// Construct a BEP 9 metadata assembler for a pure BEP 52 v2 magnet (verified by SHA-256).
+pub fn MetadataAssembler.new_v2(info_hash_v2: [u8; 32], total_size: u64) -> MetadataAssembler fails { WireError } {
+    if total_size == 0 {
+        fail WireError.InvalidPayload
+    }
+    if total_size > MAX_METADATA_SIZE {
+        fail WireError.MetadataTooLarge { size: total_size }
+    }
+    let count = (total_size - 1) / METADATA_PIECE_SIZE + 1
+    MetadataAssembler {
+        info_hash: bitblood_proto.metainfo.truncate_v2_hash(info_hash_v2),
+        info_hash_v2: .Some(info_hash_v2),
+        has_v1: false,
+        total_size: total_size,
+        piece_count: count,
+        received: Vec.filled(count, false),
+        pieces: Vec.filled(count, .None),
+    }
+}
+
+/// Construct a BEP 9 metadata assembler for a Hybrid magnet (verified by BOTH SHA-1 and SHA-256).
+pub fn MetadataAssembler.new_hybrid(
+    info_hash: [u8; 20],
+    info_hash_v2: [u8; 32],
+    total_size: u64,
+) -> MetadataAssembler fails { WireError } {
+    if total_size == 0 {
+        fail WireError.InvalidPayload
+    }
+    if total_size > MAX_METADATA_SIZE {
+        fail WireError.MetadataTooLarge { size: total_size }
+    }
+    let count = (total_size - 1) / METADATA_PIECE_SIZE + 1
+    MetadataAssembler {
+        info_hash: info_hash,
+        info_hash_v2: .Some(info_hash_v2),
+        has_v1: true,
+        total_size: total_size,
+        piece_count: count,
+        received: Vec.filled(count, false),
+        pieces: Vec.filled(count, .None),
     }
 }
 
@@ -941,7 +1348,7 @@ pub fn MetadataAssembler.is_complete(a: MetadataAssembler) -> bool {
     true
 }
 
-/// Insert one metadata piece. Returns `true` when all pieces are present.
+/// Insert one metadata piece (allocating storage lazily on arrival). Returns `true` when all pieces are present.
 pub fn MetadataAssembler.put_piece(mut a: MetadataAssembler, piece: u64, data: [u8]) -> bool {
     if piece >= a.piece_count {
         return false
@@ -951,23 +1358,40 @@ pub fn MetadataAssembler.put_piece(mut a: MetadataAssembler, piece: u64, data: [
     if data.len() != want {
         return false
     }
-    for i in 0..want {
-        a.buf[start + i] = data[i]
-    }
+    a.pieces[piece] = .Some(data.to_vec())
     a.received[piece] = true
     a.is_complete()
 }
 
-/// Verify assembled metadata SHA-1 matches `info_hash` and return raw `info` dict bytes.
+/// Verify assembled metadata hash(es) using constant-time comparison and return raw `info` dict bytes.
 pub fn MetadataAssembler.finish(a: MetadataAssembler) -> Vec<u8> fails { WireError } {
     if !a.is_complete() {
         fail WireError.InvalidPayload
     }
-    let h = std.crypto.sha1(a.buf)
-    if h != a.info_hash {
-        fail WireError.MetadataHashMismatch
+    let out = std.bytes.Bytes.with_capacity(a.total_size)
+    for i in 0..a.piece_count {
+        let .Some(part) = a.pieces[i] else {
+            fail WireError.InvalidPayload
+        }
+        out.push_bytes(part)
     }
-    a.buf.clone()
+    let raw = out.into_vec()
+    if raw.len() != a.total_size {
+        fail WireError.InvalidPayload
+    }
+    if a.info_hash_v2 is .Some(want_v2) {
+        let actual_v2 = std.crypto.sha256(raw)
+        if !std.crypto.ct_eq(actual_v2, want_v2) {
+            fail WireError.MetadataHashMismatch
+        }
+    }
+    if a.has_v1 {
+        let actual_v1 = std.crypto.sha1(raw)
+        if !std.crypto.ct_eq(actual_v1, a.info_hash) {
+            fail WireError.MetadataHashMismatch
+        }
+    }
+    raw
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,9 +1471,15 @@ pub fn decode_pex_data(payload: [u8]) -> PexData fails { WireError } {
     let added: Vec<PeerAddr> = []
     let added_flags: Vec<u8> = []
     if val.dict_get_bytes("added") is .Some(raw4) {
+        if (raw4.len() % 6) != 0 {
+            fail WireError.InvalidPayload
+        }
         let raw_flags = val.dict_get_bytes("added.f") ?? []
         let count = raw4.len() / 6
         for i in 0..count {
+            if added.len() >= MAX_PEX_PEERS {
+                break
+            }
             let off = i * 6
             let port = (raw4[off + 4].to_u16() << 8u16) | raw4[off + 5].to_u16()
             if port > 0u16 {
@@ -1066,18 +1496,39 @@ pub fn decode_pex_data(payload: [u8]) -> PexData fails { WireError } {
         }
     }
 
-    let dropped: Vec<PeerAddr> = if val.dict_get_bytes("dropped") is .Some(raw_d4) {
-        decode_compact_peers_v4(raw_d4)
-    } else {
-        []
+    let dropped: Vec<PeerAddr> = []
+    if val.dict_get_bytes("dropped") is .Some(raw_d4) {
+        if (raw_d4.len() % 6) != 0 {
+            fail WireError.InvalidPayload
+        }
+        let dcount = raw_d4.len() / 6
+        for i in 0..dcount {
+            if dropped.len() >= MAX_PEX_PEERS {
+                break
+            }
+            let off = i * 6
+            let port = (raw_d4[off + 4].to_u16() << 8u16) | raw_d4[off + 5].to_u16()
+            if port > 0u16 {
+                dropped.push(PeerAddr {
+                    ip: [raw_d4[off], raw_d4[off + 1], raw_d4[off + 2], raw_d4[off + 3]],
+                    port: port,
+                })
+            }
+        }
     }
 
     let added6: Vec<PeerAddr6> = []
     let added6_flags: Vec<u8> = []
     if val.dict_get_bytes("added6") is .Some(raw6) {
+        if (raw6.len() % 18) != 0 {
+            fail WireError.InvalidPayload
+        }
         let raw_flags6 = val.dict_get_bytes("added6.f") ?? []
         let count = raw6.len() / 18
         for i in 0..count {
+            if added6.len() >= MAX_PEX_PEERS {
+                break
+            }
             let off = i * 18
             let port = (raw6[off + 16].to_u16() << 8u16) | raw6[off + 17].to_u16()
             if port > 0u16 {
@@ -1095,10 +1546,26 @@ pub fn decode_pex_data(payload: [u8]) -> PexData fails { WireError } {
         }
     }
 
-    let dropped6: Vec<PeerAddr6> = if val.dict_get_bytes("dropped6") is .Some(raw_d6) {
-        decode_compact_peers_v6(raw_d6)
-    } else {
-        []
+    let dropped6: Vec<PeerAddr6> = []
+    if val.dict_get_bytes("dropped6") is .Some(raw_d6) {
+        if (raw_d6.len() % 18) != 0 {
+            fail WireError.InvalidPayload
+        }
+        let dcount6 = raw_d6.len() / 18
+        for i in 0..dcount6 {
+            if dropped6.len() >= MAX_PEX_PEERS {
+                break
+            }
+            let off = i * 18
+            let port = (raw_d6[off + 16].to_u16() << 8u16) | raw_d6[off + 17].to_u16()
+            if port > 0u16 {
+                let ip: [u8; 16] = [0u8; 16]
+                for j in 0..16 {
+                    ip[j] = raw_d6[off + j]
+                }
+                dropped6.push(PeerAddr6 { ip: ip, port: port })
+            }
+        }
     }
 
     PexData {

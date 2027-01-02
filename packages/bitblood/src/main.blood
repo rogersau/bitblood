@@ -284,15 +284,12 @@ priv fn is_valid_piece_size(n: u64) -> bool {
 
 pub fn main() -> u8 {
     // Allow both http:// and https:// BitTorrent trackers while blocking SSRF to private IPs.
-    // TLS provider note (Blood 0.0.29):
-    //   - `tls.Unaudited` performs full X.509 certificate verification against `std.sys.TlsRoots.Live`
-    //     (provided by `std.sys.Host`), keeps `bitblood` 100% FFI-free, and links on all toolchains.
-    //   - `tls.awslc.Live` (added in 0.0.28, replacing `tls.openssl.Live`) cannot currently link when
-    //     Blood uses its bundled LLVM-18 toolchain because the C-FFI header sandbox rejects
-    //     `tls_shim.c` including `~/.blood/llvm/.../clang/18/include/__stdarg___gnuc_va_list.h`.
+    // Production TLS & crypto use AWS-LC (`tls.awslc.Live` + `crypto.awslc.Live`, audited)
+    // verified against `std.sys.TlsRoots.Live` (provided by `std.sys.Host`).
     // Graceful SIGINT/SIGTERM shutdown flushing is handled inside `bitblood.daemon.run_daemon` via
     // `std.sys.Signals` (provided by `std.sys.Host`).
     provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         let cmd = match try parse_cli_args(args.view_of()) {
             .Ok(c) => c,
@@ -307,27 +304,50 @@ pub fn main() -> u8 {
                 0u8
             }
             CliCommand.Version => {
-                try { std.sys.Stdio.write_out("bitblood ${bitblood_proto.version()}\n")? } catch { _ => () }
-                0u8
+                match try std.sys.Stdio.write_out_or_broken_pipe("bitblood ${bitblood_proto.version()}\n") {
+                    .Ok(_) => 0u8,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: ${err}")
+                        1u8
+                    }
+                }
             }
             CliCommand.Daemon { args: dargs } => {
+                let config_dir = match dargs.config_dir {
+                    .Some(dir) => dir.clone(),
+                    .None => std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config",
+                }
+                let cfg = match try bitblood.config.load_settings_json_strict(config_dir) {
+                    .Ok(c) => c,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bitblood: failed to load settings.json (failing closed): ${err.describe()}")
+                        return 1u8
+                    }
+                }
+                apply_daemon_cli_overrides(mut cfg, dargs)
+                if cfg.multi_user_enabled {
+                    match try bitblood.auth.load_auth_store_strict(cfg.config_dir) {
+                        .Ok(_) => ()
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("bitblood: failed to load users.json in multi-user mode (failing closed): ${err.describe()}")
+                            return 1u8
+                        }
+                    }
+                }
                 // Open SignalWatcher BEFORE PoolTasks spawns worker threads so all threads inherit
                 // blocked SIGINT/SIGTERM and docker stop / supervisor SIGTERM flushes cleanly.
                 let sig_watcher: Option<std.sys.SignalWatcher> = try {
                     .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } => .None,
                 }
-                let config_dir = match dargs.config_dir {
-                    .Some(dir) => dir.clone(),
-                    .None => std.sys.Env.var("BITBLOOD_CONFIG_DIR") ?? "/config",
-                }
-                let cfg = bitblood.config.load_settings_json(config_dir)
-                apply_daemon_cli_overrides(mut cfg, dargs)
                 provide {
                     std.tasks.PoolTasks,
                     http.DnsLookup,
-                    tls.Unaudited,
+                    crypto.awslc.Sys,
+                    crypto.awslc.Live,
+                    tls.awslc.Sys,
+                    tls.awslc.Live,
                     http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
                 } {
                     bitblood.daemon.run_daemon(cfg, move sig_watcher)
@@ -357,7 +377,7 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
         trackers: cargs.trackers.clone(),
         web_seeds: cargs.webseeds.clone(),
         comment: cargs.comment.clone(),
-        created_by: "BitBlood/0.1.1",
+        created_by: "BitBlood/0.1.2",
         creation_date: .Some(bitblood.engine.now_unix_secs()),
         private: cargs.is_private,
         format: fmt,
@@ -365,21 +385,23 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
     let res = try bitblood.creator.create_torrent_file_parallel(opts, cargs.output_path)
     match res {
         .Ok(()) => {
-            let summary = try {
-                let raw = std.sys.Fs.read(cargs.output_path)?
-                let meta = bitblood_proto.metainfo.parse_torrent(raw)?
-                let h_info = if !meta.info_hash_v2_hex.is_empty() && meta.format == bitblood_proto.metainfo.TorrentFormat.V2 {
-                    "v2=${meta.info_hash_v2_hex}"
-                } else if !meta.info_hash_v2_hex.is_empty() {
-                    "v1=${meta.info_hash_hex} v2=${meta.info_hash_v2_hex}"
-                } else {
-                    "v1=${meta.info_hash_hex}"
-                }
-                "created ${cargs.output_path} (${cargs.format}, ${meta.piece_count()} piece(s), ${meta.piece_length} B/piece, ${h_info})\n"
-            } catch {
-                _ => "created ${cargs.output_path}\n",
+            let summary = match try std.sys.Fs.read(cargs.output_path) {
+                .Ok(raw) => match try bitblood_proto.metainfo.parse_torrent(raw) {
+                    .Ok(meta) => {
+                        let h_info = if !meta.info_hash_v2_hex.is_empty() && meta.format == bitblood_proto.metainfo.TorrentFormat.V2 {
+                            "v2=${meta.info_hash_v2_hex}"
+                        } else if !meta.info_hash_v2_hex.is_empty() {
+                            "v1=${meta.info_hash_hex} v2=${meta.info_hash_v2_hex}"
+                        } else {
+                            "v1=${meta.info_hash_hex}"
+                        }
+                        "created ${cargs.output_path} (${cargs.format}, ${meta.piece_count()} piece(s), ${meta.piece_length} B/piece, ${h_info})\n"
+                    },
+                    .Err(_) => "created ${cargs.output_path}\n",
+                },
+                .Err(_) => "created ${cargs.output_path}\n",
             }
-            try { std.sys.Stdio.write_out(summary)? } catch { _ => () }
+            try { std.sys.Stdio.write_out(summary)? } catch { std.sys.IoError { .. } => () }
             0u8
         }
         .Err(err) => {
@@ -391,7 +413,7 @@ pub fn run_create_command(cargs: CreateCliArgs) -> u8 needs { std.sys.Stdio, std
 
 priv fn print_help() needs { std.sys.Stdio } {
     let help = """
-bitblood 0.1.1 — First-party Blood BitTorrent daemon (Transmission RPC & qBittorrent API compatible)
+bitblood 0.1.2 — First-party Blood BitTorrent daemon (Transmission RPC & qBittorrent API compatible)
 
 Usage:
   bitblood [daemon] [OPTIONS]
@@ -420,5 +442,5 @@ Create Options:
   --private               Mark torrent as private (BEP 27)
   -f, --format FMT        Torrent format: v1 | v2 | hybrid (default: v1)
 """
-    try { std.sys.Stdio.write_out(help)? } catch { _ => () }
+    try { std.sys.Stdio.write_out(help)? } catch { std.sys.IoError { .. } => () }
 }

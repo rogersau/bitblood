@@ -34,15 +34,39 @@ pub fn wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Pol
     n > 0
 }
 
+/// Return `true` iff `ip` is a globally routable unicast IPv4 address.
+/// Rejects unspecified (`0.0.0.0/8`), RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`),
+/// CGNAT (`100.64/10`), loopback (`127/8`), link-local / cloud metadata (`169.254/16`),
+/// and multicast / reserved / broadcast (`224/4`..`255.255.255.255`).
+pub fn is_globally_routable_v4(ip: [u8; 4]) -> bool {
+    let b0 = ip[0]
+    let b1 = ip[1]
+    if b0 == 0u8 || b0 == 10u8 || b0 == 127u8 || b0 >= 224u8 {
+        return false
+    }
+    if b0 == 100u8 && (b1 & 0xC0u8) == 64u8 {
+        return false
+    }
+    if b0 == 169u8 && b1 == 254u8 {
+        return false
+    }
+    if b0 == 172u8 && b1 >= 16u8 && b1 <= 31u8 {
+        return false
+    }
+    if b0 == 192u8 && b1 == 168u8 {
+        return false
+    }
+    true
+}
+
 /// Resolve a hostname or IPv4 literal to an IPv4 `SocketAddr`.
 pub fn resolve_v4(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { LiveTrackerError } {
     if bitblood_proto.tracker.parse_ipv4(host) is .Some(octets) {
         return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), port)
     }
-    let addrs = try {
-        std.sys.Dns.resolve(host)?
-    } catch {
-        _ => fail LiveTrackerError.Dns { host: host.clone() },
+    let addrs = match try std.sys.Dns.resolve(host) {
+        .Ok(v) => v,
+        .Err(_) => fail LiveTrackerError.Dns { host: host.clone() },
     }
     for i in 0..addrs.len() {
         if bitblood_proto.tracker.parse_ipv4(addrs[i]) is .Some(octets) {
@@ -60,10 +84,24 @@ pub fn announce(
 ) -> bitblood_proto.tracker.AnnounceResponse
 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
+    announce_with_opts(url, req, timeout_ms, false, .None)?
+}
+
+/// Announce to an `http://`, `https://`, or `udp://` tracker with explicit SSRF private-IP
+/// policy and optional outbound UDP source IP (`bind_interface` kill-switch).
+pub fn announce_with_opts(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+    allow_private: bool,
+    bind_ipv4: Option<[u8; 4]>,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
+fails { LiveTrackerError } {
     if url.starts_with("http://") || url.starts_with("https://") {
         announce_http_with_timeout(url, req, timeout_ms)?
     } else if url.starts_with("udp://") {
-        announce_udp(url, req, timeout_ms)?
+        announce_udp_with_opts(url, req, timeout_ms, allow_private, bind_ipv4)?
     } else {
         fail LiveTrackerError.UnsupportedScheme { url: url.clone() }
     }
@@ -178,13 +216,32 @@ pub fn announce_udp(
 ) -> bitblood_proto.tracker.AnnounceResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
+    announce_udp_with_opts(url, req, timeout_ms, false, .None)?
+}
+
+pub fn announce_udp_with_opts(
+    url: str,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+    allow_private: bool,
+    bind_ipv4: Option<[u8; 4]>,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock }
+fails { LiveTrackerError } {
     let (host, port) = try {
         bitblood_proto.tracker.parse_udp_tracker_url(url)?
     } catch {
         err => fail LiveTrackerError.Proto { err: err },
     }
     let target = resolve_v4(host, port)?
-    announce_udp_addr(target, req, timeout_ms)?
+    if !allow_private {
+        if target.ip() is std.sys.IpAddr.V4(v4) {
+            if !is_globally_routable_v4(v4.octets()) {
+                fail LiveTrackerError.Http { reason: "private/non-routable UDP tracker IP blocked" }
+            }
+        }
+    }
+    announce_udp_addr_bound(target, req, timeout_ms, DEFAULT_UDP_MAX_RETRIES, bind_ipv4)?
 }
 
 pub fn announce_udp_addr(
@@ -207,8 +264,26 @@ pub fn announce_udp_addr_with_retries(
 ) -> bitblood_proto.tracker.AnnounceResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { LiveTrackerError } {
+    announce_udp_addr_bound(target, req, timeout_ms, max_retries, .None)?
+}
+
+/// Perform a BEP 15 UDP connect + announce exchange optionally bound to `bind_ipv4` (VPN kill-switch).
+pub fn announce_udp_addr_bound(
+    target: std.sys.SocketAddr,
+    req: bitblood_proto.tracker.AnnounceRequest,
+    timeout_ms: u64,
+    max_retries: u32,
+    bind_ipv4: Option<[u8; 4]>,
+) -> bitblood_proto.tracker.AnnounceResponse
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { LiveTrackerError } {
+    let bind_addr = if bind_ipv4 is .Some(bip) {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bip), 0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
     let sock = try {
-        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        std.sys.bind_udp(bind_addr)?
     } catch {
         err => fail LiveTrackerError.Io { err: err },
     }
@@ -230,15 +305,15 @@ fails { LiveTrackerError } {
     }
 
     let attempts: u64 = max_retries.to_u64() + 1
-    let key = random_u32()
+    let key = try { random_u32()? } catch { err => fail LiveTrackerError.Io { err: err } }
 
     // Step 1: BEP 15 connect (with source-address validation and bounded retries).
-    let tx_id1 = random_u32()
+    let tx_id1 = try { random_u32()? } catch { err => fail LiveTrackerError.Io { err: err } }
     let conn_pkt = bitblood_proto.tracker.encode_udp_connect(tx_id1)
     let conn_id = udp_connect_with_retries(sock, mut poller, target, conn_pkt, tx_id1, timeout_ms, attempts)?
 
     // Step 2: BEP 15 announce (with source-address validation and bounded retries).
-    let tx_id2 = random_u32()
+    let tx_id2 = try { random_u32()? } catch { err => fail LiveTrackerError.Io { err: err } }
     let ann_pkt = bitblood_proto.tracker.encode_udp_announce(conn_id, tx_id2, key, req)
     udp_announce_with_retries(sock, mut poller, target, ann_pkt, tx_id2, timeout_ms, attempts)?
 }
@@ -403,11 +478,11 @@ priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000
 }
 
-pub fn random_u32() -> u32 needs { std.sys.Random } {
-    let raw: Vec<u8> = try {
+pub fn random_u32() -> u32 needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try {
         std.sys.Random.bytes(4)?
     } catch {
-        _ => [0x42u8, 0x13u8, 0x37u8, 0x99u8].to_vec(),
+        e => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: e.code }, path: "" },
     }
     (raw[0].to_u32() << 24u32)
         | (raw[1].to_u32() << 16u32)
@@ -415,7 +490,7 @@ pub fn random_u32() -> u32 needs { std.sys.Random } {
         | raw[3].to_u32()
 }
 
-pub fn generate_peer_id() -> [u8; 20] needs { std.sys.Random } {
+pub fn generate_peer_id() -> [u8; 20] needs { std.sys.Random } fails { std.sys.IoError } {
     // Azureus-style client ID: "-BB0100-" + 12 random alphanumeric bytes.
     let out: [u8; 20] = [0u8; 20]
     let prefix = "-BB0100-"
@@ -425,7 +500,7 @@ pub fn generate_peer_id() -> [u8; 20] needs { std.sys.Random } {
     let rnd = try {
         std.sys.Random.bytes(12)?
     } catch {
-        _ => Vec.filled(12, 0x41u8),
+        e => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: e.code }, path: "" },
     }
     let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     for i in 0..12 {
@@ -434,11 +509,11 @@ pub fn generate_peer_id() -> [u8; 20] needs { std.sys.Random } {
     out
 }
 
-pub fn generate_node_id() -> [u8; 20] needs { std.sys.Random } {
+pub fn generate_node_id() -> [u8; 20] needs { std.sys.Random } fails { std.sys.IoError } {
     let rnd = try {
         std.sys.Random.bytes(20)?
     } catch {
-        _ => Vec.filled(20, 0x5Bu8),
+        e => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: e.code }, path: "" },
     }
     let out: [u8; 20] = [0u8; 20]
     for i in 0..20 {

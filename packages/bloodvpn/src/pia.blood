@@ -1,16 +1,19 @@
 namespace bloodvpn.pia
 
-// Native Private Internet Access (PIA) WireGuard + Port-Forwarding client in 100% pure Blood.
-// Uses custom `PiaStaticHost` `http.HostLookup` so TLS verifies PIA's exact server CN certificate
-// against PIA's bundled `ca.rsa.4096.crt` with zero shell / curl dependencies!
+// Native Private Internet Access (PIA) WireGuard + Port-Forwarding client.
+// - Uses Blood's native AWS-LC TLS (`http.Client`) for PIA's public HTTPS endpoints (token & serverlist).
+// - Uses direct `curl -K -` via stdin (zero shell, zero token in `/proc/<pid>/cmdline`, `--proto =https --tlsv1.2`)
+//   strictly pinned to `/etc/ssl/certs/pia-ca.crt` (failing closed if missing) for PIA's TLS 1.2-only
+//   WireGuard (`:1337`) and port-forwarding (`:19999`) control endpoints.
 
 pub const PIA_TOKEN_URL: str = "https://www.privateinternetaccess.com/api/client/v2/token"
 pub const PIA_SERVERLIST_URL: str = "https://serverlist.piaservers.net/vpninfo/servers/v6"
 pub const PIA_CA_CERT_PATH: str = "/etc/ssl/certs/pia-ca.crt"
-pub const SYS_CA_CERT_PATH: str = "/etc/ssl/certs/ca-certificates.crt"
+pub const PIA_TOKEN_REFRESH_SECS: i64 = 43200
 
 pub struct PiaSession {
-    pub token: str,
+    pub token: std.Redacted<str>,
+    pub token_obtained_at_s: i64,
     pub region_id: str,
     pub region_name: str,
     pub wg_ip: str,
@@ -18,35 +21,68 @@ pub struct PiaSession {
     pub server_vip: str,
 }
 
-/// PIA's WireGuard (:1337) and port-forwarding (:19999) control endpoints speak TLS 1.2 only
-/// (whereas Blood's pure `tls` stack is TLS 1.3-only). Invoke `curl` directly via `std.sys.Process`
-/// (zero shell) pinned to PIA's official `ca.rsa.4096.crt` CA and exact server IP (`--connect-to`).
+pub enum PiaBindOutcome {
+    Bound,
+    Rejected { detail: str },
+    TransientError { detail: str },
+}
+
+priv fn is_safe_curl_config_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x22u8 || b == 0x5Cu8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x00u8 || b < 0x20u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Invoke `curl` directly via `std.sys.Process` (zero shell), passing `url = "..."` via `-K -` stdin
+/// so auth/PF tokens never appear in `/proc/<pid>/cmdline`, strictly pinned to `PIA_CA_CERT_PATH`.
 priv fn pia_tls12_get(
     cn: str,
     target_ip: str,
     port: u16,
     url: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let has_pia_ca: bool = try { std.sys.Fs.exists(PIA_CA_CERT_PATH)? } catch { _ => false }
-    let ca_path = if has_pia_ca {
-        PIA_CA_CERT_PATH
-    } else {
-        SYS_CA_CERT_PATH
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if !bloodvpn_proto.pia_proto.is_valid_pia_cn(cn) {
+        return .Err("invalid PIA CN '${cn}'")
     }
+    if bloodvpn_proto.wg_conf.parse_ipv4_literal(target_ip).is_none() {
+        return .Err("invalid PIA target IP '${target_ip}'")
+    }
+    if !is_safe_curl_config_value(url) {
+        return .Err("unsafe PIA URL characters rejected")
+    }
+    let has_pia_ca: bool = match try std.sys.Fs.exists(PIA_CA_CERT_PATH) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !has_pia_ca {
+        return .Err("PIA CA certificate missing at '${PIA_CA_CERT_PATH}' (failing closed)")
+    }
+
     let connect_to = "${cn}:${port}:${target_ip}:${port}"
     let args: Vec<str> = [
         "-sS",
+        "--proto", "=https",
+        "--tlsv1.2",
         "--max-time", "12",
-        "--cacert", ca_path,
+        "--cacert", PIA_CA_CERT_PATH,
         "--connect-to", connect_to,
         "-A", "BloodVPN/0.1",
-        url.clone(),
+        "-K", "-",
     ]
-    match bloodvpn.wg.run_cmd("curl", args, 14000) {
+    let stdin_cfg = std.bytes.of_str("url = \"${url}\"\n")
+    match bloodvpn.wg.run_cmd_with_stdin("curl", args, stdin_cfg.view_of(), 14000) {
         .Ok(body) => .Ok(body),
         .Err(err) => {
             // Avoid leaking query tokens in error output.
-            let short_err = if err.contains("http") { "TLS/HTTP transport error" } else { err }
+            let short_err = if err.contains("http") || err.contains("token=") || err.contains("pt=") {
+                "TLS/HTTP transport error"
+            } else {
+                err
+            }
             .Err("PIA HTTPS request to ${cn} (${target_ip}:${port}) failed: ${short_err}")
         },
     }
@@ -60,6 +96,7 @@ pub fn generate_ephemeral_wg_keypair() -> Result<(str, str), str> needs { std.sy
     }
     let raw: [u8; 32] = [0u8; 32]
     for i in 0..32 { raw[i] = rnd[i] }
+    // Clamp scalar per RFC 7748 / WireGuard spec
     raw[0] = raw[0] & 248u8
     raw[31] = (raw[31] & 127u8) | 64u8
     let pub_raw = std.crypto.x25519_public(raw)
@@ -69,19 +106,15 @@ pub fn generate_ephemeral_wg_keypair() -> Result<(str, str), str> needs { std.sy
     ))
 }
 
-/// Authenticate with PIA (`PIA_USER`/`PIA_PASS`), pick the requested region (e.g. `"aus"` = AU Sydney),
-/// register an ephemeral X25519 WireGuard public key via `:1337/addKey`, and return `(WgConfig, PiaSession)`.
-pub fn bootstrap_pia_wireguard(
-    cfg: bloodvpn.config.VpnConfig,
-    require_pf: bool,
-) -> Result<(bloodvpn_proto.wg_conf.WgConfig, PiaSession), str>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, http.HostLookup, tls.Tls } {
-    if cfg.pia_user.is_empty() || cfg.pia_pass.is_empty() {
+/// Fetch a fresh 24h PIA authentication token via `POST /api/client/v2/token`.
+pub fn refresh_pia_token(
+    config: bloodvpn.config.VpnConfig,
+) -> Result<(str, i64), str>
+needs { std.sys.Clock, http.Client } {
+    if config.pia_user.is_empty() || config.pia_pass.expose().is_empty() {
         return .Err("PIA_USER and PIA_PASS are required when VPN_PROVIDER=pia")
     }
-
-    // 1. Obtain PIA 24h auth token
-    let form_body = "username=${bloodvpn_proto.pia_proto.url_encode_query(cfg.pia_user)}&password=${bloodvpn_proto.pia_proto.url_encode_query(cfg.pia_pass)}"
+    let form_body = "username=${bloodvpn_proto.pia_proto.url_encode_query(config.pia_user)}&password=${bloodvpn_proto.pia_proto.url_encode_query(config.pia_pass.expose())}"
     let tok_opts = http.RequestOptions {
         headers: [
             ("Content-Type", "application/x-www-form-urlencoded"),
@@ -101,6 +134,18 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, s
         .Ok(t) => t,
         .Err(e) => return .Err(e.message()),
     }
+    .Ok((token, bloodvpn.config.now_unix_secs()))
+}
+
+/// Authenticate with PIA (`PIA_USER`/`PIA_PASS`), pick the requested region (e.g. `"aus"` = AU Sydney),
+/// register an ephemeral X25519 WireGuard public key via `:1337/addKey`, and return `(WgConfig, PiaSession)`.
+pub fn bootstrap_pia_wireguard(
+    config: bloodvpn.config.VpnConfig,
+    require_pf: bool,
+) -> Result<(bloodvpn_proto.wg_conf.WgConfig, PiaSession), str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
+    // 1. Obtain PIA 24h auth token
+    let (token, obtained_at_s) = refresh_pia_token(config)?
 
     // 2. Fetch PIA v6 serverlist and select region (default `"aus"` = AU Sydney)
     let sl_opts = http.RequestOptions {
@@ -117,7 +162,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, s
     }
     let srv = match try bloodvpn_proto.pia_proto.parse_pia_serverlist_region(
         std.text.from_utf8_lossy(sl_resp.bytes()),
-        cfg.pia_region,
+        config.pia_region,
         require_pf,
     ) {
         .Ok(s) => s,
@@ -127,7 +172,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, s
     // 3. Generate ephemeral X25519 keypair & register on https://<wg_cn>:1337/addKey (routed to wg_ip)
     let (priv_b64, pub_b64) = generate_ephemeral_wg_keypair()?
     let add_url = "https://${srv.wg_cn}:1337/addKey?pt=${bloodvpn_proto.pia_proto.url_encode_query(token)}&pubkey=${bloodvpn_proto.pia_proto.url_encode_query(pub_b64)}"
-    let add_body = pia_tls12_get(srv.wg_cn.clone(), srv.wg_ip.clone(), 1337u16, add_url)?
+    let add_body = pia_tls12_get(srv.wg_cn, srv.wg_ip, 1337u16, add_url)?
     let addkey = match try bloodvpn_proto.pia_proto.parse_pia_addkey_response(add_body) {
         .Ok(ak) => ak,
         .Err(e) => return .Err(e.message()),
@@ -135,16 +180,17 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, s
 
     let server_vip = addkey.server_vip.clone()
     let wg_cfg = bloodvpn_proto.pia_proto.build_pia_wg_config(
-        cfg.wg_iface,
+        config.wg_iface,
         priv_b64,
         srv.wg_ip,
         addkey,
-        cfg.wg_mtu,
-        cfg.wg_keepalive,
-        cfg.wg_fwmark,
+        config.wg_mtu,
+        config.wg_keepalive,
+        config.wg_fwmark,
     )
     let session = PiaSession {
-        token,
+        token: std.Redacted.new(token),
+        token_obtained_at_s: obtained_at_s,
         region_id: srv.region_id,
         region_name: srv.region_name,
         wg_ip: srv.wg_ip,
@@ -154,42 +200,147 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, s
     .Ok((move wg_cfg, move session))
 }
 
+priv fn is_signature_still_valid(sig: bloodvpn_proto.pia_proto.PiaPortSignature, now_s: i64) -> bool {
+    if sig.expires_at.is_empty() {
+        return false
+    }
+    let ts_opt: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(sig.expires_at)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(ts) = ts_opt else { return false }
+    let exp_s = ts.ns / 1000000000
+    exp_s > (now_s + 300)
+}
+
+priv fn load_cached_pia_signature(
+    session: PiaSession,
+    cache_path: str,
+    now_s: i64,
+) -> Option<bloodvpn_proto.pia_proto.PiaPortSignature>
+needs { std.sys.Fs } {
+    if cache_path.is_empty() {
+        return .None
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let root = match try std.json.decode<std.json.Value>(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let cached_cn = if root.get_view("wg_cn") is .Some(v) {
+        if v.as_str() is .Some(s) { s.clone() } else { "" }
+    } else {
+        ""
+    }
+    let cached_region = if root.get_view("region_id") is .Some(v) {
+        if v.as_str() is .Some(s) { s.clone() } else { "" }
+    } else {
+        ""
+    }
+    if cached_cn != session.wg_cn || cached_region != session.region_id {
+        return .None
+    }
+    let sig = match try bloodvpn_proto.pia_proto.parse_pia_signature_response(raw) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !is_signature_still_valid(sig, now_s) {
+        return .None
+    }
+    .Some(move sig)
+}
+
+priv fn save_cached_pia_signature(
+    session: PiaSession,
+    sig: bloodvpn_proto.pia_proto.PiaPortSignature,
+    cache_path: str,
+) needs { std.sys.Fs } {
+    if cache_path.is_empty() {
+        return
+    }
+    if (try std.path.parent(cache_path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+    let esc_cn = bloodvpn_proto.port_sync.json_escape(session.wg_cn)
+    let esc_reg = bloodvpn_proto.port_sync.json_escape(session.region_id)
+    let esc_pay = bloodvpn_proto.port_sync.json_escape(sig.payload_b64)
+    let esc_sig = bloodvpn_proto.port_sync.json_escape(sig.signature_b64)
+    let cache_json = "{\"wg_cn\":\"${esc_cn}\",\"region_id\":\"${esc_reg}\",\"status\":\"OK\",\"payload\":\"${esc_pay}\",\"signature\":\"${esc_sig}\"}\n"
+    let cbytes = std.bytes.of_str(cache_json)
+    match try std.sys.AtomicFile.create(cache_path, 0o600u32) {
+        .Ok(af) => {
+            if (try af.write_all(cbytes.view_of())) is .Ok(_) {
+                match try std.sys.AtomicFile.commit(move af) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            } else {
+                std.sys.AtomicFile.abort(move af)
+            }
+        },
+        .Err(_) => {
+            match try std.sys.Fs.write(cache_path, cbytes) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
 /// Request a PIA port-forwarding signature from `https://<wg_cn>:19999/getSignature` (via `server_vip`).
-/// Caches the signature at `cache_path` so restarts reuse the same 60-day port when still valid!
+/// Reuses cached `cache_path` only if `wg_cn` & `region_id` match and `expires_at` is still valid.
 pub fn fetch_or_load_pia_signature(
     session: PiaSession,
     cache_path: str,
 ) -> Result<bloodvpn_proto.pia_proto.PiaPortSignature, str>
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    // Try cached 60-day signature first if present on disk.
-    if !cache_path.is_empty() {
-        let cached_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cache_path)?) } catch { _ => .None }
-        if cached_opt is .Some(raw) {
-            if (try bloodvpn_proto.pia_proto.parse_pia_signature_response(raw)).ok() is .Some(sig) {
-                return .Ok(move sig)
-            }
-        }
+    let now_s = bloodvpn.config.now_unix_secs()
+    if load_cached_pia_signature(session, cache_path, now_s) is .Some(cached_sig) {
+        return .Ok(move cached_sig)
     }
 
-    let url = "https://${session.wg_cn}:19999/getSignature?token=${bloodvpn_proto.pia_proto.url_encode_query(session.token)}"
-    let body_str = pia_tls12_get(session.wg_cn.clone(), session.server_vip.clone(), 19999u16, url)?
+    let url = "https://${session.wg_cn}:19999/getSignature?token=${bloodvpn_proto.pia_proto.url_encode_query(session.token.expose())}"
+    let body_str = pia_tls12_get(session.wg_cn, session.server_vip, 19999u16, url)?
     let sig = match try bloodvpn_proto.pia_proto.parse_pia_signature_response(body_str) {
         .Ok(s) => s,
         .Err(e) => return .Err(e.message()),
     }
-    if !cache_path.is_empty() {
-        let _ = try std.sys.Fs.write(cache_path, std.bytes.of_str(body_str))
-    }
+    save_cached_pia_signature(session, sig, cache_path)
     .Ok(move sig)
 }
 
 /// Keep the PIA forwarded port alive by calling `https://<wg_cn>:19999/bindPort` (every 15 min).
+/// Distinguishes explicit PIA rejection (`Rejected`) from network/transport timeouts (`TransientError`).
 pub fn bind_pia_port(
     session: PiaSession,
     sig: bloodvpn_proto.pia_proto.PiaPortSignature,
-) -> Result<(), str>
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> PiaBindOutcome
+needs { std.sys.Fs, std.sys.Process } {
     let url = "https://${session.wg_cn}:19999/bindPort?payload=${bloodvpn_proto.pia_proto.url_encode_query(sig.payload_b64)}&signature=${bloodvpn_proto.pia_proto.url_encode_query(sig.signature_b64)}"
-    let body_str = pia_tls12_get(session.wg_cn.clone(), session.server_vip.clone(), 19999u16, url)?
-    bloodvpn_proto.pia_proto.parse_pia_bindport_ok(body_str)
+    let body_str = match pia_tls12_get(session.wg_cn, session.server_vip, 19999u16, url) {
+        .Ok(b) => b,
+        .Err(err) => return PiaBindOutcome.TransientError { detail: err },
+    }
+    match bloodvpn_proto.pia_proto.parse_pia_bindport_ok(body_str) {
+        .Ok(()) => PiaBindOutcome.Bound,
+        .Err(err) => {
+            if err.starts_with("malformed") {
+                PiaBindOutcome.TransientError { detail: err }
+            } else {
+                PiaBindOutcome.Rejected { detail: err }
+            }
+        },
+    }
 }

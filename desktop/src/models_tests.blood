@@ -1,0 +1,390 @@
+namespace bitblood_desktop.models_tests
+
+test "connection and daemon model defaults" {
+    let profile = bitblood_desktop.models.ConnectionProfile {}
+    assert profile.url == "http://127.0.0.1:9091"
+    assert profile.rpc_path == "/transmission/"
+    assert profile.username == ""
+    assert profile.password == ""
+    assert profile.api_key == ""
+
+    let stats = bitblood_desktop.models.SessionStats {}
+    assert stats.download_speed == 0
+    assert stats.upload_speed == 0
+    assert stats.active_torrent_count == 0
+    assert stats.paused_torrent_count == 0
+    assert stats.torrent_count == 0
+
+    let state = bitblood_desktop.models.ConnectionState.Offline { error: "down" }
+    match state {
+        .Offline { error } => assert error == "down",
+        _ => assert false,
+    }
+}
+
+test "session settings defaults" {
+    let s = bitblood_desktop.models.SessionSettings {}
+    assert s.download_dir == ""
+    assert !s.incomplete_dir_enabled
+    assert s.start_added_torrents
+    assert !s.speed_limit_down_enabled
+    assert !s.alt_speed_enabled
+    assert s.alt_speed_down == 50
+    assert s.alt_speed_up == 50
+    assert s.alt_speed_time_begin == 540
+    assert s.alt_speed_time_end == 1020
+    assert s.alt_speed_time_day == 127
+    assert s.download_queue_enabled
+    assert s.download_queue_size == 5
+    assert !s.seed_ratio_limited
+    assert s.seed_ratio_limit == 2.0
+    assert !s.idle_seeding_limit_enabled
+    assert s.idle_seeding_limit == 30
+    assert s.peer_port == 33022u16
+    assert s.peer_limit_global == 240
+    assert s.peer_limit_per_torrent == 60
+    assert s.encryption == "preferred"
+    assert s.dht_enabled
+    assert s.pex_enabled
+    assert !s.lpd_enabled
+    assert !s.port_forwarding_enabled
+    assert s.bind_interface == ""
+    assert !s.socks5_enabled
+    assert s.socks5_host == ""
+    assert s.socks5_port == 1080u16
+    assert s.blocklist_enabled == false
+    assert s.streaming_enabled
+    assert s.qbit_api_enabled
+    assert !s.script_torrent_done_enabled
+    assert s.script_torrent_done_filename == ""
+    assert s.webhook_url == ""
+}
+
+test "torrent model defaults and nested construction" {
+    let t = bitblood_desktop.models.TorrentSummary {}
+    assert t.id == 0
+    assert t.status == 0u8
+    assert t.percent_done == 0.0
+    assert t.metadata_percent_complete == 1.0
+    assert t.eta == -1
+    assert t.labels.len() == 0
+    assert t.error == 0
+    assert t.error_string == ""
+    assert !t.is_finished
+    assert !t.is_private
+    assert !t.sequential_download
+
+    let f = bitblood_desktop.models.TorrentFileInfo {}
+    assert f.wanted
+    assert f.priority == 0
+
+    let tr = bitblood_desktop.models.TorrentTrackerInfo {}
+    assert tr.seeder_count == -1
+    assert tr.leecher_count == -1
+    assert !tr.has_announced
+
+    let p = bitblood_desktop.models.TorrentPeerInfo {}
+    assert p.port == 0u16
+    assert p.progress == 0.0
+
+    let d = bitblood_desktop.models.TorrentDetail {}
+    assert d.summary.name == ""
+    assert d.seed_ratio_limit == 2.0
+    assert d.seed_idle_limit == 30
+    assert d.honors_session_limits
+    assert d.files.len() == 0
+    assert d.trackers.len() == 0
+    assert d.peers.len() == 0
+
+    let snap = bitblood_desktop.models.DaemonSnapshot {}
+    assert snap.stats.torrent_count == 0
+    assert snap.session.is_none()
+    assert snap.session_update.is_none()
+    assert snap.torrents.len() == 0
+    assert snap.used_sse
+
+    let partial = bitblood_desktop.models.PartialSessionUpdate {}
+    assert partial.alt_speed_enabled.is_none()
+    assert partial.download_dir.is_none()
+
+    assert bitblood_desktop.models.format_peer_address("203.0.113.10", 51413u16) == "203.0.113.10:51413"
+    assert bitblood_desktop.models.format_peer_address("2001:db8::1", 6881u16) == "[2001:db8::1]:6881"
+    assert bitblood_desktop.models.format_peer_address("[2001:db8::1]", 6881u16) == "[2001:db8::1]:6881"
+}
+
+test "create, search, and rss model defaults" {
+    let req = bitblood_desktop.models.CreateTorrentRequest {}
+    assert req.format == "v1"
+    assert req.piece_size == 0
+    assert req.trackers.len() == 0
+    assert req.webseeds.len() == 0
+    assert !req.is_private
+
+    let resp = bitblood_desktop.models.CreateTorrentResponse {}
+    assert resp.output_path == ""
+    assert resp.info_hash == ""
+
+    let idx = bitblood_desktop.models.IndexerEntry {}
+    assert idx.kind == "torznab"
+    assert idx.enabled
+
+    let sr = bitblood_desktop.models.SearchResultItem {}
+    assert sr.seeders == -1
+    assert sr.peers == -1
+    assert sr.size_bytes == 0
+
+    let feed = bitblood_desktop.models.RssFeedEntry {}
+    assert feed.interval_secs == 900
+    assert feed.enabled
+    assert feed.last_error == ""
+
+    let rule = bitblood_desktop.models.RssRuleEntry {}
+    assert rule.enabled
+    assert !rule.use_glob
+    assert !rule.paused
+
+    let rss = bitblood_desktop.models.RssStateSnapshot {}
+    assert rss.feeds.len() == 0
+    assert rss.rules.len() == 0
+}
+
+test "worker IPC contracts construct cleanly" {
+    let add = bitblood_desktop.models.AddTorrentRequest {
+        uri: "magnet:?xt=urn:btih:abc",
+        torrent_paths: ["/tmp/a.torrent"],
+        download_dir: "/data",
+        labels: ["tv"],
+        paused: true,
+    }
+    assert add.uri == "magnet:?xt=urn:btih:abc"
+    assert add.torrent_paths.len() == 1
+    assert add.labels[0] == "tv"
+    assert add.paused
+
+    let upd = bitblood_desktop.models.TorrentLimitsUpdate {
+        id: 5,
+        download_limited: true,
+        download_limit: 100,
+        upload_limited: true,
+        upload_limit: 50,
+        seed_ratio_mode: 1,
+        seed_ratio_limit: 1.5,
+        seed_idle_mode: 2,
+        seed_idle_limit: 15,
+        honors_session_limits: false,
+    }
+    assert upd.id == 5
+    assert upd.seed_ratio_limit == 1.5
+    assert !upd.honors_session_limits
+
+    let cmd = bitblood_desktop.models.WorkerCommand.Configure {
+        profile: bitblood_desktop.models.ConnectionProfile {},
+    }
+    match cmd {
+        .Configure { profile } => assert profile.rpc_path == "/transmission/",
+        _ => assert false,
+    }
+    let refresh = bitblood_desktop.models.WorkerCommand.Refresh {
+        force_full: false,
+        inspected_id: .Some(42),
+    }
+    match refresh {
+        .Refresh { force_full, inspected_id } => {
+            assert !force_full
+            assert inspected_id == .Some(42)
+        },
+        _ => assert false,
+    }
+    let set_files = bitblood_desktop.models.WorkerCommand.SetFileWanted {
+        id: 1,
+        file_indices: [],
+        wanted: true,
+    }
+    match set_files {
+        .SetFileWanted { id, file_indices, wanted } => {
+            assert id == 1
+            assert file_indices.len() == 0
+            assert wanted
+        },
+        _ => assert false,
+    }
+
+    let evt = bitblood_desktop.models.WorkerEvent.ActionOk {
+        message: "done",
+        refresh: true,
+    }
+    match evt {
+        .ActionOk { message, refresh } => {
+            assert message == "done"
+            assert refresh
+        },
+        _ => assert false,
+    }
+    let evt_missing = bitblood_desktop.models.WorkerEvent.InspectorMissing { id: 9 }
+    match evt_missing {
+        .InspectorMissing { id } => assert id == 9,
+        _ => assert false,
+    }
+}
+
+test "normalize daemon and base urls" {
+    assert bitblood_desktop.models.normalize_daemon_url("") == "http://127.0.0.1:9091"
+    assert bitblood_desktop.models.normalize_daemon_url("   ") == "http://127.0.0.1:9091"
+    assert bitblood_desktop.models.normalize_daemon_url("http://127.0.0.1:9091/") == "http://127.0.0.1:9091"
+    assert bitblood_desktop.models.normalize_daemon_url("  http://example.com:8080///  ") == "http://example.com:8080"
+    assert bitblood_desktop.models.normalize_daemon_url("/") == "http://127.0.0.1:9091"
+
+    assert bitblood_desktop.models.normalize_base_url("") == "/transmission/"
+    assert bitblood_desktop.models.normalize_base_url("   ") == "/transmission/"
+    assert bitblood_desktop.models.normalize_base_url("rpc") == "/rpc/"
+    assert bitblood_desktop.models.normalize_base_url("/rpc") == "/rpc/"
+    assert bitblood_desktop.models.normalize_base_url("/transmission//") == "/transmission/"
+    assert bitblood_desktop.models.normalize_base_url(" /custom/path/ ") == "/custom/path/"
+    assert bitblood_desktop.models.normalize_base_url("/") == "/"
+}
+
+test "status labels and filters" {
+    assert bitblood_desktop.models.status_label(0u8) == "Stopped"
+    assert bitblood_desktop.models.status_label(1u8) == "Check Wait"
+    assert bitblood_desktop.models.status_label(2u8) == "Checking"
+    assert bitblood_desktop.models.status_label(3u8) == "DL Wait"
+    assert bitblood_desktop.models.status_label(4u8) == "Downloading"
+    assert bitblood_desktop.models.status_label(5u8) == "Seed Wait"
+    assert bitblood_desktop.models.status_label(6u8) == "Seeding"
+    assert bitblood_desktop.models.status_label(9u8) == "Unknown"
+
+    let downloading = bitblood_desktop.models.TorrentSummary { status: 4u8 }
+    assert bitblood_desktop.models.matches_status_filter(downloading, .All)
+    assert bitblood_desktop.models.matches_status_filter(downloading, .Downloading)
+    assert !bitblood_desktop.models.matches_status_filter(downloading, .Seeding)
+    let check_wait = bitblood_desktop.models.TorrentSummary { status: 1u8 }
+    assert bitblood_desktop.models.matches_status_filter(check_wait, .Downloading)
+    let checking = bitblood_desktop.models.TorrentSummary { status: 2u8 }
+    assert bitblood_desktop.models.matches_status_filter(checking, .Downloading)
+
+    let seeding = bitblood_desktop.models.TorrentSummary { status: 6u8 }
+    assert bitblood_desktop.models.matches_status_filter(seeding, .Seeding)
+    assert !bitblood_desktop.models.matches_status_filter(seeding, .Queued)
+    let seed_wait = bitblood_desktop.models.TorrentSummary { status: 5u8 }
+    assert bitblood_desktop.models.matches_status_filter(seed_wait, .Seeding)
+    assert bitblood_desktop.models.matches_status_filter(seed_wait, .Queued)
+    let queued = bitblood_desktop.models.TorrentSummary { status: 3u8 }
+    assert bitblood_desktop.models.matches_status_filter(queued, .Queued)
+    let stopped = bitblood_desktop.models.TorrentSummary { status: 0u8 }
+    assert bitblood_desktop.models.matches_status_filter(stopped, .Stopped)
+    assert !bitblood_desktop.models.matches_status_filter(stopped, .Error)
+
+    let err_code = bitblood_desktop.models.TorrentSummary { error: 3 }
+    assert bitblood_desktop.models.matches_status_filter(err_code, .Error)
+    let err_text = bitblood_desktop.models.TorrentSummary { error_string: "disk full" }
+    assert bitblood_desktop.models.matches_status_filter(err_text, .Error)
+}
+
+test "formatting helpers" {
+    assert bitblood_desktop.models.fmt_bytes(0) == "0 B"
+    assert bitblood_desktop.models.fmt_bytes(512) == "512 B"
+    assert bitblood_desktop.models.fmt_bytes(1024) == "1 KB"
+    assert bitblood_desktop.models.fmt_bytes(1536) == "1.5 KB"
+    assert bitblood_desktop.models.fmt_bytes(1048576) == "1 MB"
+    assert bitblood_desktop.models.fmt_bytes(12897485) == "12.3 MB"
+    assert bitblood_desktop.models.fmt_bytes(4563402752) == "4.25 GB"
+    assert bitblood_desktop.models.fmt_bytes(1099511627776) == "1 TB"
+    assert bitblood_desktop.models.fmt_speed(0) == "0 B/s"
+    assert bitblood_desktop.models.fmt_speed(1536) == "1.5 KB/s"
+
+    assert bitblood_desktop.models.fmt_eta(-1) == "-"
+    assert bitblood_desktop.models.fmt_eta(0) == "0s"
+    assert bitblood_desktop.models.fmt_eta(45) == "45s"
+    assert bitblood_desktop.models.fmt_eta(59) == "59s"
+    assert bitblood_desktop.models.fmt_eta(60) == "1m 0s"
+    assert bitblood_desktop.models.fmt_eta(90) == "1m 30s"
+    assert bitblood_desktop.models.fmt_eta(3661) == "1h 1m"
+    assert bitblood_desktop.models.fmt_eta(90061) == "1d 1h"
+
+    assert bitblood_desktop.models.fmt_percent(42.5) == "42.5%"
+    assert bitblood_desktop.models.fmt_percent(0.0) == "0.0%"
+    assert bitblood_desktop.models.fmt_percent(100.0) == "100.0%"
+    assert bitblood_desktop.models.fmt_ratio(1.25) == "1.25"
+    assert bitblood_desktop.models.fmt_ratio(1.0) == "1.00"
+    assert bitblood_desktop.models.fmt_ratio(0.0) == "0.00"
+}
+
+test "time input helpers" {
+    assert bitblood_desktop.models.mins_to_time_str(0) == "00:00"
+    assert bitblood_desktop.models.mins_to_time_str(570) == "09:30"
+    assert bitblood_desktop.models.mins_to_time_str(1439) == "23:59"
+    assert bitblood_desktop.models.mins_to_time_str(2000) == "23:59"
+    assert bitblood_desktop.models.time_str_to_mins("00:00") == 0
+    assert bitblood_desktop.models.time_str_to_mins("09:30") == 570
+    assert bitblood_desktop.models.time_str_to_mins("23:59") == 1439
+    assert bitblood_desktop.models.time_str_to_mins("25:00") == 1439
+    assert bitblood_desktop.models.time_str_to_mins("bad") == 0
+}
+
+test "label and line parsing" {
+    let labels = bitblood_desktop.models.parse_labels_csv(" movies, tv ,, 4k ")
+    assert labels.len() == 3
+    assert labels[0] == "movies"
+    assert labels[1] == "tv"
+    assert labels[2] == "4k"
+    assert bitblood_desktop.models.parse_labels_csv("").len() == 0
+    assert bitblood_desktop.models.parse_labels_csv(" , , ").len() == 0
+
+    let lines = bitblood_desktop.models.parse_lines("http://a\n  http://b  \r\n\n")
+    assert lines.len() == 2
+    assert lines[0] == "http://a"
+    assert lines[1] == "http://b"
+    assert bitblood_desktop.models.parse_lines("").len() == 0
+}
+
+test "media kind detection" {
+    assert bitblood_desktop.models.media_kind_for_name("Movie.MKV") == .Some(bitblood_desktop.models.MediaKind.Video)
+    assert bitblood_desktop.models.media_kind_for_name("clip.mp4") == .Some(bitblood_desktop.models.MediaKind.Video)
+    assert bitblood_desktop.models.media_kind_for_name("video.webm") == .Some(bitblood_desktop.models.MediaKind.Video)
+    assert bitblood_desktop.models.media_kind_for_name("Song.FLAC") == .Some(bitblood_desktop.models.MediaKind.Audio)
+    assert bitblood_desktop.models.media_kind_for_name("track.opus") == .Some(bitblood_desktop.models.MediaKind.Audio)
+    assert bitblood_desktop.models.media_kind_for_name("audio.aac") == .Some(bitblood_desktop.models.MediaKind.Audio)
+    assert bitblood_desktop.models.media_kind_for_name("notes.txt").is_none()
+    assert bitblood_desktop.models.media_kind_for_name("").is_none()
+}
+
+test "stream url and search download selection" {
+    let p = bitblood_desktop.models.ConnectionProfile {
+        url: "http://127.0.0.1:9091/",
+        rpc_path: "/transmission/",
+    }
+    assert bitblood_desktop.models.build_stream_url(p, 7, 2) == "http://127.0.0.1:9091/transmission/stream/7/2"
+
+    let p_root = bitblood_desktop.models.ConnectionProfile {
+        url: "http://host:9091",
+        rpc_path: "/",
+    }
+    assert bitblood_desktop.models.build_stream_url(p_root, 1, 0) == "http://host:9091/stream/1/0"
+
+    let p_empty = bitblood_desktop.models.ConnectionProfile {
+        url: "",
+        rpc_path: "",
+    }
+    assert bitblood_desktop.models.build_stream_url(p_empty, 3, 4) == "http://127.0.0.1:9091/transmission/stream/3/4"
+
+    let i_magnet = bitblood_desktop.models.SearchResultItem {
+        magnet_uri: "magnet:?xt=urn:btih:abc",
+        download_url: "http://idx/dl",
+        link: "http://idx/link",
+    }
+    assert bitblood_desktop.models.search_result_download_uri(i_magnet) == .Some("magnet:?xt=urn:btih:abc")
+
+    let i_download = bitblood_desktop.models.SearchResultItem {
+        download_url: "http://idx/dl",
+        link: "http://idx/link",
+    }
+    assert bitblood_desktop.models.search_result_download_uri(i_download) == .Some("http://idx/dl")
+
+    let i_link = bitblood_desktop.models.SearchResultItem {
+        link: "http://idx/link",
+    }
+    assert bitblood_desktop.models.search_result_download_uri(i_link) == .Some("http://idx/link")
+
+    let i_none = bitblood_desktop.models.SearchResultItem {}
+    assert bitblood_desktop.models.search_result_download_uri(i_none).is_none()
+}

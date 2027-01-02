@@ -121,24 +121,23 @@ pub fn parse_http_range(header: str, total_len: u64) -> ByteRange fails { RangeE
     ByteRange { start: start, end: end }
 }
 
-/// Map a media filename or path to its HTTP `Content-Type` MIME value (case-insensitive).
+/// Map a media filename or path to its HTTP `Content-Type` MIME value (case-insensitive),
+/// delegating standard media types to `std.mime.from_path` with subtitle/media overrides.
+/// Non-media extensions always fall back to `application/octet-stream` so arbitrary torrent
+/// content (e.g. HTML/JS/SVG) is never rendered as active content inline.
 pub fn media_content_type(path: str) -> str {
-    let lower = std.text.ascii_lower_str(std.text.trim(path))
-    if lower.ends_with(".mp4") { return "video/mp4" }
+    let trimmed = std.text.trim(path)
+    let lower = std.text.ascii_lower_str(trimmed)
     if lower.ends_with(".m4v") { return "video/x-m4v" }
-    if lower.ends_with(".mkv") { return "video/x-matroska" }
-    if lower.ends_with(".webm") { return "video/webm" }
-    if lower.ends_with(".avi") { return "video/x-msvideo" }
-    if lower.ends_with(".mov") { return "video/quicktime" }
     if lower.ends_with(".ts") { return "video/mp2t" }
-    if lower.ends_with(".mp3") { return "audio/mpeg" }
-    if lower.ends_with(".flac") { return "audio/flac" }
-    if lower.ends_with(".ogg") { return "audio/ogg" }
     if lower.ends_with(".opus") { return "audio/opus" }
-    if lower.ends_with(".wav") { return "audio/wav" }
-    if lower.ends_with(".aac") { return "audio/aac" }
     if lower.ends_with(".srt") { return "application/x-subrip; charset=utf-8" }
     if lower.ends_with(".vtt") { return "text/vtt; charset=utf-8" }
+    if std.mime.from_path(trimmed) is .Some(mime) {
+        if mime.starts_with("video/") || mime.starts_with("audio/") {
+            return mime
+        }
+    }
     "application/octet-stream"
 }
 
@@ -213,56 +212,8 @@ pub fn handle_stream_request_with_cap(
     let disposition = build_inline_disposition(filename)
     let range_hdr_opt = req.header("range")
 
-    // Parse optional `Range` header.
-    let has_range = false
-    let serve_start: u64 = 0
-    let serve_end: u64 = 0
-    let is_partial = false
-
-    if range_hdr_opt is .Some(range_hdr) {
-        if !std.text.trim(range_hdr).is_empty() {
-            has_range = true
-            let parsed_res = try parse_http_range(range_hdr, total_len)
-            match parsed_res {
-                .Ok(br) => {
-                    serve_start = br.start
-                    serve_end = if br.end - br.start >= eff_cap {
-                        br.start + (eff_cap - 1)
-                    } else {
-                        br.end
-                    }
-                    is_partial = true
-                }
-                .Err(_) => {
-                    return http.Response.text(
-                        416u16,
-                        "{\"error\":\"range_not_satisfiable\",\"total_bytes\":${total_len}}",
-                    )
-                        .with_header("Content-Type", "application/json; charset=utf-8")
-                        .with_header("Accept-Ranges", "bytes")
-                        .with_header("Content-Range", "bytes */${total_len}")
-                }
-            }
-        }
-    }
-
-    // Handle `HEAD` without reading file bytes from disk.
+    // Handle `HEAD` without reading file bytes from disk (RFC 7233: Range is ignored on HEAD).
     if method == http.Method.Head {
-        if is_partial {
-            let range_len = (serve_end - serve_start) + 1
-            let resp = http.Response {
-                status: 206u16,
-                content_type: content_type,
-                headers: "",
-                body: http.Body.SizedEmpty(range_len),
-            }
-            return resp
-                .with_header("Content-Length", "${range_len}")
-                .with_header("Accept-Ranges", "bytes")
-                .with_header("Content-Range", "bytes ${serve_start}-${serve_end}/${total_len}")
-                .with_header("Content-Disposition", disposition)
-                .with_header("X-Content-Type-Options", "nosniff")
-        }
         let resp = http.Response {
             status: 200u16,
             content_type: content_type,
@@ -274,6 +225,44 @@ pub fn handle_stream_request_with_cap(
             .with_header("Accept-Ranges", "bytes")
             .with_header("Content-Disposition", disposition)
             .with_header("X-Content-Type-Options", "nosniff")
+    }
+
+    // Parse optional `Range` header for `GET`.
+    // Per RFC 7233 §3.1/§4.4: ignore unsupported units, invalid syntax, or unsupported multi-range
+    // (serve 200 OK / full representation); return 416 ONLY for syntactically valid unsatisfiable ranges.
+    let has_range = false
+    let serve_start: u64 = 0
+    let serve_end: u64 = 0
+    let is_partial = false
+
+    if range_hdr_opt is .Some(range_hdr) {
+        if !std.text.trim(range_hdr).is_empty() {
+            let parsed_res = try parse_http_range(range_hdr, total_len)
+            match parsed_res {
+                .Ok(br) => {
+                    has_range = true
+                    serve_start = br.start
+                    serve_end = if br.end - br.start >= eff_cap {
+                        br.start + (eff_cap - 1)
+                    } else {
+                        br.end
+                    }
+                    is_partial = true
+                }
+                .Err(RangeError.Unsatisfiable { .. }) => {
+                    return http.Response.text(
+                        416u16,
+                        "{\"error\":\"range_not_satisfiable\",\"total_bytes\":${total_len}}",
+                    )
+                        .with_header("Content-Type", "application/json; charset=utf-8")
+                        .with_header("Accept-Ranges", "bytes")
+                        .with_header("Content-Range", "bytes */${total_len}")
+                }
+                .Err(RangeError.InvalidSyntax | RangeError.UnsupportedUnit | RangeError.MultiRangeUnsupported) => {
+                    has_range = false
+                }
+            }
+        }
     }
 
     // Empty file (`total_len == 0`) without Range header -> 200 OK with empty payload.
@@ -320,9 +309,14 @@ pub fn handle_stream_request_with_cap(
     }
 
     if missing_opt is .Some(missing_piece) {
-        // Auto-enable sequential download + first/last piece priority so the stream buffers rapidly.
+        // Auto-enable sequential download + first/last piece priority only if not already set
+        // (avoids redundant SQLite writes on every 503 poll while buffering).
         std.sync.Shared.with_mutex(engine) { mut eng =>
-            eng.set_sequential(torrent_id, true, true)
+            if eng.find_by_id(torrent_id) is .Some(idx) {
+                if !eng.torrents[idx].sequential_download || !eng.torrents[idx].first_last_priority {
+                    eng.set_sequential(torrent_id, true, true)
+                }
+            }
         }
         return http.Response.text(
             503u16,
@@ -390,8 +384,25 @@ priv fn read_confined_slice(
     global_start: u64,
     length: u64,
 ) -> Result<Vec<u8>, bitblood.storage.StorageError> needs { std.sys.Fs } {
-    let start_piece = (global_start / meta.piece_length).to_u32()
-    let start_off = (global_start % meta.piece_length).to_u32()
+    if meta.piece_length == 0 {
+        return .Err(bitblood.storage.StorageError.OutOfBounds {
+            offset: global_start,
+            length: length,
+            total: meta.total_length,
+        })
+    }
+    let start_piece_u64 = global_start / meta.piece_length
+    let start_off_u64 = global_start % meta.piece_length
+    let max_u32 = std.u32.MAX.to_u64()
+    if start_piece_u64 > max_u32 || start_off_u64 > max_u32 || length > max_u32 {
+        return .Err(bitblood.storage.StorageError.OutOfBounds {
+            offset: global_start,
+            length: length,
+            total: meta.total_length,
+        })
+    }
+    let start_piece = start_piece_u64.to_u32()
+    let start_off = start_off_u64.to_u32()
     let cache = bitblood.storage.FdCache.new(8)
     defer bitblood.storage.FdCache.close(move cache)
     try bitblood.storage.read_block_cached(

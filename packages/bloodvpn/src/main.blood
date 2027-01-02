@@ -3,7 +3,7 @@ namespace bloodvpn
 // BloodVPN CLI entry point:
 //   bloodvpn                 -> run full WireGuard + nftables kill-switch + SOCKS5/HTTP proxy + Control API
 //   bloodvpn proxy-only      -> run SOCKS5 (:1080) + HTTP/CONNECT (:8888) + Control API (:8000) without WG/nft
-//   bloodvpn check-config    -> validate WIREGUARD_CONF / env vars & print derived public key + nftables ruleset
+//   bloodvpn check-config    -> validate WIREGUARD_CONF / env vars & print derived public key
 //   bloodvpn genkey          -> generate a fresh X25519 WireGuard private + public keypair using OS CSPRNG
 
 pub fn main() -> u8 {
@@ -18,10 +18,18 @@ pub fn main() -> u8 {
             return 0u8
         }
         if cmd == "genkey" {
+            if args.len() > 1 {
+                std.sys.Stdio.eprintln("bloodvpn: unexpected argument '${args[1]}' for genkey")
+                return 2u8
+            }
             return cmd_genkey()
         }
         if cmd == "check-config" {
-            if args.len() >= 2 {
+            if args.len() > 2 {
+                std.sys.Stdio.eprintln("bloodvpn: unexpected argument '${args[2]}' for check-config")
+                return 2u8
+            }
+            if args.len() == 2 {
                 cfg.wg_conf_path = args[1].clone()
             }
             return cmd_check_config(cfg)
@@ -32,21 +40,39 @@ pub fn main() -> u8 {
 
         // Open SignalWatcher BEFORE PoolTasks spawns worker threads so all threads inherit
         // blocked SIGINT/SIGTERM and PID 1 receives docker stop SIGTERM reliably.
-        let sig_watcher: Option<std.sys.SignalWatcher> = try {
-            .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-        } catch {
-            _ => .None,
+        let sig_watcher: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+            .Ok(w) => .Some(move w),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodvpn: warning: failed to open signal watcher: ${err}")
+                .None
+            },
         }
 
         provide {
             std.tasks.PoolTasks,
             http.DnsLookup,
-            tls.Unaudited,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
         } {
             run_cli(args, mut cfg, move sig_watcher)
         }
     }
+}
+
+priv fn parse_cli_port(flag: str, raw: str) -> Result<u16, str> {
+    if raw.len() == 0 || raw.len() > 5 {
+        return .Err("invalid port '${raw}' for ${flag} (must be 1..65535)")
+    }
+    let .Some(p) = bloodvpn_proto.wg_conf.parse_u64_ascii(raw) else {
+        return .Err("invalid port '${raw}' for ${flag} (must be 1..65535)")
+    }
+    if p == 0 || p > 65535 {
+        return .Err("invalid port '${raw}' for ${flag} (must be 1..65535)")
+    }
+    .Ok(p.to_u16())
 }
 
 priv fn run_cli(
@@ -54,47 +80,112 @@ priv fn run_cli(
     mut cfg: bloodvpn.config.VpnConfig,
     move sig_watcher: Option<std.sys.SignalWatcher>,
 ) -> u8
-needs { std.sys.Host, std.tasks.Tasks, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
-
-    // Parse optional CLI overrides (`--wg-conf`, `--socks5-port`, `--http-port`, `--control-port`, `--proxy-only`, `--exec <cmd> [-- args...]`)
+needs { std.sys.Host, std.tasks.Tasks, http.Client, http.HostLookup, tls.Tls } {
+    // Parse and strictly validate CLI overrides.
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "--" {
+        if i == 0 && a == "proxy-only" {
+            cfg.proxy_only = true
+        } else if a == "--" {
             let j = i + 1
             while j < args.len() {
                 cfg.exec_args.push(args[j].clone())
                 j += 1
             }
             break
-        } else if a == "--exec" && i + 1 < args.len() {
+        } else if a == "--exec" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodvpn: missing value for --exec")
+                close_sig_opt(move sig_watcher)
+                return 2u8
+            }
             cfg.exec_cmd = args[i + 1].clone()
             i += 1
         } else if a == "--proxy-only" {
             cfg.proxy_only = true
-        } else if a == "--wg-conf" && i + 1 < args.len() {
+        } else if a == "--wg-conf" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodvpn: missing value for --wg-conf")
+                close_sig_opt(move sig_watcher)
+                return 2u8
+            }
             cfg.wg_conf_path = args[i + 1].clone()
             i += 1
-        } else if a == "--socks5-port" && i + 1 < args.len() {
-            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
-                if p > 0 && p <= 65535 { cfg.socks5_port = p.to_u16() }
+        } else if a == "--socks5-port" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodvpn: missing value for --socks5-port")
+                close_sig_opt(move sig_watcher)
+                return 2u8
+            }
+            match parse_cli_port("--socks5-port", args[i + 1]) {
+                .Ok(p) => cfg.socks5_port = p,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: ${err}")
+                    close_sig_opt(move sig_watcher)
+                    return 2u8
+                },
             }
             i += 1
-        } else if a == "--http-port" && i + 1 < args.len() {
-            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
-                if p > 0 && p <= 65535 { cfg.http_proxy_port = p.to_u16() }
+        } else if a == "--http-port" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodvpn: missing value for --http-port")
+                close_sig_opt(move sig_watcher)
+                return 2u8
+            }
+            match parse_cli_port("--http-port", args[i + 1]) {
+                .Ok(p) => cfg.http_proxy_port = p,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: ${err}")
+                    close_sig_opt(move sig_watcher)
+                    return 2u8
+                },
             }
             i += 1
-        } else if a == "--control-port" && i + 1 < args.len() {
-            if bloodvpn_proto.wg_conf.parse_u64_ascii(args[i + 1]) is .Some(p) {
-                if p > 0 && p <= 65535 { cfg.control_port = p.to_u16() }
+        } else if a == "--control-port" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodvpn: missing value for --control-port")
+                close_sig_opt(move sig_watcher)
+                return 2u8
+            }
+            match parse_cli_port("--control-port", args[i + 1]) {
+                .Ok(p) => cfg.control_port = p,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodvpn: ${err}")
+                    close_sig_opt(move sig_watcher)
+                    return 2u8
+                },
             }
             i += 1
+        } else {
+            std.sys.Stdio.eprintln("bloodvpn: unknown argument '${a}' (use --help for usage)")
+            close_sig_opt(move sig_watcher)
+            return 2u8
         }
         i += 1
     }
 
     bloodvpn.daemon.run_daemon(mut cfg, move sig_watcher)
+}
+
+priv fn close_sig_opt(move sig_watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move sig_watcher is .Some(w) {
+        match try std.sys.Signals.close(move w) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    match try std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of()) {
+        .Ok(_) => true,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodvpn: stdout write failed: ${err}")
+            false
+        },
+    }
 }
 
 priv fn cmd_genkey() -> u8 needs { std.sys.Random, std.sys.Stdio } {
@@ -113,10 +204,11 @@ priv fn cmd_genkey() -> u8 needs { std.sys.Random, std.sys.Stdio } {
     let pub_raw = std.crypto.x25519_public(raw)
     let priv_b64 = std.enc.base64_str(raw, std.enc.Base64.Standard)
     let pub_b64 = std.enc.base64_str(pub_raw, std.enc.Base64.Standard)
-    try {
-        std.sys.Stdio.write_out("PrivateKey = ${priv_b64}\nPublicKey  = ${pub_b64}\n")?
-    } catch { _ => () }
-    0u8
+    if write_stdout_line("PrivateKey = ${priv_b64}\nPublicKey  = ${pub_b64}\n") {
+        0u8
+    } else {
+        1u8
+    }
 }
 
 priv fn cmd_check_config(cfg: bloodvpn.config.VpnConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -136,14 +228,13 @@ priv fn cmd_check_config(cfg: bloodvpn.config.VpnConfig) -> u8 needs { std.sys.F
             out.push("  Endpoint:    ${wg.peer.endpoint_host}:${wg.peer.endpoint_port}\n")
             out.push("  MTU:         ${wg.mtu}\n")
             out.push("  Addresses:   ${wg.addresses.len()}\n")
-            try { std.sys.Stdio.write_out(out)? } catch { _ => () }
-            0u8
+            if write_stdout_line(out) { 0u8 } else { 1u8 }
         },
     }
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let msg = "BloodVPN 0.1.1 — Pure-Blood WireGuard VPN Sidecar, Kill-Switch & SOCKS5/HTTP Proxy\n\n"
+    let msg = "BloodVPN 0.1.2 — Pure-Blood WireGuard VPN Sidecar, Kill-Switch & SOCKS5/HTTP Proxy\n\n"
     msg.push("USAGE:\n")
     msg.push("  bloodvpn [OPTIONS]\n")
     msg.push("  bloodvpn --exec /usr/local/bin/bitblood -- --config-dir /config   (all-in-one supervisor)\n")
@@ -161,11 +252,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  VPN_ENDPOINT_IP / _PORT      WireGuard server endpoint\n")
     msg.push("  FIREWALL_OUTBOUND_SUBNETS    Allowed LAN CIDRs (e.g. 192.168.88.0/24)\n")
     msg.push("  FIREWALL_VPN_INPUT_PORTS     Static forwarded ports on wg0 (e.g. AirVPN)\n")
-    msg.push("  VPN_PORT_FORWARDING          off | static | natpmp (Proton VPN)\n")
+    msg.push("  FIREWALL_TEARDOWN_ON_EXIT    Keep kill-switch active on exit (default: false)\n")
+    msg.push("  VPN_PORT_FORWARDING          off | static | natpmp (Proton VPN) | pia\n")
     msg.push("  TORRENT_SYNC_URL / _TYPE     Auto-sync forwarded port to BitBlood/Transmission/qBit\n")
     msg.push("  SOCKS5_ENABLED / _PORT       Built-in RFC 1928/1929 SOCKS5 proxy (default :1080)\n")
     msg.push("  HTTPPROXY / HTTP_PROXY_PORT  Built-in HTTP & HTTPS CONNECT proxy (default :8888)\n")
     msg.push("  PROXY_USER / PROXY_PASSWORD  Optional constant-time auth for SOCKS5 & HTTP proxies\n")
     msg.push("  CONTROL_PORT                 Gluetun-compatible Control API + Status UI (:8000)\n")
-    try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+    let _ = write_stdout_line(msg)
 }

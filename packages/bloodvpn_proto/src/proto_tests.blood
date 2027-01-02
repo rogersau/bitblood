@@ -41,7 +41,43 @@ test "WireGuard conf parser, X25519 key derivation, setconf renderer, and wg dum
     assert stats.persistent_keepalive == 15u16
 }
 
-test "SOCKS5 server codec: greeting, RFC 1929 auth, CONNECT IPv4/Domain/IPv6 & replies" {
+test "Regression: integer overflow, CIDR /0 rejection, strict RFC 4291 IPv6, and UTF-8 preservation" {
+    // C1: 20-digit overflow returns .None cleanly without trapping
+    assert bloodvpn_proto.wg_conf.parse_u64_ascii("99999999999999999999").is_none()
+    assert bloodvpn_proto.wg_conf.parse_u64_ascii("18446744073709551616").is_none()
+    assert bloodvpn_proto.wg_conf.parse_u64_ascii("18446744073709551615") == .Some(18446744073709551615u64)
+    assert bloodvpn_proto.wg_conf.parse_u64_ascii("+42").is_none()
+    assert bloodvpn_proto.wg_conf.parse_i64_ascii("18446744073709551615").is_none()
+
+    // M1/M2: reject /0 CIDR and malformed IPv6; reject ':' in hostname tokens
+    assert !bloodvpn_proto.wg_conf.validate_cidr("0.0.0.0/0")
+    assert !bloodvpn_proto.wg_conf.validate_cidr("::/0")
+    assert bloodvpn_proto.wg_conf.validate_cidr("192.168.1.0/24")
+    assert bloodvpn_proto.wg_conf.validate_cidr("fd00::/8")
+
+    assert !bloodvpn_proto.wg_conf.is_valid_ipv6_literal("::::")
+    assert !bloodvpn_proto.wg_conf.is_valid_ipv6_literal("1:2:3")
+    assert !bloodvpn_proto.wg_conf.is_valid_ipv6_literal("...")
+    assert bloodvpn_proto.wg_conf.is_valid_ipv6_literal("::1")
+    assert bloodvpn_proto.wg_conf.is_valid_ipv6_literal("2001:db8::1")
+
+    assert !bloodvpn_proto.wg_conf.is_valid_host_token("2001:db8::1")
+    assert !bloodvpn_proto.wg_conf.is_valid_host_token("-badhost")
+    assert bloodvpn_proto.wg_conf.is_valid_host_token("nz3.vpn.airdns.org")
+
+    // M3: UTF-8 preservation across ascii_lower, json_escape, and url_encode_query
+    assert bloodvpn_proto.wg_conf.ascii_lower("CAFÉ-日本語") == "cafÉ-日本語"
+    let esc = bloodvpn_proto.port_sync.json_escape("café\n\"\\\u{0001}日本")
+    assert esc.contains("café")
+    assert esc.contains("日本")
+    assert esc.contains("\\n")
+    assert esc.contains("\\\"")
+    assert esc.contains("\\\\")
+    assert esc.contains("\\u0001")
+    assert bloodvpn_proto.pia_proto.url_encode_query("café+1") == "caf%C3%A9%2B1"
+}
+
+test "SOCKS5 server codec: greeting, RFC 1929 raw-byte auth, CONNECT & strict validation" {
     let .Some((methods, c1)) = bloodvpn_proto.socks5.parse_greeting([5u8, 2u8, 0u8, 2u8])? else { assert false }
     assert c1 == 4 && methods.len() == 2
     assert bloodvpn_proto.socks5.select_auth_method(methods.view_of(), false) == bloodvpn_proto.socks5.AUTH_NONE
@@ -50,9 +86,13 @@ test "SOCKS5 server codec: greeting, RFC 1929 auth, CONNECT IPv4/Domain/IPv6 & r
 
     let auth_pkt: Vec<u8> = [1u8, 5u8, 0x6au8, 0x61u8, 0x6du8, 0x65u8, 0x73u8, 6u8, 0x73u8, 0x33u8, 0x63u8, 0x72u8, 0x33u8, 0x74u8]
     let .Some(creds) = bloodvpn_proto.socks5.parse_userpass_auth(auth_pkt.view_of())? else { assert false }
-    assert creds.username == "james" && creds.password == "s3cr3t"
-    assert bloodvpn_proto.socks5.verify_credentials_ct(creds.username, creds.password, "james", "s3cr3t")
-    assert !bloodvpn_proto.socks5.verify_credentials_ct(creds.username, "wrong", "james", "s3cr3t")
+    assert bloodvpn_proto.socks5.verify_credentials_ct(creds, "james", "s3cr3t")
+    assert !bloodvpn_proto.socks5.verify_credentials_ct(creds, "james", "wrong")
+
+    // M4: raw invalid UTF-8 bytes must NOT alias U+FFFD (\xEF\xBF\xBD)
+    let bad_utf8_auth: Vec<u8> = [1u8, 1u8, 0xFFu8, 1u8, 0xFEu8]
+    let .Some(bad_creds) = bloodvpn_proto.socks5.parse_userpass_auth(bad_utf8_auth.view_of())? else { assert false }
+    assert !bloodvpn_proto.socks5.verify_credentials_ct(bad_creds, "\u{FFFD}", "\u{FFFD}")
 
     let dom = std.bytes.of_str("example.com")
     let req_pkt: Vec<u8> = [5u8, 1u8, 0u8, 3u8, 11u8]
@@ -68,11 +108,17 @@ test "SOCKS5 server codec: greeting, RFC 1929 auth, CONNECT IPv4/Domain/IPv6 & r
         _ => assert false,
     }
 
+    // M4: reject RSV != 0 and port == 0
+    let bad_rsv: [u8; 10] = [5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 80u8]
+    assert (try bloodvpn_proto.socks5.parse_request(bad_rsv)) is .Err(_)
+    let bad_port0: [u8; 10] = [5u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+    assert (try bloodvpn_proto.socks5.parse_request(bad_port0)) is .Err(_)
+
     let rep = bloodvpn_proto.socks5.encode_reply_v4(0u8, [10u8, 0u8, 0u8, 2u8], 1080u16)
     assert rep[0] == 5u8 && rep[1] == 0u8 && rep[4] == 10u8 && rep[8] == 0x04u8 && rep[9] == 0x38u8
 }
 
-test "HTTP proxy codec: CONNECT, plain HTTP forward, Basic auth & proxy-header stripping" {
+test "HTTP proxy codec: CONNECT, forward, Basic auth, overflow & RFC 9110 smuggling hardening" {
     let auth_hdr = bloodvpn_proto.port_sync.build_basic_auth_header("admin", "hunter2")
     let raw_connect = std.bytes.of_str("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nProxy-Authorization: ${auth_hdr}\r\nProxy-Connection: keep-alive\r\n\r\n")
     let .Some(creq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_connect.view_of())? else { assert false }
@@ -84,18 +130,46 @@ test "HTTP proxy codec: CONNECT, plain HTTP forward, Basic auth & proxy-header s
     assert bloodvpn_proto.http_proxy.verify_proxy_basic_auth(creq.proxy_auth, "admin", "hunter2")
     assert !bloodvpn_proto.http_proxy.verify_proxy_basic_auth(creq.proxy_auth, "admin", "badpass")
 
-    let raw_get = std.bytes.of_str("GET http://example.org:8080/status?ok=1 HTTP/1.1\r\nHost: example.org:8080\r\nProxy-Authorization: ${auth_hdr}\r\nUser-Agent: BloodTest\r\n\r\n")
-    let .Some(freq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_get.view_of())? else { assert false }
+    // C1: 20-digit port overflow in CONNECT returns error without trapping
+    let raw_ovf = std.bytes.of_str("CONNECT x:99999999999999999999 HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_ovf.view_of())) is .Err(_)
+
+    // C6: reject bare LF, bare CR, TE+CL, duplicate CL, userinfo @, invalid version
+    let raw_bare_lf = std.bytes.of_str("GET http://example.org/ HTTP/1.1\r\nHost: example.org\nX-Injected: 1\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_bare_lf.view_of())) is .Err(_)
+    let raw_bare_cr = std.bytes.of_str("GET http://example.org/ HTTP/1.1\r\nHost: example.org\rX-Injected: 1\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_bare_cr.view_of())) is .Err(_)
+    let raw_te_cl = std.bytes.of_str("POST http://example.org/a HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_te_cl.view_of())) is .Err(_)
+    let raw_dup_cl = std.bytes.of_str("POST http://example.org/a HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_dup_cl.view_of())) is .Err(_)
+    let raw_userinfo = std.bytes.of_str("CONNECT user@example.org:443 HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_userinfo.view_of())) is .Err(_)
+    let raw_bad_ver = std.bytes.of_str("GET http://example.org/ HTTP/1.9\r\nHost: example.org\r\n\r\n")
+    assert (try bloodvpn_proto.http_proxy.parse_proxy_request(raw_bad_ver.view_of())) is .Err(_)
+
+    // C6: split '?' before '/' in absolute-form URI (`http://host?query`)
+    let raw_q = std.bytes.of_str("GET http://example.org?a=1&b=2 HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    let .Some(qreq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_q.view_of())? else { assert false }
+    assert qreq.host == "example.org" && qreq.port == 80u16 && qreq.origin_path == "/?a=1&b=2"
+
+    // C6: strip ALL RFC 9110 hop-by-hop headers PLUS headers nominated in Connection: ...
+    let raw_hop = std.bytes.of_str("GET http://example.org:8080/status?ok=1 HTTP/1.1\r\nHost: example.org:8080\r\nProxy-Authorization: ${auth_hdr}\r\nKeep-Alive: timeout=5\r\nUpgrade: h2c\r\nTE: trailers\r\nX-Secret-Hop: dropme\r\nConnection: close, X-Secret-Hop\r\nUser-Agent: BloodTest\r\n\r\n")
+    let .Some(freq) = bloodvpn_proto.http_proxy.parse_proxy_request(raw_hop.view_of())? else { assert false }
     assert freq.host == "example.org" && freq.port == 8080u16 && freq.origin_path == "/status?ok=1"
     let up_vec = bloodvpn_proto.http_proxy.build_upstream_http_request(freq)
     let upstream = std.text.from_utf8_lossy(up_vec.view_of())
     assert upstream.starts_with("GET /status?ok=1 HTTP/1.1\r\n")
     assert upstream.contains("User-Agent: BloodTest")
     assert !upstream.contains("Proxy-Authorization")
+    assert !upstream.contains("Keep-Alive")
+    assert !upstream.contains("Upgrade")
+    assert !upstream.contains("TE:")
+    assert !upstream.contains("X-Secret-Hop")
     assert upstream.contains("Connection: close\r\n")
 }
 
-test "Firewall kill-switch nftables compiler validates inputs and blocks injection" {
+test "Firewall kill-switch nftables compiler: Docker DNS block, fwmark-only endpoint, injection guard" {
     let plan = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
         iface: "wg0",
         endpoint_ip: "203.0.113.10",
@@ -108,23 +182,44 @@ test "Firewall kill-switch nftables compiler validates inputs and blocks injecti
     let nft = bloodvpn_proto.firewall_plan.compile_nft_ruleset(plan)?
     assert nft.contains("type filter hook output priority 0; policy drop;")
     assert nft.contains("oifname \"wg0\" accept")
-    assert nft.contains("ip daddr 203.0.113.10 udp dport 51820 accept")
+    // C2: Docker host DNS bypass 127.0.0.11:53 dropped BEFORE oifname "lo" accept
+    assert nft.contains("ip daddr 127.0.0.11 udp dport 53 drop")
+    assert nft.contains("ip daddr 127.0.0.11 tcp dport 53 drop")
+    let dns_block_before_lo = nft.contains("ip daddr 127.0.0.11 udp dport 53 drop\n    ip daddr 127.0.0.11 tcp dport 53 drop\n    oifname \"lo\" accept")
+    assert dns_block_before_lo
+    // M1: when fwmark > 0, ONLY marked endpoint rule is emitted (no unmarked endpoint bypass!)
+    assert nft.contains("    meta mark 51820 ip daddr 203.0.113.10 udp dport 51820 accept\n")
+    assert !nft.contains("    ip daddr 203.0.113.10 udp dport 51820 accept\n")
     assert nft.contains("iifname \"wg0\" tcp dport 41234 accept")
     assert nft.contains("iifname \"wg0\" udp dport 41234 accept")
     assert nft.contains("ip daddr 192.168.88.0/24 accept")
+
+    // When fwmark == 0, unmarked endpoint rule IS emitted
+    let plan_nomark = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+        iface: "wg0",
+        endpoint_ip: "203.0.113.10",
+        endpoint_port: 51820u16,
+        fwmark: 0u32,
+    }
+    let nft_nomark = bloodvpn_proto.firewall_plan.compile_nft_ruleset(plan_nomark)?
+    assert nft_nomark.contains("    ip daddr 203.0.113.10 udp dport 51820 accept\n")
+    assert !nft_nomark.contains("meta mark")
+
+    // Reject /0 kill-switch bypass in lan_subnets
+    let bad_zero = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
+        iface: "wg0",
+        endpoint_ip: "203.0.113.10",
+        endpoint_port: 51820u16,
+        lan_subnets: ["0.0.0.0/0"],
+    }
+    assert (try bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_zero)) is .Err(_)
 
     let bad_iface = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
         iface: "wg0; drop table",
         endpoint_ip: "203.0.113.10",
         endpoint_port: 51820u16,
     }
-    let bad_res = try {
-        let _ = bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_iface)?
-        true
-    } catch {
-        _ => false,
-    }
-    assert !bad_res
+    assert (try bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_iface)) is .Err(_)
 
     let bad_sub = bloodvpn_proto.firewall_plan.FirewallPlanConfig {
         iface: "wg0",
@@ -132,13 +227,7 @@ test "Firewall kill-switch nftables compiler validates inputs and blocks injecti
         endpoint_port: 51820u16,
         lan_subnets: ["192.168.88.0/24; accept"],
     }
-    let bad_sub_ok = try {
-        let _ = bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_sub)?
-        true
-    } catch {
-        _ => false,
-    }
-    assert !bad_sub_ok
+    assert (try bloodvpn_proto.firewall_plan.compile_nft_ruleset(bad_sub)) is .Err(_)
 }
 
 test "NAT-PMP RFC 6886 codec round-trips TCP/UDP mappings and public address" {
@@ -163,7 +252,7 @@ test "NAT-PMP RFC 6886 codec round-trips TCP/UDP mappings and public address" {
     assert tr_body.contains("\"peer-port\":54321")
 }
 
-test "PIA WireGuard serverlist, token, addKey, getSignature & bindPort protocol parsers" {
+test "PIA WireGuard serverlist, token, addKey, getSignature & bindPort protocol parsers + strict validators" {
     let sl = "{\"regions\":[{\"id\":\"us_east\",\"name\":\"US East\",\"port_forward\":false,\"servers\":{\"wg\":[{\"ip\":\"198.51.100.1\",\"cn\":\"us-east-1\"}]}},{\"id\":\"aus\",\"name\":\"AU Sydney\",\"port_forward\":true,\"servers\":{\"wg\":[{\"ip\":\"220.158.199.166\",\"cn\":\"Server-11509-9a\"}]}}]}\nsignature_line_ignored\n"
 
     // Exact id match + friendly substring match ("sydney")
@@ -172,14 +261,14 @@ test "PIA WireGuard serverlist, token, addKey, getSignature & bindPort protocol 
     let s2 = bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "sydney", true)?
     assert s2.region_id == "aus"
 
+    // Empty region rejected!
+    assert (try bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "   ", true)) is .Err(_)
     // US East has port_forward=false -> rejected when require_pf=true!
-    let us_pf_ok = try {
-        let _ = bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "us_east", true)?
-        true
-    } catch {
-        _ => false,
-    }
-    assert !us_pf_ok
+    assert (try bloodvpn_proto.pia_proto.parse_pia_serverlist_region(sl, "us_east", true)) is .Err(_)
+
+    // Malicious CN/IP rejected!
+    let bad_cn_sl = "{\"regions\":[{\"id\":\"evil\",\"name\":\"Evil\",\"port_forward\":true,\"servers\":{\"wg\":[{\"ip\":\"220.158.199.166\",\"cn\":\"-bad:1337/x\"}]}}]}"
+    assert (try bloodvpn_proto.pia_proto.parse_pia_serverlist_region(bad_cn_sl, "evil", true)) is .Err(_)
 
     let tok = bloodvpn_proto.pia_proto.parse_pia_token_response("{\"token\":\"pia_tok_abc+123=\"}")?
     assert tok == "pia_tok_abc+123="
@@ -189,6 +278,12 @@ test "PIA WireGuard serverlist, token, addKey, getSignature & bindPort protocol 
     let ak_json = "{\"status\":\"OK\",\"server_key\":\"${peer_pub}\",\"server_port\":1337,\"peer_ip\":\"10.42.0.5\",\"server_vip\":\"10.42.0.1\",\"dns_servers\":[\"10.0.0.243\"]}"
     let ak = bloodvpn_proto.pia_proto.parse_pia_addkey_response(ak_json)?
     assert ak.server_port == 1337u16 && ak.peer_ip == "10.42.0.5" && ak.server_vip == "10.42.0.1" && ak.dns_servers.len() == 1
+
+    // Bad server_key / bad DNS rejected!
+    let bad_ak = "{\"status\":\"OK\",\"server_key\":\"not-a-valid-key\",\"server_port\":1337,\"peer_ip\":\"10.42.0.5\",\"server_vip\":\"10.42.0.1\",\"dns_servers\":[\"10.0.0.243\"]}"
+    assert (try bloodvpn_proto.pia_proto.parse_pia_addkey_response(bad_ak)) is .Err(_)
+    let bad_dns_ak = "{\"status\":\"OK\",\"server_key\":\"${peer_pub}\",\"server_port\":1337,\"peer_ip\":\"10.42.0.5\",\"server_vip\":\"10.42.0.1\",\"dns_servers\":[\"10.0.0.1\\nnameserver 8.8.8.8\"]}"
+    assert (try bloodvpn_proto.pia_proto.parse_pia_addkey_response(bad_dns_ak)) is .Err(_)
 
     let inner_payload = "{\"token\":\"x\",\"port\":48123,\"expires_at\":\"2027-03-01T00:00:00Z\"}"
     let inner_b64 = std.enc.base64_str(std.bytes.of_str(inner_payload).view_of(), std.enc.Base64.Standard)

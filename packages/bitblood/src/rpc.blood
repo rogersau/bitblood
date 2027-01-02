@@ -45,6 +45,7 @@ pub const MAX_STATIC_ASSET_BYTES: u64 = 33554432
 /// Per-torrent RPC bandwidth/session-limit preferences not yet stored in SQLite `torrents`.
 /// Selective file wanted/priorities, sequential download, and seed ratio/idle limits are stored
 /// natively on `TorrentState` / `PiecePicker` / SQLite `torrents`.
+@derive(Copy, Eq, Show)
 pub struct TorrentRpcPrefs {
     pub download_limit: u64 = 0,
     pub download_limited: bool = false,
@@ -53,14 +54,27 @@ pub struct TorrentRpcPrefs {
     pub honors_session_limits: bool = true,
 }
 
-pub fn duplicate_torrent_prefs(p: TorrentRpcPrefs) -> TorrentRpcPrefs {
-    TorrentRpcPrefs {
-        download_limit: p.download_limit,
-        download_limited: p.download_limited,
-        upload_limit: p.upload_limit,
-        upload_limited: p.upload_limited,
-        honors_session_limits: p.honors_session_limits,
-    }
+/// Authenticated caller context returned by `check_request_security_ctx` when multi-user mode
+/// is enabled (carries RBAC role, per-user path confinement root, and verified auth method).
+@derive(Eq, Show)
+pub struct AuthContext {
+    pub username: str = "",
+    pub role: bitblood.auth.UserRole = bitblood.auth.UserRole.Admin,
+    pub allowed_root: str = "",
+    pub method: Option<bitblood.auth.AuthMethod> = .None,
+}
+
+/// Attach standard HTTP security headers to Web UI, RPC, REST, metrics, and SSE responses.
+pub fn with_security_headers(move resp: http.Response) -> http.Response {
+    resp
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        .with_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
 }
 
 priv struct RpcFileInfo {
@@ -171,58 +185,19 @@ priv fn register_rpc_routes(
     }
 }
 
-priv fn clone_qbit_store(
-    src: bitblood.qbit_api.QbitSessionStore,
-) -> bitblood.qbit_api.QbitSessionStore {
-    let sessions: Vec<bitblood.qbit_api.QbitSession> = Vec.with_capacity(src.sessions.len())
-    for i in 0..src.sessions.len() {
-        let s = src.sessions[i]
-        sessions.push(bitblood.qbit_api.QbitSession {
-            sid: s.sid.clone(),
-            username: s.username.clone(),
-            created_at: s.created_at,
-            expires_at: s.expires_at,
-        })
-    }
-    let categories: Vec<bitblood.qbit_api.QbitCategory> = Vec.with_capacity(src.categories.len())
-    for i in 0..src.categories.len() {
-        let c = src.categories[i]
-        categories.push(bitblood.qbit_api.QbitCategory {
-            name: c.name.clone(),
-            save_path: c.save_path.clone(),
-        })
-    }
-    let cps: Vec<bitblood.qbit_api.SyncCheckpoint> = Vec.with_capacity(src.sync_checkpoints.len())
-    for i in 0..src.sync_checkpoints.len() {
-        cps.push(src.sync_checkpoints[i])
-    }
-    bitblood.qbit_api.QbitSessionStore {
-        sessions: move sessions,
-        categories: move categories,
-        tags: src.tags.clone(),
-        torrent_categories: src.torrent_categories.clone(),
-        rid_counter: src.rid_counter,
-        loaded_from_disk: src.loaded_from_disk,
-        cached_free_space_bytes: src.cached_free_space_bytes,
-        cached_free_space_dir: src.cached_free_space_dir.clone(),
-        cached_free_space_at_s: src.cached_free_space_at_s,
-        qbit_meta_rev: src.qbit_meta_rev,
-        sync_checkpoints: move cps,
-    }
-}
-
 priv fn handle_qbit_via_engine_store(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
 ) -> http.Response
 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
-    let snap = std.sync.Shared.with_mutex(engine) { eng => clone_qbit_store(eng.qbit_store) }
-    let tmp_qs = std.sync.Shared.new_mutex(move snap)
+    let base_snap = std.sync.Shared.with_mutex(engine) { eng => eng.qbit_store.clone_store() }
+    let work_snap = base_snap.clone_store()
+    let tmp_qs = std.sync.Shared.new_mutex(move work_snap)
     defer std.sync.Shared.release_mutex(move tmp_qs)
     let resp = bitblood.qbit_api.handle_qbit_http(engine, tmp_qs, req)
-    let updated = std.sync.Shared.with_mutex(tmp_qs) { qs => clone_qbit_store(qs) }
+    let updated = std.sync.Shared.with_mutex(tmp_qs) { qs => qs.clone_store() }
     std.sync.Shared.with_mutex(engine) { mut eng =>
-        eng.qbit_store = move updated
+        eng.qbit_store.merge_delta(base_snap, updated)
     }
     resp
 }
@@ -231,11 +206,13 @@ priv fn dispatch_rpc_common_route(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
 ) -> http.Response
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.HostLookup, tls.Tls } {
     let rid = req.route_id()
     if rid == ROUTE_HEALTH {
-        return http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.1\"}")
-            .with_header("Content-Type", "application/json")
+        return with_security_headers(
+            http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"bitblood\",\"version\":\"0.1.2\"}")
+                .with_header("Content-Type", "application/json"),
+        )
     }
     if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST || rid == ROUTE_RPC_SLASH_GET || rid == ROUTE_RPC_SLASH_POST {
         return handle_transmission_rpc(engine, req)
@@ -257,8 +234,10 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, st
             }
         }
         let body = render_prometheus_metrics(engine)
-        return http.Response.text(200u16, body)
-            .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        return with_security_headers(
+            http.Response.text(200u16, body)
+                .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8"),
+        )
     }
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
 
@@ -298,52 +277,40 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, st
         return handle_api_rss_poll(engine, cfg, req)
     }
 
-    if rid == ROUTE_METRICS {
-        if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
-            return err_resp
-        }
-        let body = render_prometheus_metrics(engine)
-        return http.Response.text(200u16, body)
-            .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-    }
-    if rid == ROUTE_EVENTS {
-        return handle_events(engine, req)
-    }
     if rid == ROUTE_INDEX || rid == ROUTE_WEB_ROOT || rid == ROUTE_WEB_SLASH {
         if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
             return err_resp
         }
         if !cfg.web_home.is_empty() {
-            return serve_web_home_file(cfg.web_home, "")
+            return with_security_headers(serve_web_home_file(cfg.web_home, ""))
         }
         let html = if normalize_rpc_url(cfg.rpc_url) == "/transmission/" {
             bitblood.webui.index_html()
         } else {
             bitblood.webui.index_html_for(cfg.rpc_url)
         }
-        return http.Response.text(200u16, html)
-            .with_header("Content-Type", "text/html; charset=utf-8")
+        return with_security_headers(
+            http.Response.text(200u16, html)
+                .with_header("Content-Type", "text/html; charset=utf-8"),
+        )
     }
     if rid == ROUTE_WEB_ASSET {
         if check_request_security(cfg, req, extract_client_ip(req)) is .Some(err_resp) {
             return err_resp
         }
         if cfg.web_home.is_empty() {
-            return http.Response.text(404u16, "Not Found")
+            return with_security_headers(http.Response.text(404u16, "Not Found"))
         }
         let rel = req.param(0) ?? ""
-        return serve_web_home_file(cfg.web_home, rel)
+        return with_security_headers(serve_web_home_file(cfg.web_home, rel))
     }
-    if rid == ROUTE_RPC_GET || rid == ROUTE_RPC_POST || rid == ROUTE_RPC_SLASH_GET || rid == ROUTE_RPC_SLASH_POST {
-        return handle_transmission_rpc(engine, req)
-    }
-    http.Response.text(404u16, "Not Found")
+    with_security_headers(http.Response.text(404u16, "Not Found"))
 }
 
 /// Service layer providing Transmission JSON-RPC v17/v18, qBittorrent API v2, HTTP Range
 /// streaming, Web UI v2.5 REST endpoints, Prometheus metrics, and SSE events over `http.App`.
 pub layer RpcApp(engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>): http.App
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let base = std.sync.Shared.with_mutex(engine) { eng =>
             normalize_rpc_url(eng.config.rpc_url)
@@ -369,7 +336,7 @@ pub layer RpcAppWithSessions(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     qbit_sessions: std.sync.Shared<std.sync.Mutex<bitblood.qbit_api.QbitSessionStore>>,
 ): http.App
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let base = std.sync.Shared.with_mutex(engine) { eng =>
             normalize_rpc_url(eng.config.rpc_url)
@@ -397,7 +364,7 @@ pub layer RpcAppWithWake(
     qbit_sessions: std.sync.Shared<std.sync.Mutex<bitblood.qbit_api.QbitSessionStore>>,
     wake_sink: std.sync.Sink<()>,
 ): http.App
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, http.Client, http.HostLookup, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let base = std.sync.Shared.with_mutex(engine) { eng =>
             normalize_rpc_url(eng.config.rpc_url)
@@ -458,7 +425,7 @@ pub fn normalize_rpc_url(raw: str) -> str {
         let shrunk: Option<str> = try {
             .Some(std.text.from_utf8_slice(bs[0..(bs.len() - 1)])?)
         } catch {
-            _ => .None,
+            std.Malformed { .. } => .None,
         }
         let .Some(s) = shrunk else { break }
         out = s
@@ -470,60 +437,89 @@ pub fn normalize_rpc_url(raw: str) -> str {
     }
 }
 
-/// Check Host whitelist (DNS rebinding), IP whitelist, and authentication (either multi-user
-/// `bitblood.auth.AuthStore` RBAC when `cfg.multi_user_enabled == true`, or single-user HTTP Basic
-/// Auth when `cfg.rpc_authentication_required == true`).
-/// Returns `.Ok(.Some(role))` when authenticated in multi-user mode, `.Ok(.None)` when allowed
-/// in single-user/unauthenticated mode, or `.Err(Response)` when rejected.
-pub fn check_request_security_with_role(
+/// Check Host whitelist (DNS rebinding), IP whitelist (fail-closed when peer IP is unavailable),
+/// and authentication (multi-user `AuthStore` RBAC when `cfg.multi_user_enabled == true`, or
+/// single-user HTTP Basic Auth when `cfg.rpc_authentication_required == true`).
+/// Returns `.Ok(.Some(AuthContext))` in multi-user mode, `.Ok(.None)` when allowed in
+/// single-user/unauthenticated mode, or `.Err(Response)` when rejected.
+pub fn check_request_security_ctx(
     cfg: bitblood.config.DaemonConfig,
     req: http.Request,
     peer_ip: Option<str>,
-) -> Result<Option<bitblood.auth.UserRole>, http.Response> needs { std.sys.Fs } {
+) -> Result<Option<AuthContext>, http.Response> needs { std.sys.Fs } {
     if cfg.rpc_host_whitelist_enabled {
         let host_hdr = req.header("host") ?? (req.header("Host") ?? "")
         if !is_host_allowed(host_hdr, cfg) {
             return .Err(
-                http.Response.text(
-                    421u16,
-                    "<h1>421: Misdirected Request</h1><p>Host header rejected by rpc-host-whitelist</p>",
-                )
-                    .with_header("Content-Type", "text/html; charset=utf-8"),
+                with_security_headers(
+                    http.Response.text(
+                        421u16,
+                        "<h1>421: Misdirected Request</h1><p>Host header rejected by rpc-host-whitelist</p>",
+                    )
+                        .with_header("Content-Type", "text/html; charset=utf-8"),
+                ),
             )
         }
     }
 
     if cfg.rpc_whitelist_enabled {
-        if peer_ip is .Some(ip) {
-            if !is_ip_allowed(ip, cfg.rpc_whitelist) {
-                return .Err(
+        let allowed_ip = if peer_ip is .Some(ip) {
+            is_ip_allowed(ip, cfg.rpc_whitelist)
+        } else {
+            // Fail closed when rpc-whitelist-enabled is true and peer IP cannot be determined.
+            false
+        }
+        if !allowed_ip {
+            return .Err(
+                with_security_headers(
                     http.Response.text(
                         403u16,
                         "<h1>403: Forbidden</h1><p>Client IP not allowed by rpc-whitelist</p>",
                     )
                         .with_header("Content-Type", "text/html; charset=utf-8"),
-                )
-            }
+                ),
+            )
         }
     }
 
     if cfg.multi_user_enabled {
-        let store = bitblood.auth.load_auth_store(cfg.config_dir)
+        let store = match try bitblood.auth.load_auth_store_strict(cfg.config_dir) {
+            .Ok(s) => s,
+            .Err(_) => {
+                return .Err(
+                    with_security_headers(
+                        http.Response.text(500u16, "{\"error\":\"failed to load auth store\"}")
+                            .with_header("Content-Type", "application/json; charset=utf-8"),
+                    ),
+                )
+            }
+        }
         let auth_res = store.authenticate_request(
             req,
             cfg.trusted_proxy_auth_enabled,
             cfg.trusted_proxy_user_header,
         )
         return match auth_res {
-            bitblood.auth.AuthResult.Authenticated { role, .. } => .Ok(.Some(role)),
+            bitblood.auth.AuthResult.Authenticated { username, role, allowed_root, method } => .Ok(
+                .Some(AuthContext {
+                    username: username,
+                    role: role,
+                    allowed_root: allowed_root,
+                    method: .Some(method),
+                }),
+            ),
             bitblood.auth.AuthResult.Forbidden { reason } => .Err(
-                http.Response.text(403u16, "{\"error\":${json_quote(reason)}}")
-                    .with_header("Content-Type", "application/json; charset=utf-8"),
+                with_security_headers(
+                    http.Response.text(403u16, "{\"error\":${json_quote(reason)}}")
+                        .with_header("Content-Type", "application/json; charset=utf-8"),
+                ),
             ),
             bitblood.auth.AuthResult.Unauthenticated { .. } => .Err(
-                http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
-                    .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
-                    .with_header("Content-Type", "text/html; charset=utf-8"),
+                with_security_headers(
+                    http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
+                        .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
+                        .with_header("Content-Type", "text/html; charset=utf-8"),
+                ),
             ),
         }
     }
@@ -532,14 +528,29 @@ pub fn check_request_security_with_role(
         let auth_hdr = req.header("authorization") ?? (req.header("Authorization") ?? "")
         if !check_basic_auth(auth_hdr, cfg) {
             return .Err(
-                http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
-                    .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
-                    .with_header("Content-Type", "text/html; charset=utf-8"),
+                with_security_headers(
+                    http.Response.text(401u16, "<h1>401: Unauthorized</h1><p>Authentication required</p>")
+                        .with_header("WWW-Authenticate", "Basic realm=\"BitBlood\"")
+                        .with_header("Content-Type", "text/html; charset=utf-8"),
+                ),
             )
         }
     }
 
     .Ok(.None)
+}
+
+/// Compatibility wrapper returning only the authenticated `UserRole`.
+pub fn check_request_security_with_role(
+    cfg: bitblood.config.DaemonConfig,
+    req: http.Request,
+    peer_ip: Option<str>,
+) -> Result<Option<bitblood.auth.UserRole>, http.Response> needs { std.sys.Fs } {
+    match check_request_security_ctx(cfg, req, peer_ip) {
+        .Ok(.Some(ctx)) => .Ok(.Some(ctx.role)),
+        .Ok(.None) => .Ok(.None),
+        .Err(resp) => .Err(resp),
+    }
 }
 
 /// Check Host whitelist (DNS rebinding), IP whitelist, and authentication (single-user or multi-user).
@@ -549,10 +560,45 @@ pub fn check_request_security(
     req: http.Request,
     peer_ip: Option<str>,
 ) -> Option<http.Response> needs { std.sys.Fs } {
-    match check_request_security_with_role(cfg, req, peer_ip) {
+    match check_request_security_ctx(cfg, req, peer_ip) {
         .Ok(_) => .None,
         .Err(resp) => .Some(resp),
     }
+}
+
+/// Intersect `base_roots` with an optional per-user `user_allowed_root`.
+/// Fails closed (returns empty vec) when `user_allowed_root` is non-empty and does not
+/// canonically overlap any entry in `base_roots`.
+pub fn apply_user_allowed_root(base_roots: Vec<str>, user_allowed_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let trimmed = std.text.trim(user_allowed_root)
+    if trimmed.is_empty() {
+        return base_roots.clone()
+    }
+    // Case 1: user_allowed_root is inside one of the daemon's base_roots -> narrow to user_allowed_root.
+    if validate_confined_path(trimmed, base_roots) is .Some(confined_user) {
+        return [confined_user]
+    }
+    // Case 2: one or more base_roots are inside user_allowed_root -> keep only those base_roots.
+    let u_list: Vec<str> = [trimmed]
+    let out: Vec<str> = []
+    for i in 0..base_roots.len() {
+        if validate_confined_path(base_roots[i], u_list) is .Some(confined_base) {
+            out.push(confined_base)
+        }
+    }
+    out
+}
+
+priv fn auth_ctx_allowed_root(auth_ctx_opt: Option<AuthContext>) -> str {
+    if auth_ctx_opt is .Some(ctx) { ctx.allowed_root.clone() } else { "" }
+}
+
+priv fn auth_ctx_role_opt(auth_ctx_opt: Option<AuthContext>) -> Option<bitblood.auth.UserRole> {
+    if auth_ctx_opt is .Some(ctx) { .Some(ctx.role) } else { .None }
+}
+
+priv fn auth_ctx_method_opt(auth_ctx_opt: Option<AuthContext>) -> Option<bitblood.auth.AuthMethod> {
+    if auth_ctx_opt is .Some(ctx) { ctx.method } else { .None }
 }
 
 priv fn check_role_action(
@@ -623,8 +669,10 @@ priv fn check_rpc_obj_rbac(
     if method.is_empty() {
         return true
     }
-    let params = if obj.get_view("params") is .Some(p) {
-        p.to_owned()
+    // Match `dispatch_rpc_body`'s exact framing selection: JSON-RPC 2.0 (`jsonrpc` key present)
+    // uses `params` ONLY; legacy v17 (`jsonrpc` absent) uses `arguments` ONLY.
+    let params = if obj.get_view("jsonrpc").is_some() {
+        if obj.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
     } else if obj.get_view("arguments") is .Some(a) {
         a.to_owned()
     } else {
@@ -641,7 +689,7 @@ priv fn check_rpc_body_rbac(
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(body_str)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = parsed_opt else {
         return true
@@ -665,34 +713,27 @@ priv fn check_rpc_body_rbac(
 priv fn check_rest_csrf_or_api_auth(
     req: http.Request,
     expected_sid: str,
+    verified_method: Option<bitblood.auth.AuthMethod>,
 ) -> Option<http.Response> {
+    // Only cryptographically verified API key or Bearer token authentication exempts REST CSRF;
+    // unvalidated headers and browser-cached Basic/Proxy auth MUST present X-Transmission-Session-Id.
+    if verified_method is .Some(m) {
+        if m == bitblood.auth.AuthMethod.ApiKey || m == bitblood.auth.AuthMethod.Bearer {
+            return .None
+        }
+    }
     let got_sid = req.header("x-transmission-session-id") ?? (req.header("X-Transmission-Session-Id") ?? "")
     if !expected_sid.is_empty()
         && std.crypto.ct_eq(std.bytes.of_str(got_sid), std.bytes.of_str(expected_sid))
     {
         return .None
     }
-    let api_key = req.header("x-api-key") ?? (req.header("X-Api-Key") ?? "")
-    if !std.text.trim(api_key).is_empty() {
-        return .None
-    }
-    // Only non-browser Bearer tokens bypass CSRF; browsers auto-attach cached `Authorization: Basic`
-    // headers on cross-site form POSTs, so Basic Auth MUST still present X-Transmission-Session-Id.
-    let auth_hdr = std.text.trim(req.header("authorization") ?? (req.header("Authorization") ?? ""))
-    if auth_hdr.len() > 7 {
-        let auth_bytes = std.bytes.of_str(auth_hdr)
-        let prefix = std.text.ascii_lower_str(std.text.from_utf8_lossy(auth_bytes[0..7]))
-        if prefix == "bearer " {
-            let tok = std.text.trim(std.text.from_utf8_lossy(auth_bytes[7..auth_bytes.len()]))
-            if !tok.is_empty() {
-                return .None
-            }
-        }
-    }
     .Some(
-        http.Response.text(409u16, "{\"error\":\"missing or invalid X-Transmission-Session-Id\"}")
-            .with_header("X-Transmission-Session-Id", expected_sid)
-            .with_header("Content-Type", "application/json; charset=utf-8"),
+        with_security_headers(
+            http.Response.text(409u16, "{\"error\":\"missing or invalid X-Transmission-Session-Id\"}")
+                .with_header("X-Transmission-Session-Id", expected_sid)
+                .with_header("Content-Type", "application/json; charset=utf-8"),
+        ),
     )
 }
 
@@ -755,9 +796,13 @@ pub fn is_ip_allowed(client_ip: str, whitelist: str) -> bool {
 }
 
 /// Validate an HTTP `Authorization: Basic ...` header against `cfg.rpc_username` and `cfg.rpc_password`.
+/// Fails closed if `cfg.rpc_password` is empty while authentication is required.
 pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> bool {
     if !cfg.rpc_authentication_required {
         return true
+    }
+    if cfg.rpc_password.is_empty() {
+        return false
     }
     let trimmed = std.text.trim(auth_header)
     if trimmed.len() < 6 {
@@ -767,7 +812,7 @@ pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> 
     let prefix_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(raw[0..6])?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(prefix) = prefix_opt else {
         return false
@@ -778,7 +823,7 @@ pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> 
     let b64_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(raw[6..raw.len()])?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(b64_raw) = b64_opt else {
         return false
@@ -790,7 +835,7 @@ pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> 
             std.enc.Base64Mode.Lenient,
         )?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(decoded) = decoded_opt else {
         return false
@@ -798,7 +843,7 @@ pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> 
     let creds_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(decoded)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(creds) = creds_opt else {
         return false
@@ -811,12 +856,12 @@ pub fn check_basic_auth(auth_header: str, cfg: bitblood.config.DaemonConfig) -> 
     let user_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(creds_bytes[0..ci])?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let pass_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(creds_bytes[(ci + 1)..creds_bytes.len()])?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
     let (.Some(user), .Some(pass)) = (user_opt, pass_opt) else {
         return false
@@ -855,29 +900,43 @@ pub fn validate_confined_path(candidate: str, allowed_roots: Vec<str>) -> Option
 pub fn handle_transmission_rpc(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     let (resp, _, _) = handle_transmission_rpc_checked(engine, req)
     resp
 }
 
-priv fn rpc_body_is_readonly_fast(body_str: str) -> bool {
-    if body_str.starts_with("[") {
-        return false
+/// Classify an RPC JSON body by parsing the actual top-level `"method"` field (never substring
+/// matching). Returns `(is_readonly, is_raw_cacheable)`.
+pub fn classify_rpc_body_readonly(body_str: str) -> (bool, bool) {
+    let trimmed = std.text.trim(body_str)
+    if trimmed.is_empty() || trimmed.starts_with("[") {
+        return (false, false)
     }
-    body_str.contains("\"torrent-get\"")
-        || body_str.contains("\"torrent_get\"")
-        || body_str.contains("\"session-get\"")
-        || body_str.contains("\"session_get\"")
-        || body_str.contains("\"session-stats\"")
-        || body_str.contains("\"session_stats\"")
-        || body_str.contains("\"free-space\"")
-        || body_str.contains("\"free_space\"")
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = root_opt else {
+        return (false, false)
+    }
+    if !root.is_object() {
+        return (false, false)
+    }
+    let method = if root.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method == "torrent-get" || method == "torrent_get" || method == "session-get" || method == "session_get" {
+        return (true, true)
+    }
+    if method == "session-stats" || method == "session_stats" || method == "free-space" || method == "free_space" {
+        return (true, false)
+    }
+    (false, false)
 }
 
 priv fn handle_transmission_rpc_checked(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req: http.Request,
-) -> (http.Response, u64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+) -> (http.Response, u64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     let (fast_open, expected_sid, seq_before, cfg_opt): (bool, str, u64, Option<bitblood.config.DaemonConfig>) =
         std.sync.Shared.with_mutex(engine) { eng =>
             let open = !eng.config.rpc_host_whitelist_enabled
@@ -891,51 +950,51 @@ priv fn handle_transmission_rpc_checked(
             }
         }
 
-    let role_opt: Option<bitblood.auth.UserRole> = if fast_open {
+    let auth_ctx_opt: Option<AuthContext> = if fast_open {
         .None
     } else if cfg_opt is .Some(cfg) {
-        match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-            .Ok(r) => r,
+        match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+            .Ok(ctx) => ctx,
             .Err(err_resp) => return (err_resp, seq_before, false),
         }
     } else {
         .None
     }
 
-    // Transmission CSRF protection: require exact X-Transmission-Session-Id header.
+    // Transmission CSRF protection: require exact X-Transmission-Session-Id header (constant-time).
     let got_sid = req.header("x-transmission-session-id") ?? (req.header("X-Transmission-Session-Id") ?? "")
-    if got_sid != expected_sid || req.method() == http.Method.Get {
-        let resp = http.Response.text(409u16, "<h1>409: Conflict</h1><p>Missing or invalid X-Transmission-Session-Id</p>")
-            .with_header("X-Transmission-Session-Id", expected_sid)
-            .with_header("Content-Type", "text/html; charset=utf-8")
+    if !std.crypto.ct_eq(std.bytes.of_str(got_sid), std.bytes.of_str(expected_sid)) || req.method() == http.Method.Get {
+        let resp = with_security_headers(
+            http.Response.text(409u16, "<h1>409: Conflict</h1><p>Missing or invalid X-Transmission-Session-Id</p>")
+                .with_header("X-Transmission-Session-Id", expected_sid)
+                .with_header("Content-Type", "text/html; charset=utf-8"),
+        )
         return (resp, seq_before, false)
     }
 
     let body_str = try {
         std.text.from_utf8_slice(req.body_bytes())?
     } catch {
-        _ => return (rpc_error_response("invalid UTF-8 body", .None), seq_before, false),
+        std.Malformed { .. } => return (with_security_headers(rpc_error_response("invalid UTF-8 body", .None)), seq_before, false),
     }
 
-    if role_opt is .Some(role) {
-        if !check_rpc_body_rbac(body_str, role) {
-            let resp = http.Response.text(403u16, "{\"error\":\"forbidden: insufficient role permissions\",\"result\":\"forbidden\"}")
-                .with_header("Content-Type", "application/json; charset=utf-8")
-                .with_header("X-Transmission-Session-Id", expected_sid)
+    if auth_ctx_opt is .Some(ctx) {
+        if !check_rpc_body_rbac(body_str, ctx.role) {
+            let resp = with_security_headers(
+                http.Response.text(403u16, "{\"error\":\"forbidden: insufficient role permissions\",\"result\":\"forbidden\"}")
+                    .with_header("Content-Type", "application/json; charset=utf-8")
+                    .with_header("X-Transmission-Session-Id", expected_sid),
+            )
             return (resp, seq_before, false)
         }
     }
 
-    let maybe_mut = !rpc_body_is_readonly_fast(body_str)
+    let (is_readonly, is_cacheable) = classify_rpc_body_readonly(body_str)
+    let maybe_mut = !is_readonly
 
     // O(1) raw-request-body cache fast path for repeated read-only `torrent-get` / `session-get`
-    // polls (skips `std.json.decode`, field-list allocation, and bitmask parsing completely!).
-    let eligible_raw_cache = !maybe_mut
-        && body_str.len() <= 2048
-        && !body_str.contains("\"free-space\"")
-        && !body_str.contains("\"free_space\"")
-        && !body_str.contains("\"session-stats\"")
-        && !body_str.contains("\"session_stats\"")
+    // polls (disabled in multi-user mode so per-role redaction never leaks across users).
+    let eligible_raw_cache = is_cacheable && body_str.len() <= 2048 && auth_ctx_opt.is_none()
     if eligible_raw_cache {
         let hit_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
             if eng.rpc_raw_cache_ver != eng.state_version {
@@ -949,9 +1008,11 @@ priv fn handle_transmission_rpc_checked(
             .None
         }
         if hit_opt is .Some(cached_json) {
-            let resp = http.Response.text(200u16, move cached_json)
-                .with_header("Content-Type", "application/json; charset=utf-8")
-                .with_header("X-Transmission-Session-Id", expected_sid)
+            let resp = with_security_headers(
+                http.Response.text(200u16, move cached_json)
+                    .with_header("Content-Type", "application/json; charset=utf-8")
+                    .with_header("X-Transmission-Session-Id", expected_sid),
+            )
             return (resp, seq_before, false)
         }
     }
@@ -961,10 +1022,12 @@ priv fn handle_transmission_rpc_checked(
     } else {
         0
     }
-    let resp_json = bitblood.jsonrpc2.dispatch_rpc_body(engine, body_str)
+    let resp_json = bitblood.jsonrpc2.dispatch_rpc_body_with_auth(engine, body_str, auth_ctx_opt)
     if resp_json.is_empty() {
-        let resp = http.Response.empty(204u16)
-            .with_header("X-Transmission-Session-Id", expected_sid)
+        let resp = with_security_headers(
+            http.Response.empty(204u16)
+                .with_header("X-Transmission-Session-Id", expected_sid),
+        )
         return (resp, seq_before, maybe_mut)
     }
     if eligible_raw_cache && resp_json.len() > 0 {
@@ -1003,9 +1066,11 @@ priv fn handle_transmission_rpc_checked(
             }
         }
     }
-    let resp = http.Response.text(200u16, move resp_json)
-        .with_header("Content-Type", "application/json; charset=utf-8")
-        .with_header("X-Transmission-Session-Id", expected_sid)
+    let resp = with_security_headers(
+        http.Response.text(200u16, move resp_json)
+            .with_header("Content-Type", "application/json; charset=utf-8")
+            .with_header("X-Transmission-Session-Id", expected_sid),
+    )
     (resp, seq_before, maybe_mut)
 }
 
@@ -1014,9 +1079,19 @@ pub fn dispatch_rpc(
     method: str,
     args: std.json.Value,
     tag_opt: Option<i64>,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
+    dispatch_rpc_with_auth(engine, method, args, tag_opt, .None)
+}
+
+pub fn dispatch_rpc_with_auth(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    method: str,
+    args: std.json.Value,
+    tag_opt: Option<i64>,
+    auth_ctx_opt: Option<AuthContext>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     if method == "session-get" {
-        return handle_session_get(engine, tag_opt)
+        return handle_session_get(engine, tag_opt, auth_ctx_opt)
     }
     if method == "session-set" {
         return handle_session_set(engine, args, tag_opt)
@@ -1025,7 +1100,7 @@ pub fn dispatch_rpc(
         return handle_session_stats(engine, tag_opt)
     }
     if method == "free-space" {
-        return handle_free_space(engine, args, tag_opt)
+        return handle_free_space(engine, args, tag_opt, auth_ctx_opt)
     }
     if method == "port-test" {
         let (port, mapper) = std.sync.Shared.with_mutex(engine) { eng =>
@@ -1048,12 +1123,13 @@ pub fn dispatch_rpc(
         return handle_torrent_get(engine, args, tag_opt)
     }
     if method == "torrent-add" {
-        return handle_torrent_add(engine, args, tag_opt)
+        return handle_torrent_add(engine, args, tag_opt, auth_ctx_opt)
     }
     if method == "torrent-start" || method == "torrent-start-now" {
         let ids = extract_ids(engine, args)
         std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.set_status_for_ids(ids, true)
+            eng.coord_wake_seq += 1
         }
         return wrap_rpc_ok("{}", tag_opt)
     }
@@ -1061,6 +1137,7 @@ pub fn dispatch_rpc(
         let ids = extract_ids(engine, args)
         std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.set_status_for_ids(ids, false)
+            eng.coord_wake_seq += 1
         }
         return wrap_rpc_ok("{}", tag_opt)
     }
@@ -1068,6 +1145,7 @@ pub fn dispatch_rpc(
         let ids = extract_ids(engine, args)
         std.sync.Shared.with_mutex(engine) { mut eng =>
             eng.verify_torrents(ids)
+            eng.coord_wake_seq += 1
         }
         return wrap_rpc_ok("{}", tag_opt)
     }
@@ -1076,7 +1154,17 @@ pub fn dispatch_rpc(
         let del_data = get_bool(args, "delete-local-data") ?? false
         if ids_opt is .Some(ids) {
             std.sync.Shared.with_mutex(engine) { mut eng =>
+                let rm_hashes: Vec<str> = []
+                for i in 0..eng.torrents.len() {
+                    if ids.contains(eng.torrents[i].id) {
+                        rm_hashes.push(eng.torrents[i].info_hash_hex.clone())
+                    }
+                }
                 eng.remove_torrents(ids, del_data)
+                for hi in 0..rm_hashes.len() {
+                    let _ = eng.torrent_prefs_cache.remove(rm_hashes[hi])
+                }
+                eng.coord_wake_seq += 1
             }
         }
         return wrap_rpc_ok("{}", tag_opt)
@@ -1085,7 +1173,7 @@ pub fn dispatch_rpc(
         return handle_torrent_set(engine, args, tag_opt)
     }
     if method == "torrent-set-location" {
-        return handle_torrent_set_location(engine, args, tag_opt)
+        return handle_torrent_set_location(engine, args, tag_opt, auth_ctx_opt)
     }
     if method == "queue-move-top" || method == "queue-move-up" || method == "queue-move-down" || method == "queue-move-bottom" {
         return handle_queue_move(engine, method, args, tag_opt)
@@ -1104,20 +1192,17 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
     if web_home.is_empty() || has_unsafe_path_syntax(web_home) {
         return http.Response.text(404u16, "Not Found")
     }
-    let root_opt: Option<str> = try {
-        .Some(std.sys.Fs.resolve(web_home)?)
-    } catch {
-        _ => .None,
+    let root_opt: Option<str> = match try std.sys.Fs.resolve(web_home) {
+        .Ok(p) => .Some(p),
+        .Err(std.sys.IoError { .. }) => .None,
     }
     let .Some(root_raw) = root_opt else {
         return http.Response.text(404u16, "Not Found")
     }
     let root_res = strip_trailing_slash(root_raw)
-    let root_is_dir = try {
-        let st = std.sys.Fs.stat(root_res)?
-        st.kind == std.sys.FileKind.Dir
-    } catch {
-        _ => false,
+    let root_is_dir = match try std.sys.Fs.stat(root_res) {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir,
+        .Err(std.sys.IoError { .. }) => false,
     }
     if !root_is_dir {
         return http.Response.text(404u16, "Not Found")
@@ -1133,10 +1218,9 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
         std.path.join(root_res, decoded_rel)
     }
 
-    let resolved_opt: Option<str> = try {
-        .Some(std.sys.Fs.resolve(candidate)?)
-    } catch {
-        _ => .None,
+    let resolved_opt: Option<str> = match try std.sys.Fs.resolve(candidate) {
+        .Ok(p) => .Some(p),
+        .Err(std.sys.IoError { .. }) => .None,
     }
     let .Some(resolved_raw) = resolved_opt else {
         // Distinguish symlink escape to a missing target outside `web_home` from normal 404.
@@ -1150,10 +1234,9 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
         return http.Response.text(403u16, "Forbidden")
     }
 
-    let st_opt: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.stat(resolved)?)
-    } catch {
-        _ => .None,
+    let st_opt: Option<std.sys.Stat> = match try std.sys.Fs.stat(resolved) {
+        .Ok(st) => .Some(st),
+        .Err(std.sys.IoError { .. }) => .None,
     }
     let .Some(st) = st_opt else {
         return http.Response.text(404u16, "Not Found")
@@ -1163,10 +1246,9 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
     let final_stat = st
     if st.kind == std.sys.FileKind.Dir {
         let idx_cand = std.path.join(resolved, "index.html")
-        let idx_res_opt: Option<str> = try {
-            .Some(std.sys.Fs.resolve(idx_cand)?)
-        } catch {
-            _ => .None,
+        let idx_res_opt: Option<str> = match try std.sys.Fs.resolve(idx_cand) {
+            .Ok(p) => .Some(p),
+            .Err(std.sys.IoError { .. }) => .None,
         }
         let .Some(idx_raw) = idx_res_opt else {
             if is_escaping_symlink(idx_cand, root_res) {
@@ -1178,10 +1260,9 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
         if !is_within_root(idx_resolved, root_res) {
             return http.Response.text(403u16, "Forbidden")
         }
-        let idx_st_opt: Option<std.sys.Stat> = try {
-            .Some(std.sys.Fs.stat(idx_resolved)?)
-        } catch {
-            _ => .None,
+        let idx_st_opt: Option<std.sys.Stat> = match try std.sys.Fs.stat(idx_resolved) {
+            .Ok(st2) => .Some(st2),
+            .Err(std.sys.IoError { .. }) => .None,
         }
         let .Some(idx_st) = idx_st_opt else {
             return http.Response.text(404u16, "Not Found")
@@ -1198,10 +1279,9 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
     if final_stat.len > MAX_STATIC_ASSET_BYTES {
         return http.Response.text(413u16, "Payload Too Large")
     }
-    let data_opt: Option<Vec<u8>> = try {
-        .Some(std.sys.Fs.read(final_path)?)
-    } catch {
-        _ => .None,
+    let data_opt: Option<Vec<u8>> = match try std.sys.Fs.read(final_path) {
+        .Ok(d) => .Some(d),
+        .Err(std.sys.IoError { .. }) => .None,
     }
     let .Some(data) = data_opt else {
         return http.Response.text(404u16, "Not Found")
@@ -1214,52 +1294,21 @@ pub fn serve_web_home_file(web_home: str, rel_path: str) -> http.Response needs 
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
-/// Map a static asset filename/path to its HTTP `Content-Type` header value.
+/// Map a static asset filename/path to its HTTP `Content-Type` header value using `std.mime.from_path`.
 pub fn content_type_for_path(path: str) -> str {
-    let lower = std.text.ascii_lower_str(path)
-    if lower.ends_with(".html") || lower.ends_with(".htm") {
-        return "text/html; charset=utf-8"
+    let .Some(mime) = std.mime.from_path(path) else {
+        return "application/octet-stream"
     }
-    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+    if mime == "text/javascript" {
         return "application/javascript; charset=utf-8"
     }
-    if lower.ends_with(".css") {
-        return "text/css; charset=utf-8"
-    }
-    if lower.ends_with(".svg") {
-        return "image/svg+xml"
-    }
-    if lower.ends_with(".png") {
-        return "image/png"
-    }
-    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        return "image/jpeg"
-    }
-    if lower.ends_with(".ico") {
-        return "image/x-icon"
-    }
-    if lower.ends_with(".json") || lower.ends_with(".map") {
+    if mime == "application/json" {
         return "application/json; charset=utf-8"
     }
-    if lower.ends_with(".woff") {
-        return "font/woff"
+    if mime.starts_with("text/") {
+        return "${mime}; charset=utf-8"
     }
-    if lower.ends_with(".woff2") {
-        return "font/woff2"
-    }
-    if lower.ends_with(".wasm") {
-        return "application/wasm"
-    }
-    if lower.ends_with(".gif") {
-        return "image/gif"
-    }
-    if lower.ends_with(".webp") {
-        return "image/webp"
-    }
-    if lower.ends_with(".txt") {
-        return "text/plain; charset=utf-8"
-    }
-    "application/octet-stream"
+    mime
 }
 
 /// Render Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
@@ -1460,6 +1509,10 @@ priv fn build_events_snapshot_locked(mut eng: bitblood.engine.EngineState, now: 
     out.push_u64(cum.uploaded_bytes)
     out.push_str("},\"session\":{\"alt-speed-enabled\":")
     out.push_str(json_bool_str(eng.alt_speed_active))
+    out.push_str(",\"alt-speed-effective\":")
+    out.push_str(json_bool_str(eng.alt_speed_active))
+    out.push_str(",\"alt-speed-manual\":")
+    out.push_str(json_bool_str(eng.config.alt_speed_enabled))
     out.push_str(",\"alt-speed-down\":")
     out.push_u64(eng.config.alt_speed_down)
     out.push_str(",\"alt-speed-up\":")
@@ -1577,36 +1630,54 @@ pub fn handle_events(
         }
         let etag_s = "\"v${ver}\""
         if is_304 {
-            return http.Response.empty(304u16)
-                .with_header("ETag", etag_s)
-                .with_header("Cache-Control", "no-cache")
+            return with_security_headers(
+                http.Response.empty(304u16)
+                    .with_header("ETag", etag_s)
+                    .with_header("Cache-Control", "no-cache"),
+            )
         }
-        return http.Response.text(200u16, move body)
-            .with_header("Content-Type", "text/event-stream; charset=utf-8")
-            .with_header("Cache-Control", "no-cache")
-            .with_header("ETag", etag_s)
+        return with_security_headers(
+            http.Response.text(200u16, move body)
+                .with_header("Content-Type", "text/event-stream; charset=utf-8")
+                .with_header("Cache-Control", "no-cache")
+                .with_header("ETag", etag_s),
+        )
     }
 
     let etag_fast = "\"v${state_ver}\""
     if hit_304 {
-        return http.Response.empty(304u16)
-            .with_header("ETag", etag_fast)
-            .with_header("Cache-Control", "no-cache")
+        return with_security_headers(
+            http.Response.empty(304u16)
+                .with_header("ETag", etag_fast)
+                .with_header("Cache-Control", "no-cache"),
+        )
     }
-    http.Response.text(200u16, move sse_body)
-        .with_header("Content-Type", "text/event-stream; charset=utf-8")
-        .with_header("Cache-Control", "no-cache")
-        .with_header("ETag", etag_fast)
+    with_security_headers(
+        http.Response.text(200u16, move sse_body)
+            .with_header("Content-Type", "text/event-stream; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+            .with_header("ETag", etag_fast),
+    )
 }
 
 priv fn handle_session_get(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     tag_opt: Option<i64>,
+    auth_ctx_opt: Option<AuthContext>,
 ) -> str {
     let (cfg, blocklist_sz) = std.sync.Shared.with_mutex(engine) { eng =>
         (eng.config.clone(), eng.blocklist_size())
     }
     let ratio = cfg.seed_ratio_limit_x100.to_f64() / 100.0
+    let is_admin = match auth_ctx_opt {
+        .Some(ctx) => ctx.role == bitblood.auth.UserRole.Admin,
+        .None => true,
+    }
+    let exposed_webhook = if !is_admin {
+        ""
+    } else {
+        bitblood.search.redact_url_secrets(cfg.webhook_url)
+    }
     let out = std.bytes.Bytes.new()
     out.push_str("{")
     out.push_str("\"config-dir\":${json_quote(cfg.config_dir)},")
@@ -1658,11 +1729,12 @@ priv fn handle_session_get(
     out.push_str("\"idle-seeding-limit-enabled\":${json_bool_str(cfg.seed_idle_limited)},")
     out.push_str("\"script-torrent-done-enabled\":${json_bool_str(cfg.script_torrent_done_enabled)},")
     out.push_str("\"script-torrent-done-filename\":${json_quote(cfg.script_torrent_done_filename)},")
-    out.push_str("\"webhook-url\":${json_quote(cfg.webhook_url)},")
+    out.push_str("\"webhook-url\":${json_quote(exposed_webhook)},")
+    out.push_str("\"has-webhook\":${json_bool_str(!cfg.webhook_url.is_empty())},")
     out.push_str("\"rpc-version\":17,")
     out.push_str("\"rpc-version-minimum\":14,")
     out.push_str("\"rpc-version-semver\":\"5.3.0\",")
-    out.push_str("\"version\":\"4.0.6 (BitBlood 0.1.1)\",")
+    out.push_str("\"version\":\"4.0.6 (BitBlood 0.1.2)\",")
     out.push_str("\"units\":{\"speed-units\":[\"kB/s\",\"MB/s\",\"GB/s\",\"TB/s\"],\"speed-bytes\":1000,\"size-units\":[\"kB\",\"MB\",\"GB\",\"TB\"],\"size-bytes\":1000,\"memory-units\":[\"KiB\",\"MiB\",\"GiB\",\"TiB\"],\"memory-bytes\":1024}")
     out.push_str("}")
     wrap_rpc_ok(out.to_str() ?? "{}", tag_opt)
@@ -1680,11 +1752,12 @@ priv fn handle_blocklist_update(
     }
     let url = std.text.trim(cfg.blocklist_url)
     let bl = if !url.is_empty() {
-        match try bitblood.blocklist.fetch_blocklist_url(
+        match try bitblood.blocklist.fetch_blocklist_url_with_policy(
             url,
             cache_path,
             bitblood.blocklist.DEFAULT_BLOCKLIST_TIMEOUT_MS,
             bitblood.blocklist.MAX_BLOCKLIST_BYTES,
+            cfg.allow_private_http,
         ) {
             .Ok(list) => list,
             .Err(err) => return rpc_error_json(err.describe(), tag_opt),
@@ -1704,19 +1777,54 @@ priv fn handle_session_set(
     args: std.json.Value,
     tag_opt: Option<i64>,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cur_cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let existing_roots: Vec<str> = [cur_cfg.download_dir.clone(), cur_cfg.incomplete_dir.clone()]
+
+    let confined_dl_dir_opt: Option<str> = .None
     if get_str(args, "download-dir") is .Some(v) {
         if has_unsafe_path_syntax(v) || !v.starts_with("/") {
             return rpc_error_json("invalid download-dir path", tag_opt)
         }
+        let .Some(confined) = validate_confined_path(v, existing_roots) else {
+            return rpc_error_json("download-dir outside allowed directories", tag_opt)
+        }
+        confined_dl_dir_opt = .Some(confined)
     }
+    let confined_inc_dir_opt: Option<str> = .None
     if get_str(args, "incomplete-dir") is .Some(v) {
         if has_unsafe_path_syntax(v) || !v.starts_with("/") {
             return rpc_error_json("invalid incomplete-dir path", tag_opt)
         }
+        let .Some(confined) = validate_confined_path(v, existing_roots) else {
+            return rpc_error_json("incomplete-dir outside allowed directories", tag_opt)
+        }
+        confined_inc_dir_opt = .Some(confined)
     }
+    // Security-boundary config fields are config-file / env-only and cannot be modified via RPC.
     if get_str(args, "script-torrent-done-filename") is .Some(v) {
-        if !v.is_empty() && (has_unsafe_path_syntax(v) || !v.starts_with("/")) {
-            return rpc_error_json("invalid script-torrent-done-filename path", tag_opt)
+        if v != cur_cfg.script_torrent_done_filename {
+            return rpc_error_json("script-torrent-done-filename cannot be modified via RPC (configure in settings.json or environment)", tag_opt)
+        }
+    }
+    if get_bool(args, "multi-user-enabled") is .Some(v) {
+        if v != cur_cfg.multi_user_enabled {
+            return rpc_error_json("multi-user-enabled cannot be modified via RPC (configure in settings.json or environment)", tag_opt)
+        }
+    }
+    if get_bool(args, "trusted-proxy-auth-enabled") is .Some(v) {
+        if v != cur_cfg.trusted_proxy_auth_enabled {
+            return rpc_error_json("trusted-proxy-auth-enabled cannot be modified via RPC (configure in settings.json or environment)", tag_opt)
+        }
+    }
+    if get_str(args, "trusted-proxy-user-header") is .Some(v) {
+        let trimmed = std.text.trim(v)
+        if !trimmed.is_empty() && trimmed != cur_cfg.trusted_proxy_user_header {
+            return rpc_error_json("trusted-proxy-user-header cannot be modified via RPC (configure in settings.json or environment)", tag_opt)
+        }
+    }
+    if get_bool(args, "allow-private-http") is .Some(v) {
+        if v != cur_cfg.allow_private_http {
+            return rpc_error_json("allow-private-http cannot be modified via RPC (configure in settings.json or environment)", tag_opt)
         }
     }
     if get_str(args, "webhook-url") is .Some(v) {
@@ -1741,16 +1849,9 @@ priv fn handle_session_set(
     if get_str(args, "blocklist-url") is .Some(v) {
         let trimmed = std.text.trim(v)
         if !trimmed.is_empty() {
-            let low = std.text.ascii_lower_str(trimmed)
-            if (!low.starts_with("http://") && !low.starts_with("https://")) || has_ctl_bytes(trimmed) {
+            if validate_http_fetch_url(trimmed, cur_cfg.allow_private_http) is .Err(_) {
                 return rpc_error_json("invalid blocklist-url", tag_opt)
             }
-        }
-    }
-    if get_str(args, "trusted-proxy-user-header") is .Some(v) {
-        let trimmed = std.text.trim(v)
-        if !trimmed.is_empty() && (has_ctl_bytes(trimmed) || trimmed.contains(" ") || trimmed.contains(":")) {
-            return rpc_error_json("invalid trusted-proxy-user-header", tag_opt)
         }
     }
     if get_u64(args, "alt-speed-time-begin") is .Some(v) {
@@ -1779,10 +1880,23 @@ priv fn handle_session_set(
     let now_s = bitblood.engine.now_unix_secs()
     let now_ns = std.sys.Clock.now()
     let (updated_cfg, db_path, q_rows) = std.sync.Shared.with_mutex(engine) { mut eng =>
-        if get_str(args, "download-dir") is .Some(v) { eng.config.download_dir = v }
-        if get_str(args, "incomplete-dir") is .Some(v) { eng.config.incomplete_dir = v }
-        if get_bool(args, "incomplete-dir-enabled") is .Some(v) { eng.config.incomplete_dir_enabled = v }
-        if get_bool(args, "rename-partial-files") is .Some(v) { eng.config.rename_partial_files = v }
+        let path_policy_changed = false
+        if confined_dl_dir_opt is .Some(v) {
+            if eng.config.download_dir != v { path_policy_changed = true }
+            eng.config.download_dir = v
+        }
+        if confined_inc_dir_opt is .Some(v) {
+            if eng.config.incomplete_dir != v { path_policy_changed = true }
+            eng.config.incomplete_dir = v
+        }
+        if get_bool(args, "incomplete-dir-enabled") is .Some(v) {
+            if eng.config.incomplete_dir_enabled != v { path_policy_changed = true }
+            eng.config.incomplete_dir_enabled = v
+        }
+        if get_bool(args, "rename-partial-files") is .Some(v) {
+            if eng.config.rename_partial_files != v { path_policy_changed = true }
+            eng.config.rename_partial_files = v
+        }
         if get_bool(args, "dht-enabled") is .Some(v) { eng.config.dht_enabled = v }
         if get_bool(args, "pex-enabled") is .Some(v) { eng.config.pex_enabled = v }
         if get_bool(args, "lpd-enabled") is .Some(v) { eng.config.lpd_enabled = v }
@@ -1801,47 +1915,64 @@ priv fn handle_session_set(
         if get_str(args, "blocklist-url") is .Some(v) { eng.config.blocklist_url = std.text.trim(v) }
         if get_bool(args, "streaming-enabled") is .Some(v) { eng.config.streaming_enabled = v }
         if get_bool(args, "qbit-api-enabled") is .Some(v) { eng.config.qbit_api_enabled = v }
-        if get_bool(args, "multi-user-enabled") is .Some(v) { eng.config.multi_user_enabled = v }
-        if get_bool(args, "trusted-proxy-auth-enabled") is .Some(v) { eng.config.trusted_proxy_auth_enabled = v }
-        if get_str(args, "trusted-proxy-user-header") is .Some(v) {
-            let trimmed = std.text.trim(v)
-            if !trimmed.is_empty() { eng.config.trusted_proxy_user_header = trimmed }
-        }
-        if get_bool(args, "allow-private-http") is .Some(v) { eng.config.allow_private_http = v }
         if get_u64(args, "peer-port") is .Some(v) {
             if v <= 65535 { eng.config.peer_port = v.to_u16() }
         }
-        if get_u64(args, "peer-limit-global") is .Some(v) { eng.config.peer_limit_global = v }
-        if get_u64(args, "peer-limit-per-torrent") is .Some(v) { eng.config.peer_limit_per_torrent = v }
+        if get_u64(args, "peer-limit-global") is .Some(v) {
+            eng.config.peer_limit_global = std.num.min(v, bitblood.config.MAX_PEER_LIMIT)
+        }
+        if get_u64(args, "peer-limit-per-torrent") is .Some(v) {
+            eng.config.peer_limit_per_torrent = std.num.min(v, bitblood.config.MAX_PEER_LIMIT)
+        }
         if get_bool(args, "download-queue-enabled") is .Some(v) { eng.config.download_queue_enabled = v }
-        if get_u64(args, "download-queue-size") is .Some(v) { eng.config.download_queue_size = v }
-        if get_u64(args, "speed-limit-up") is .Some(v) { eng.config.speed_limit_up_kbps = v }
+        if get_u64(args, "download-queue-size") is .Some(v) {
+            eng.config.download_queue_size = std.num.min(v, bitblood.config.MAX_DOWNLOAD_QUEUE_SIZE)
+        }
+        if get_u64(args, "speed-limit-up") is .Some(v) {
+            eng.config.speed_limit_up_kbps = std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS)
+        }
         if get_bool(args, "speed-limit-up-enabled") is .Some(v) { eng.config.speed_limit_up_enabled = v }
-        if get_u64(args, "speed-limit-down") is .Some(v) { eng.config.speed_limit_down_kbps = v }
+        if get_u64(args, "speed-limit-down") is .Some(v) {
+            eng.config.speed_limit_down_kbps = std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS)
+        }
         if get_bool(args, "speed-limit-down-enabled") is .Some(v) { eng.config.speed_limit_down_enabled = v }
         if get_bool(args, "alt-speed-enabled") is .Some(v) { eng.config.alt_speed_enabled = v }
-        if get_u64(args, "alt-speed-down") is .Some(v) { eng.config.alt_speed_down = v }
-        if get_u64(args, "alt-speed-up") is .Some(v) { eng.config.alt_speed_up = v }
+        if get_u64(args, "alt-speed-down") is .Some(v) {
+            eng.config.alt_speed_down = std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS)
+        }
+        if get_u64(args, "alt-speed-up") is .Some(v) {
+            eng.config.alt_speed_up = std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS)
+        }
         if get_bool(args, "alt-speed-time-enabled") is .Some(v) { eng.config.alt_speed_time_enabled = v }
         if get_u64(args, "alt-speed-time-begin") is .Some(v) { eng.config.alt_speed_time_begin = v }
         if get_u64(args, "alt-speed-time-end") is .Some(v) { eng.config.alt_speed_time_end = v }
         if get_u64(args, "alt-speed-time-day") is .Some(v) { eng.config.alt_speed_time_day = v }
         if get_bool(args, "start-added-torrents") is .Some(v) { eng.config.start_added_torrents = v }
         if get_f64(args, "seedRatioLimit") is .Some(v) {
-            if v >= 0.0 { eng.config.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
+            if v >= 0.0 && v <= 1000000.0 { eng.config.seed_ratio_limit_x100 = (v * 100.0 + 0.5).to_u64() }
         }
         if get_bool(args, "seedRatioLimited") is .Some(v) { eng.config.seed_ratio_limited = v }
-        if get_u64(args, "idle-seeding-limit") is .Some(v) { eng.config.seed_idle_limit = v }
+        if get_u64(args, "idle-seeding-limit") is .Some(v) {
+            eng.config.seed_idle_limit = std.num.min(v, bitblood.config.MAX_SEED_IDLE_LIMIT_MIN)
+        } else if get_u64(args, "seedIdleLimit") is .Some(v) {
+            eng.config.seed_idle_limit = std.num.min(v, bitblood.config.MAX_SEED_IDLE_LIMIT_MIN)
+        }
         if get_bool(args, "idle-seeding-limit-enabled") is .Some(v) { eng.config.seed_idle_limited = v }
         if get_bool(args, "script-torrent-done-enabled") is .Some(v) { eng.config.script_torrent_done_enabled = v }
-        if get_str(args, "script-torrent-done-filename") is .Some(v) { eng.config.script_torrent_done_filename = v }
         if get_str(args, "webhook-url") is .Some(v) { eng.config.webhook_url = v }
+
+        if path_policy_changed {
+            for ti in 0..eng.torrents.len() {
+                eng.torrents[ti].meta_gen += 1
+            }
+        }
 
         eng.set_alt_speed_config(bitblood.engine.alt_speed_config_from_daemon(eng.config))
         eng.set_global_seed_idle(eng.config.seed_idle_limited, eng.config.seed_idle_limit)
         let _ = eng.update_alt_speed_state(now_s, now_ns)
         eng.mark_server_changed()
         eng.queue_dirty = true
+        eng.coord_wake_seq += 1
         let q_changed = eng.enforce_download_queue()
         let rows: Vec<bitblood.state.SavedTorrent> = []
         for qi in 0..q_changed.len() {
@@ -1858,7 +1989,7 @@ priv fn handle_session_set(
         try {
             bitblood.config.save_settings(updated_cfg)?
         } catch {
-            _ => return rpc_error_json("failed to persist settings.json", tag_opt),
+            std.sys.IoError { .. } => return rpc_error_json("failed to persist settings.json", tag_opt),
         }
     }
     wrap_rpc_ok("{}", tag_opt)
@@ -1897,14 +2028,18 @@ priv fn handle_free_space(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
     tag_opt: Option<i64>,
+    auth_ctx_opt: Option<AuthContext>,
 ) -> str needs { std.sys.Fs, std.sys.Process } {
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let req_path = get_str(args, "path") ?? cfg.download_dir.clone()
-    let allowed: Vec<str> = [
+    let user_root = auth_ctx_allowed_root(auth_ctx_opt)
+    let default_path = if !user_root.is_empty() { user_root.clone() } else { cfg.download_dir.clone() }
+    let req_path = get_str(args, "path") ?? default_path
+    let base_allowed: Vec<str> = [
         cfg.download_dir.clone(),
         cfg.incomplete_dir.clone(),
         cfg.watch_dir.clone(),
     ]
+    let allowed = apply_user_allowed_root(base_allowed, user_root)
     let .Some(confined) = validate_confined_path(req_path, allowed) else {
         return rpc_error_json("path outside allowed directories", tag_opt)
     }
@@ -2120,7 +2255,7 @@ priv fn handle_torrent_get(
             std.sync.Shared.with_mutex(engine) { mut eng =>
                 if !eng.torrent_prefs_loaded {
                     for li in 0..loaded_list.len() {
-                        eng.torrent_prefs_cache.insert(loaded_list[li].0.clone(), duplicate_torrent_prefs(loaded_list[li].1))
+                        eng.torrent_prefs_cache.insert(loaded_list[li].0.clone(), loaded_list[li].1)
                     }
                     eng.torrent_prefs_loaded = true
                     if loaded_list.len() > 0 {
@@ -2193,9 +2328,9 @@ priv fn handle_torrent_get(
                     out.push_str(eng.torrents[i].cache_rpc_all_json)
                     continue
                 }
-                let prefs = if need_prefs {
+                let prefs: TorrentRpcPrefs = if need_prefs {
                     if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
-                        duplicate_torrent_prefs(cached_p)
+                        cached_p.to_owned()
                     } else {
                         TorrentRpcPrefs {}
                     }
@@ -2217,9 +2352,9 @@ priv fn handle_torrent_get(
                     out.push_str(eng.torrents[i].cache_rpc_mask_json)
                     continue
                 }
-                let prefs = if need_prefs {
+                let prefs: TorrentRpcPrefs = if need_prefs {
                     if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
-                        duplicate_torrent_prefs(cached_p)
+                        cached_p.to_owned()
                     } else {
                         TorrentRpcPrefs {}
                     }
@@ -2235,9 +2370,9 @@ priv fn handle_torrent_get(
                 eng.torrents[i].cache_rpc_mask_rev = rev
                 eng.torrents[i].cache_rpc_mask_json = s
             } else {
-                let prefs = if need_prefs {
+                let prefs: TorrentRpcPrefs = if need_prefs {
                     if eng.torrent_prefs_cache.get_view(eng.torrents[i].info_hash_hex) is .Some(cached_p) {
-                        duplicate_torrent_prefs(cached_p)
+                        cached_p.to_owned()
                     } else {
                         TorrentRpcPrefs {}
                     }
@@ -2277,19 +2412,27 @@ priv fn handle_torrent_add(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
     tag_opt: Option<i64>,
+    auth_ctx_opt: Option<AuthContext>,
 ) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
+    let user_root = auth_ctx_allowed_root(auth_ctx_opt)
+    let base_dl_roots: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let allowed_dl = apply_user_allowed_root(base_dl_roots, user_root)
     let dl_dir_raw = get_str(args, "download-dir")
     let dl_dir: Option<str> = if dl_dir_raw is .Some(d) {
-        let allowed_dl: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
         let .Some(confined) = validate_confined_path(d, allowed_dl) else {
             return rpc_error_json("download-dir outside allowed directories", tag_opt)
         }
         .Some(confined)
+    } else if !user_root.is_empty() {
+        let .Some(confined_default) = validate_confined_path(user_root, allowed_dl) else {
+            return rpc_error_json("download-dir outside allowed directories", tag_opt)
+        }
+        .Some(confined_default)
     } else {
         .None
     }
-    let paused = get_bool(args, "paused") ?? false
+    let paused = get_bool(args, "paused") ?? !cfg.start_added_torrents
     let labels = get_str_list(args, "labels") ?? []
 
     // Case 1: base64 `metainfo` (.torrent bytes — primary path used by Sonarr/Radarr & Web UI!)
@@ -2300,7 +2443,7 @@ priv fn handle_torrent_add(
         let raw_opt: Option<Vec<u8>> = try {
             .Some(std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
         } catch {
-            _ => .None,
+            std.Malformed { .. } => .None,
         }
         let .Some(raw) = raw_opt else {
             return rpc_error_json("invalid base64 metainfo", tag_opt)
@@ -2331,7 +2474,7 @@ priv fn handle_torrent_add(
                 .Err(_) => return rpc_error_json("invalid magnet URI", tag_opt),
             }
         } else if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
-            let fetch_res = fetch_torrent_url(fname)
+            let fetch_res = fetch_torrent_url_with_policy(fname, cfg.allow_private_http)
             let .Ok(raw) = fetch_res else {
                 let err_msg = match fetch_res {
                     .Err(m) => m,
@@ -2349,11 +2492,12 @@ priv fn handle_torrent_add(
             }
         } else {
             let local_path = strip_file_scheme(fname)
-            let allowed_files: Vec<str> = [
+            let base_file_roots: Vec<str> = [
                 cfg.watch_dir.clone(),
                 cfg.download_dir.clone(),
                 cfg.incomplete_dir.clone(),
             ]
+            let allowed_files = apply_user_allowed_root(base_file_roots, user_root)
             let .Some(confined_file) = validate_confined_path(local_path, allowed_files) else {
                 return rpc_error_json("torrent file path outside allowed directories", tag_opt)
             }
@@ -2361,7 +2505,7 @@ priv fn handle_torrent_add(
                 let st = std.sys.Fs.stat(confined_file)?
                 st.len <= MAX_TORRENT_BYTES
             } catch {
-                _ => false,
+                std.sys.IoError { .. } => false,
             }
             if !stat_ok {
                 return rpc_error_json("unable to read torrent file or file exceeds size limit", tag_opt)
@@ -2369,7 +2513,7 @@ priv fn handle_torrent_add(
             let raw_opt: Option<Vec<u8>> = try {
                 .Some(std.sys.Fs.read(confined_file)?)
             } catch {
-                _ => .None,
+                std.sys.IoError { .. } => .None,
             }
             let .Some(raw) = raw_opt else {
                 return rpc_error_json("unable to read torrent file", tag_opt)
@@ -2391,7 +2535,123 @@ priv fn handle_torrent_add(
     rpc_error_json("missing metainfo or filename argument", tag_opt)
 }
 
+/// Returns `true` when `authority` (e.g. `127.0.0.1:8080`, `[::1]:80`, `localhost`,
+/// `169.254.169.254`, `foo.local`) targets loopback, RFC1918 private, link-local/metadata,
+/// CGNAT, unspecified, or local-only domains.
+pub fn is_private_or_local_authority(authority: str) -> bool {
+    let host = extract_host_name(authority)
+    if host.is_empty() {
+        return true
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host == "::"
+    {
+        return true
+    }
+    // Unwrap IPv4-mapped IPv6 `::ffff:a.b.c.d`
+    let v4_cand = if host.starts_with("::ffff:") {
+        slice_str(host, 7, host.len())
+    } else {
+        host.clone()
+    }
+    if bitblood_proto.tracker.parse_ipv4(v4_cand) is .Some(ip) {
+        let a = ip[0]
+        let b = ip[1]
+        if a == 0u8 || a == 10u8 || a == 127u8 || a >= 224u8 {
+            return true
+        }
+        if a == 169u8 && b == 254u8 {
+            return true
+        }
+        if a == 172u8 && b >= 16u8 && b <= 31u8 {
+            return true
+        }
+        if a == 192u8 && b == 168u8 {
+            return true
+        }
+        if a == 100u8 && b >= 64u8 && b <= 127u8 {
+            return true
+        }
+        return false
+    }
+    // IPv6 ULA (`fc00::/7`) and link-local (`fe80::/10`)
+    if host.contains(":") {
+        if host.starts_with("fc")
+            || host.starts_with("fd")
+            || host.starts_with("fe8")
+            || host.starts_with("fe9")
+            || host.starts_with("fea")
+            || host.starts_with("feb")
+            || host.starts_with("ff")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Strictly validate an HTTP/HTTPS fetch URL: case-insensitive scheme, no whitespace/control chars,
+/// no userinfo (`@`), non-empty valid host, and private/loopback host rejection unless
+/// `allow_private_http == true`.
+pub fn validate_http_fetch_url(url: str, allow_private_http: bool) -> Result<str, str> {
+    if url.is_empty() {
+        return .Err("URL is empty")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err("URL contains whitespace or control characters")
+        }
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let rest_start: u64 = if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("https://") {
+        8
+    } else {
+        return .Err("URL must start with http:// or https://")
+    }
+    if rest_start >= url.len() {
+        return .Err("URL is missing host")
+    }
+    let host_end = url.len()
+    for i in rest_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= rest_start {
+        return .Err("URL is missing host")
+    }
+    let authority = slice_str(url, rest_start, host_end)
+    if authority.contains("@") {
+        return .Err("URL must not contain userinfo")
+    }
+    if extract_host_name(authority).is_empty() {
+        return .Err("URL contains invalid host")
+    }
+    if !allow_private_http && is_private_or_local_authority(authority) {
+        return .Err("private or loopback URL is forbidden (set allow-private-http to allow)")
+    }
+    .Ok(url.clone())
+}
+
 pub fn fetch_torrent_url(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    fetch_torrent_url_with_policy(url, true)
+}
+
+pub fn fetch_torrent_url_with_policy(url: str, allow_private_http: bool) -> Result<Vec<u8>, str> needs { http.Client } {
+    let valid_url = match validate_http_fetch_url(url, allow_private_http) {
+        .Ok(u) => u,
+        .Err(reason) => return .Err("invalid torrent URL: ${reason}"),
+    }
     let opts = http.RequestOptions {
         timeout: .Some(http.ClientTimeout {
             connect_ms: 5000,
@@ -2402,9 +2662,9 @@ pub fn fetch_torrent_url(url: str) -> Result<Vec<u8>, str> needs { http.Client }
         max_response_bytes: .Some(MAX_TORRENT_BYTES),
     }
     let resp = try {
-        http.Client.get(url, opts)?
+        http.Client.get(valid_url, opts)?
     } catch {
-        err => return .Err("failed to fetch torrent URL: ${err.describe()}"),
+        err => return .Err("failed to fetch torrent URL: ${bitblood.search.redact_url_secrets(err.describe())}"),
     }
     if !resp.is_ok() {
         return .Err("torrent URL returned HTTP ${resp.status}")
@@ -2431,13 +2691,25 @@ priv fn handle_torrent_set(
     let tracker_rem_ids = get_i64_list(args, "trackerRemove")
     let tracker_rem_strs = get_str_list(args, "trackerRemove")
 
-    let dl_limit_opt = get_u64(args, "downloadLimit")
+    let dl_limit_opt: Option<u64> = if get_u64(args, "downloadLimit") is .Some(v) {
+        .Some(std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS))
+    } else {
+        .None
+    }
     let dl_limited_opt = get_bool(args, "downloadLimited")
-    let up_limit_opt = get_u64(args, "uploadLimit")
+    let up_limit_opt: Option<u64> = if get_u64(args, "uploadLimit") is .Some(v) {
+        .Some(std.num.min(v, bitblood.config.MAX_SPEED_LIMIT_KBPS))
+    } else {
+        .None
+    }
     let up_limited_opt = get_bool(args, "uploadLimited")
     let ratio_limit_opt = get_f64(args, "seedRatioLimit")
     let ratio_mode_opt = get_i64(args, "seedRatioMode")
-    let idle_limit_opt = get_u64(args, "seedIdleLimit")
+    let idle_limit_opt: Option<u64> = if get_u64(args, "seedIdleLimit") is .Some(v) {
+        .Some(std.num.min(v, bitblood.config.MAX_SEED_IDLE_LIMIT_MIN))
+    } else {
+        .None
+    }
     let idle_mode_opt = get_i64(args, "seedIdleMode")
     let honors_opt = get_bool(args, "honorsSessionLimits")
     let seq_dl_opt: Option<bool> = if get_bool(args, "sequential-download") is .Some(v) {
@@ -2452,11 +2724,26 @@ priv fn handle_torrent_set(
     } else {
         get_bool(args, "firstLastPriority")
     }
-    let files_wanted_opt = get_u64_list(args, "files-wanted")
-    let files_unwanted_opt = get_u64_list(args, "files-unwanted")
-    let prio_high_opt = get_u64_list(args, "priority-high")
-    let prio_normal_opt = get_u64_list(args, "priority-normal")
-    let prio_low_opt = get_u64_list(args, "priority-low")
+    let files_wanted_opt = match parse_u64_list_strict(args, "files-wanted") {
+        .Ok(v) => v,
+        .Err(msg) => return rpc_error_json(msg, tag_opt),
+    }
+    let files_unwanted_opt = match parse_u64_list_strict(args, "files-unwanted") {
+        .Ok(v) => v,
+        .Err(msg) => return rpc_error_json(msg, tag_opt),
+    }
+    let prio_high_opt = match parse_u64_list_strict(args, "priority-high") {
+        .Ok(v) => v,
+        .Err(msg) => return rpc_error_json(msg, tag_opt),
+    }
+    let prio_normal_opt = match parse_u64_list_strict(args, "priority-normal") {
+        .Ok(v) => v,
+        .Err(msg) => return rpc_error_json(msg, tag_opt),
+    }
+    let prio_low_opt = match parse_u64_list_strict(args, "priority-low") {
+        .Ok(v) => v,
+        .Err(msg) => return rpc_error_json(msg, tag_opt),
+    }
 
     let has_sidecar_updates = dl_limit_opt.is_some()
         || dl_limited_opt.is_some()
@@ -2564,18 +2851,24 @@ priv fn handle_torrent_set(
             let _ = eng.enforce_download_queue()
             eng.persist_all()
         }
+        if matched_ids.len() > 0 {
+            eng.coord_wake_seq += 1
+        }
         (eng.config.config_dir.clone(), move hashes)
     }
 
-    if has_sidecar_updates && !cfg_dir.is_empty() && matched_hashes.len() > 0 {
-        let all_prefs = load_prefs_map(cfg_dir)
+    if has_sidecar_updates && matched_hashes.len() > 0 {
+        let all_prefs = if !cfg_dir.is_empty() { load_prefs_map(cfg_dir) } else { [] }
         for hi in 0..matched_hashes.len() {
             let h = matched_hashes[hi]
-            let idx_opt = find_pref_entry(all_prefs, h)
-            let p = if idx_opt is .Some(idx) {
-                duplicate_torrent_prefs(all_prefs[idx].1)
-            } else {
-                TorrentRpcPrefs {}
+            let p: TorrentRpcPrefs = std.sync.Shared.with_mutex(engine) { eng =>
+                if eng.torrent_prefs_cache.get_view(h) is .Some(cp) {
+                    cp.to_owned()
+                } else if find_pref_entry(all_prefs, h) is .Some(idx) {
+                    all_prefs[idx].1
+                } else {
+                    TorrentRpcPrefs {}
+                }
             }
             if dl_limit_opt is .Some(v) { p.download_limit = v }
             if dl_limited_opt is .Some(v) { p.download_limited = v }
@@ -2583,20 +2876,26 @@ priv fn handle_torrent_set(
             if up_limited_opt is .Some(v) { p.upload_limited = v }
             if honors_opt is .Some(v) { p.honors_session_limits = v }
 
-            if idx_opt is .Some(idx) {
-                all_prefs[idx] = (h.clone(), duplicate_torrent_prefs(p))
-            } else {
-                all_prefs.push((h.clone(), duplicate_torrent_prefs(p)))
+            if !cfg_dir.is_empty() {
+                if find_pref_entry(all_prefs, h) is .Some(idx) {
+                    all_prefs[idx] = (h.clone(), p)
+                } else {
+                    all_prefs.push((h.clone(), p))
+                }
             }
             std.sync.Shared.with_mutex(engine) { mut eng =>
-                eng.torrent_prefs_cache.insert(h.clone(), move p)
+                eng.torrent_prefs_cache.insert(h.clone(), p)
                 eng.torrent_prefs_loaded = true
                 if eng.find_by_hash(h) is .Some(idx) {
                     eng.mark_torrent_changed(idx)
                 }
             }
         }
-        save_prefs_map(cfg_dir, all_prefs)
+        if !cfg_dir.is_empty() {
+            if save_prefs_map(cfg_dir, all_prefs) is .Err(io_err) {
+                return rpc_error_json("failed to persist torrent preferences: ${io_err}", tag_opt)
+            }
+        }
     }
 
     wrap_rpc_ok("{}", tag_opt)
@@ -2627,6 +2926,7 @@ priv fn handle_queue_move(
         } else if method == "queue-move-bottom" {
             eng.queue_move_bottom(ids)
         }
+        eng.coord_wake_seq += 1
     }
     wrap_rpc_ok("{}", tag_opt)
 }
@@ -2643,12 +2943,14 @@ priv fn handle_torrent_set_location(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     args: std.json.Value,
     tag_opt: Option<i64>,
+    auth_ctx_opt: Option<AuthContext>,
 ) -> str needs { std.sys.Fs } {
     let .Some(loc_raw) = get_str(args, "location") else {
         return rpc_error_json("missing location argument", tag_opt)
     }
     let cfg = std.sync.Shared.with_mutex(engine) { eng => eng.config.clone() }
-    let allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let base_allowed: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+    let allowed = apply_user_allowed_root(base_allowed, auth_ctx_allowed_root(auth_ctx_opt))
     let .Some(confined_loc) = validate_confined_path(loc_raw, allowed) else {
         return rpc_error_json("location outside allowed directories", tag_opt)
     }
@@ -2716,10 +3018,12 @@ priv fn handle_torrent_set_location(
             for mi in 0..moved_ids.len() {
                 if eng.find_by_id(moved_ids[mi]) is .Some(idx) {
                     eng.torrents[idx].download_dir = confined_loc.clone()
+                    eng.torrents[idx].meta_gen += 1
                     eng.mark_torrent_changed(idx)
                     eng.persist_by_index(idx)
                 }
             }
+            eng.coord_wake_seq += 1
         }
     }
 
@@ -2828,10 +3132,9 @@ priv fn push_scrape_url_json(mut out: std.bytes.Bytes, announce: str) {
         let bs: [u8] = announce
         let plen = bs.len() - marker.len()
         out.push_byte('"')
-        let prefix_opt: Option<str> = try {
-            .Some(std.text.from_utf8_slice(bs[0..plen])?)
-        } catch {
-            _ => .None,
+        let prefix_opt: Option<str> = match try std.text.from_utf8_slice(bs[0..plen]) {
+            .Ok(s) => .Some(s),
+            .Err(std.Malformed { .. }) => .None,
         }
         if prefix_opt is .Some(prefix) {
             push_json_escaped_inner(mut out, prefix)
@@ -2880,7 +3183,7 @@ priv fn encode_torrent_direct(
     if (mask & TG_STATUS) != 0 { push_field_i64(mut out, mut first, "status", t.status) }
     if (mask & TG_DL_DIR) != 0 { push_field_str(mut out, mut first, "downloadDir", t.download_dir) }
     if (mask & TG_TOTAL_SIZE) != 0 { push_field_u64(mut out, mut first, "totalSize", total_size) }
-    if (mask & TG_SIZE_WHEN_DONE) != 0 { push_field_u64(mut out, mut first, "sizeWhenDone", total_size) }
+    if (mask & TG_SIZE_WHEN_DONE) != 0 { push_field_u64(mut out, mut first, "sizeWhenDone", wanted_total) }
     if (mask & TG_LEFT) != 0 { push_field_u64(mut out, mut first, "leftUntilDone", left) }
     if (mask & TG_HAVE_VALID) != 0 { push_field_u64(mut out, mut first, "haveValid", verified) }
     if (mask & TG_HAVE_UNCHECKED) != 0 { push_field_u64(mut out, mut first, "haveUnchecked", 0) }
@@ -3645,10 +3948,9 @@ priv fn derive_scrape_url(announce: str) -> str {
     let marker = "/announce"
     if announce.ends_with(marker) {
         let bs = std.bytes.of_str(announce)
-        let prefix_opt: Option<str> = try {
-            .Some(std.text.from_utf8_slice(bs[0..(bs.len() - marker.len())])?)
-        } catch {
-            _ => .None,
+        let prefix_opt: Option<str> = match try std.text.from_utf8_slice(bs[0..(bs.len() - marker.len())]) {
+            .Ok(s) => .Some(s),
+            .Err(std.Malformed { .. }) => .None,
         }
         if prefix_opt is .Some(prefix) {
             return "${prefix}/scrape"
@@ -3732,15 +4034,15 @@ priv fn load_prefs_root(config_dir: str) -> Option<std.json.Value> needs { std.s
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
     }
     let .Some(raw) = raw_opt else {
         return .None
     }
-    try {
-        .Some(std.json.decode<std.json.Value>(raw)?)
-    } catch {
-        _ => .None,
+    match try std.json.decode<std.json.Value>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(std.json.Bad { .. }) => .None,
     }
 }
 
@@ -3813,7 +4115,7 @@ priv fn find_pref_entry(entries: Vec<(str, TorrentRpcPrefs)>, hash: str) -> Opti
     .None
 }
 
-priv fn save_prefs_map(config_dir: str, entries: Vec<(str, TorrentRpcPrefs)>) needs { std.sys.Fs } {
+priv fn save_prefs_map(config_dir: str, entries: Vec<(str, TorrentRpcPrefs)>) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"items\":[")
     for i in 0..entries.len() {
@@ -3832,8 +4134,9 @@ priv fn save_prefs_map(config_dir: str, entries: Vec<(str, TorrentRpcPrefs)>) ne
     try {
         std.sys.Fs.make_dir_all(config_dir)?
         std.sys.Fs.write_atomic(prefs_path(config_dir), out.view_of())?
+        .Ok(())
     } catch {
-        _ => (),
+        err => .Err(err),
     }
 }
 
@@ -3862,18 +4165,29 @@ priv fn resolve_canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
     let direct: Option<str> = try {
         .Some(std.sys.Fs.resolve(path)?)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } => .None,
     }
     if direct is .Some(r) {
         return .Some(r)
     }
 
-    // Path has one or more non-existent trailing segments: walk up until an existing ancestor resolves.
+    // Path has one or more non-existent trailing segments (or is a dangling symlink):
+    // walk up checking `read_link` at EVERY step so a dangling symlink can NEVER bypass confinement!
     let cur = strip_trailing_slash(path)
     let tail_segs: Vec<str> = []
     for _ in 0..128 {
         if cur == "/" || cur.is_empty() {
             break
+        }
+        // Reject dangling symlinks at any step along the unresolved suffix.
+        let is_symlink = try {
+            let _ = std.sys.Fs.read_link(cur)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_symlink {
+            return .None
         }
         let leaf = last_path_segment(cur)
         let parent_opt: Option<str> = try {
@@ -3893,7 +4207,7 @@ priv fn resolve_canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
         let resolved_parent: Option<str> = try {
             .Some(std.sys.Fs.resolve(parent)?)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         if resolved_parent is .Some(rp) {
             let acc = rp
@@ -3918,7 +4232,10 @@ priv fn find_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
         if cur.is_empty() {
             return .None
         }
-        let ok = try { std.sys.Fs.exists(cur)? } catch { _ => false }
+        let ok = match try std.sys.Fs.exists(cur) {
+            .Ok(b) => b,
+            .Err(std.sys.IoError { .. }) => false,
+        }
         if ok {
             return .Some(cur)
         }
@@ -3985,15 +4302,68 @@ priv fn strip_file_scheme(s: str) -> str {
 
 // --- Host / IP matching helpers ---
 
-priv fn extract_host_name(raw: str) -> str {
+priv fn is_valid_host_port(port_str: str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5 {
+        return false
+    }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let p_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(port_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+    match p_opt {
+        .Some(p) => p >= 1 && p <= 65535,
+        .None => false,
+    }
+}
+
+pub fn extract_host_name(raw: str) -> str {
     let s = std.text.trim(raw)
     if s.is_empty() {
         return ""
     }
-    if s.starts_with("[") {
-        if find_byte(s, ']') is .Some(end_idx) {
-            return std.text.ascii_lower_str(slice_str(s, 1, end_idx))
+    // Reject whitespace, control chars, userinfo `@`, slashes, query/fragment delimiters.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '@' || b == '/' || b == '\\' || b == '?' || b == '#' {
+            return ""
         }
+    }
+    if s.starts_with("[") {
+        let .Some(end_idx) = find_byte(s, ']') else {
+            return ""
+        }
+        if end_idx <= 1 {
+            return ""
+        }
+        // Reject extra brackets inside IPv6 literal.
+        for i in 1..end_idx {
+            let b = s.byte(i)
+            if b == '[' || b == ']' {
+                return ""
+            }
+        }
+        // After `]`, allow ONLY end-of-string or exact `:<1..5 digits in 1..=65535>`.
+        if end_idx + 1 < s.len() {
+            if s.byte(end_idx + 1) != ':' {
+                return ""
+            }
+            let port_part = slice_str(s, end_idx + 2, s.len())
+            if !is_valid_host_port(port_part) {
+                return ""
+            }
+        }
+        return std.text.ascii_lower_str(slice_str(s, 1, end_idx))
+    }
+    // Reject stray brackets in non-bracketed host.
+    if find_byte(s, '[').is_some() || find_byte(s, ']').is_some() {
         return ""
     }
     let colon_count: u64 = 0
@@ -4004,12 +4374,26 @@ priv fn extract_host_name(raw: str) -> str {
             colon_count += 1
         }
     }
-    let host_part = if colon_count == 1 {
-        slice_str(s, 0, first_colon)
-    } else {
-        s
+    if colon_count == 1 {
+        let host_part = slice_str(s, 0, first_colon)
+        let port_part = slice_str(s, first_colon + 1, s.len())
+        if host_part.is_empty() || !is_valid_host_port(port_part) {
+            return ""
+        }
+        return std.text.ascii_lower_str(host_part)
     }
-    std.text.ascii_lower_str(host_part)
+    if colon_count > 1 {
+        // Unbracketed IPv6 literal (e.g. `::1` in whitelist config); allow only hex digits and `:`.
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            let ok = b == ':' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !ok {
+                return ""
+            }
+        }
+        return std.text.ascii_lower_str(s)
+    }
+    std.text.ascii_lower_str(s)
 }
 
 priv fn split_list_entries(raw: str) -> Vec<str> {
@@ -4062,7 +4446,12 @@ priv fn ip_matches_cidr(ip_str: str, cidr: str) -> bool {
     }
     let net_str = slice_str(cidr, 0, slash)
     let prefix_str = slice_str(cidr, slash + 1, cidr.len())
-    let prefix_opt: Option<u64> = try { .Some(std.num.parse_u64(prefix_str)?) } catch { _ => .None }
+    let prefix_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(prefix_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
     let .Some(prefix) = prefix_opt else {
         return false
     }
@@ -4119,10 +4508,9 @@ priv fn slice_str(s: str, start: u64, end: u64) -> str {
         return ""
     }
     let bs = std.bytes.of_str(s)
-    try {
-        std.text.from_utf8_slice(bs[start..end])?
-    } catch {
-        _ => "",
+    match try std.text.from_utf8_slice(bs[start..end]) {
+        .Ok(out) => out,
+        .Err(std.Malformed { .. }) => "",
     }
 }
 
@@ -4205,22 +4593,24 @@ priv fn get_i64_list(v: std.json.Value, key: str) -> Option<Vec<i64>> {
     if saw_int || x.len() == 0 { .Some(move out) } else { .None }
 }
 
-priv fn get_u64_list(v: std.json.Value, key: str) -> Option<Vec<u64>> {
+priv fn parse_u64_list_strict(v: std.json.Value, key: str) -> Result<Option<Vec<u64>>, str> {
     let .Some(x) = v.get_view(key) else {
-        return .None
+        return .Ok(.None)
     }
     if !x.is_array() {
-        return .None
+        return .Err("invalid ${key}: expected array of non-negative file indices")
     }
     let out: Vec<u64> = []
     for i in 0..x.len() {
-        if x.at_view(i) is .Some(item) {
-            if item.as_u64() is .Some(n) {
-                out.push(n)
-            }
+        let .Some(item) = x.at_view(i) else {
+            return .Err("invalid ${key}: unreadable array element")
         }
+        let .Some(n) = item.as_u64() else {
+            return .Err("invalid ${key}: all file indices must be non-negative integers")
+        }
+        out.push(n)
     }
-    .Some(move out)
+    .Ok(.Some(move out))
 }
 
 priv fn decode_static_rel_path(raw: str) -> Option<str> {
@@ -4252,10 +4642,9 @@ priv fn decode_static_rel_path(raw: str) -> Option<str> {
             i += 1
         }
     }
-    let decoded_opt: Option<str> = try {
-        .Some(std.text.from_utf8_slice(out.view_of())?)
-    } catch {
-        _ => .None,
+    let decoded_opt: Option<str> = match try std.text.from_utf8_slice(out.view_of()) {
+        .Ok(s) => .Some(s),
+        .Err(std.Malformed { .. }) => .None,
     }
     let .Some(decoded) = decoded_opt else {
         return .None
@@ -4288,10 +4677,9 @@ priv fn decode_static_rel_path(raw: str) -> Option<str> {
 }
 
 priv fn is_escaping_symlink(candidate: str, root_res: str) -> bool needs { std.sys.Fs } {
-    let target_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_link(candidate)?)
-    } catch {
-        _ => .None,
+    let target_opt: Option<str> = match try std.sys.Fs.read_link(candidate) {
+        .Ok(t) => .Some(t),
+        .Err(std.sys.IoError { .. }) => .None,
     }
     let .Some(target) = target_opt else {
         return false
@@ -4361,20 +4749,24 @@ priv fn json_bool_str(b: bool) -> str {
 // ============================================================================
 
 priv fn rest_json_ok(body: str) -> http.Response {
-    http.Response.text(200u16, body.clone())
-        .with_header("Content-Type", "application/json; charset=utf-8")
+    with_security_headers(
+        http.Response.text(200u16, body.clone())
+            .with_header("Content-Type", "application/json; charset=utf-8"),
+    )
 }
 
 priv fn rest_json_err(status: u16, msg: str) -> http.Response {
-    http.Response.text(status, "{\"error\":${json_quote(msg)}}")
-        .with_header("Content-Type", "application/json; charset=utf-8")
+    with_security_headers(
+        http.Response.text(status, "{\"error\":${json_quote(msg)}}")
+            .with_header("Content-Type", "application/json; charset=utf-8"),
+    )
 }
 
 priv fn get_query_param(req: http.Request, key: str) -> Option<str> {
     let q_str = try {
         std.text.from_utf8_slice(req.query())?
     } catch {
-        _ => return .None,
+        std.Malformed { .. } => return .None,
     }
     if q_str.is_empty() {
         return .None
@@ -4396,19 +4788,37 @@ priv fn handle_stream_route(
     if !cfg.streaming_enabled {
         return rest_json_err(404u16, "streaming is disabled")
     }
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
-    if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.Read) is .Some(err_resp) {
         return err_resp
     }
     let id_str = req.param(0) ?? ""
     let fi_str = req.param(1) ?? ""
-    let tid_opt: Option<i64> = try { .Some(std.num.parse_i64(id_str)?) } catch { _ => .None }
-    let fidx_opt: Option<u64> = try { .Some(std.num.parse_u64(fi_str)?) } catch { _ => .None }
+    let tid_opt: Option<i64> = try { .Some(std.num.parse_i64(id_str)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+    let fidx_opt: Option<u64> = try { .Some(std.num.parse_u64(fi_str)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
     let (.Some(tid), .Some(fidx)) = (tid_opt, fidx_opt) else {
         return rest_json_err(400u16, "invalid torrent id or file index")
+    }
+    // Enforce per-user `allowed_root` confinement on `/stream/{id}/{fileIndex}`.
+    let user_root = auth_ctx_allowed_root(auth_ctx_opt)
+    if !user_root.is_empty() {
+        let dl_dir_opt: Option<str> = std.sync.Shared.with_mutex(engine) { eng =>
+            if eng.find_by_id(tid) is .Some(idx) {
+                .Some(eng.torrents[idx].download_dir.clone())
+            } else {
+                .None
+            }
+        }
+        if dl_dir_opt is .Some(tdir) {
+            let base_roots: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+            let allowed = apply_user_allowed_root(base_roots, user_root)
+            if validate_confined_path(tdir, allowed).is_none() {
+                return rest_json_err(403u16, "forbidden: torrent outside user allowed_root")
+            }
+        }
     }
     bitblood.stream.handle_stream_request(engine, tid, fidx, req)
 }
@@ -4419,26 +4829,26 @@ priv fn handle_api_torrent_create(
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
-    if check_role_action(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
         return err_resp
     }
-    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+    if check_rest_csrf_or_api_auth(req, expected_sid, auth_ctx_method_opt(auth_ctx_opt)) is .Some(err_resp) {
         return err_resp
     }
 
     let body_str = try {
         std.text.from_utf8_slice(req.body_bytes())?
     } catch {
-        _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+        std.Malformed { .. } => return rest_json_err(400u16, "invalid UTF-8 body"),
     }
     let root = try {
         std.json.decode<std.json.Value>(body_str)?
     } catch {
-        _ => return rest_json_err(400u16, "invalid JSON body"),
+        std.json.Bad { .. } => return rest_json_err(400u16, "invalid JSON body"),
     }
     if !root.is_object() {
         return rest_json_err(400u16, "request body must be a JSON object")
@@ -4450,11 +4860,12 @@ priv fn handle_api_torrent_create(
         return rest_json_err(400u16, "source_path and output_path are required")
     }
 
-    let allowed_roots: Vec<str> = [
+    let base_roots: Vec<str> = [
         cfg.download_dir.clone(),
         cfg.incomplete_dir.clone(),
         cfg.watch_dir.clone(),
     ]
+    let allowed_roots = apply_user_allowed_root(base_roots, auth_ctx_allowed_root(auth_ctx_opt))
     let .Some(confined_src) = validate_confined_path(src_raw, allowed_roots) else {
         return rest_json_err(403u16, "source_path outside allowed directories")
     }
@@ -4489,7 +4900,7 @@ priv fn handle_api_torrent_create(
         trackers: move trackers,
         web_seeds: move web_seeds,
         comment: comment,
-        created_by: "BitBlood/0.1.1",
+        created_by: "BitBlood/0.1.2",
         creation_date: .Some(bitblood.engine.now_unix_secs()),
         private: is_private,
         format: fmt,
@@ -4498,11 +4909,12 @@ priv fn handle_api_torrent_create(
     let create_res = try bitblood.creator.create_torrent_file(opts, confined_out)
     match create_res {
         .Ok(()) => {
-            let meta_opt: Option<bitblood_proto.metainfo.Metainfo> = try {
-                let raw = std.sys.Fs.read(confined_out)?
-                .Some(bitblood_proto.metainfo.parse_torrent(raw)?)
-            } catch {
-                _ => .None,
+            let meta_opt: Option<bitblood_proto.metainfo.Metainfo> = match try std.sys.Fs.read(confined_out) {
+                .Ok(raw) => match try bitblood_proto.metainfo.parse_torrent(raw) {
+                    .Ok(m) => .Some(m),
+                    .Err(_) => .None,
+                },
+                .Err(_) => .None,
             }
             if meta_opt is .Some(meta) {
                 let primary_hash = if meta.format == bitblood_proto.metainfo.TorrentFormat.V2 {
@@ -4523,11 +4935,11 @@ priv fn handle_api_search(
     cfg: bitblood.config.DaemonConfig,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, http.Client } {
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
-    if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.Read) is .Some(err_resp) {
         return err_resp
     }
     let query = std.text.trim(get_query_param(req, "q") ?? "")
@@ -4548,23 +4960,23 @@ priv fn handle_api_indexers(
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let method = req.method()
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
     if method == http.Method.Get {
-        if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+        if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.Read) is .Some(err_resp) {
             return err_resp
         }
         let idx_cfg = bitblood.search.load_indexers_config(cfg.config_dir)
-        return rest_json_ok(idx_cfg.to_json())
+        return rest_json_ok(idx_cfg.to_public_json())
     }
 
-    if check_role_action(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
         return err_resp
     }
     let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
-    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+    if check_rest_csrf_or_api_auth(req, expected_sid, auth_ctx_method_opt(auth_ctx_opt)) is .Some(err_resp) {
         return err_resp
     }
 
@@ -4573,21 +4985,20 @@ priv fn handle_api_indexers(
         let body_str = try {
             std.text.from_utf8_slice(req.body_bytes())?
         } catch {
-            _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+            std.Malformed { .. } => return rest_json_err(400u16, "invalid UTF-8 body"),
         }
         let root = try {
             std.json.decode<std.json.Value>(body_str)?
         } catch {
-            _ => return rest_json_err(400u16, "invalid JSON body"),
+            std.json.Bad { .. } => return rest_json_err(400u16, "invalid JSON body"),
         }
         if !root.is_object() {
             return rest_json_err(400u16, "request body must be a JSON object")
         }
         let item = bitblood.search.parse_indexer_value(root)
         let url_trim = std.text.trim(item.url)
-        let url_low = std.text.ascii_lower_str(url_trim)
-        if (!url_low.starts_with("http://") && !url_low.starts_with("https://")) || has_ctl_bytes(url_trim) {
-            return rest_json_err(400u16, "indexer url must be http:// or https://")
+        if validate_http_fetch_url(url_trim, cfg.allow_private_http) is .Err(reason) {
+            return rest_json_err(400u16, "invalid indexer url: ${reason}")
         }
         item.url = url_trim
         if std.text.trim(item.id).is_empty() {
@@ -4596,18 +5007,27 @@ priv fn handle_api_indexers(
         if std.text.trim(item.name).is_empty() {
             item.name = item.id.clone()
         }
+        // Preserve existing api_key on upsert when submitted empty (redacted UI field).
+        if std.text.trim(item.api_key).is_empty() {
+            for ei in 0..idx_cfg.indexers.len() {
+                if idx_cfg.indexers[ei].id == item.id {
+                    item.api_key = idx_cfg.indexers[ei].api_key.clone()
+                    break
+                }
+            }
+        }
         idx_cfg.upsert_indexer(item)
         let save_res = try bitblood.search.save_indexers_config(cfg.config_dir, idx_cfg)
         if save_res is .Err(err) {
             return rest_json_err(500u16, err.describe())
         }
-        return rest_json_ok(idx_cfg.to_json())
+        return rest_json_ok(idx_cfg.to_public_json())
     }
 
     if method == http.Method.Delete {
         let id = std.text.trim(get_query_param(req, "id") ?? "")
         if id.is_empty() && req.body_bytes().len() > 0 {
-            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { _ => .None }
+            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { std.Malformed { .. } => .None }
             if body_opt is .Some(bs) {
                 if (try std.json.decode<std.json.Value>(bs)).ok() is .Some(root) {
                     id = std.text.trim(get_str(root, "id") ?? "")
@@ -4622,7 +5042,7 @@ priv fn handle_api_indexers(
         if save_res is .Err(err) {
             return rest_json_err(500u16, err.describe())
         }
-        return rest_json_ok(idx_cfg.to_json())
+        return rest_json_ok(idx_cfg.to_public_json())
     }
 
     rest_json_err(405u16, "method not allowed")
@@ -4634,23 +5054,23 @@ priv fn handle_api_rss(
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let method = req.method()
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
     if method == http.Method.Get {
-        if check_role_action(role_opt, bitblood.auth.AuthAction.Read) is .Some(err_resp) {
+        if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.Read) is .Some(err_resp) {
             return err_resp
         }
         let rss_cfg = bitblood.rss.load_rss_config(cfg.config_dir)
         return rest_json_ok(rss_cfg.to_json())
     }
 
-    if check_role_action(role_opt, bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.AdminConfig) is .Some(err_resp) {
         return err_resp
     }
     let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
-    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+    if check_rest_csrf_or_api_auth(req, expected_sid, auth_ctx_method_opt(auth_ctx_opt)) is .Some(err_resp) {
         return err_resp
     }
 
@@ -4659,12 +5079,12 @@ priv fn handle_api_rss(
         let body_str = try {
             std.text.from_utf8_slice(req.body_bytes())?
         } catch {
-            _ => return rest_json_err(400u16, "invalid UTF-8 body"),
+            std.Malformed { .. } => return rest_json_err(400u16, "invalid UTF-8 body"),
         }
         let root = try {
             std.json.decode<std.json.Value>(body_str)?
         } catch {
-            _ => return rest_json_err(400u16, "invalid JSON body"),
+            std.json.Bad { .. } => return rest_json_err(400u16, "invalid JSON body"),
         }
         if !root.is_object() {
             return rest_json_err(400u16, "request body must be a JSON object")
@@ -4683,7 +5103,8 @@ priv fn handle_api_rss(
             }
             let dl_trim = std.text.trim(rule.download_dir)
             if !dl_trim.is_empty() {
-                let allowed_dl: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+                let base_dl: Vec<str> = [cfg.download_dir.clone(), cfg.incomplete_dir.clone()]
+                let allowed_dl = apply_user_allowed_root(base_dl, auth_ctx_allowed_root(auth_ctx_opt))
                 let .Some(confined) = validate_confined_path(dl_trim, allowed_dl) else {
                     return rest_json_err(403u16, "RSS rule download_dir outside allowed directories")
                 }
@@ -4694,9 +5115,8 @@ priv fn handle_api_rss(
             let feed_val = if root.get_view("feed") is .Some(fv) { fv.to_owned() } else { root }
             let feed = bitblood.rss.parse_rss_feed_value(feed_val)
             let url_trim = std.text.trim(feed.url)
-            let url_low = std.text.ascii_lower_str(url_trim)
-            if (!url_low.starts_with("http://") && !url_low.starts_with("https://")) || has_ctl_bytes(url_trim) {
-                return rest_json_err(400u16, "RSS feed url must be http:// or https://")
+            if validate_http_fetch_url(url_trim, cfg.allow_private_http) is .Err(reason) {
+                return rest_json_err(400u16, "invalid RSS feed url: ${reason}")
             }
             feed.url = url_trim
             if std.text.trim(feed.id).is_empty() {
@@ -4719,7 +5139,7 @@ priv fn handle_api_rss(
         let kind = std.text.ascii_lower_str(std.text.trim(get_query_param(req, "kind") ?? "feed"))
         let id = std.text.trim(get_query_param(req, "id") ?? "")
         if id.is_empty() && req.body_bytes().len() > 0 {
-            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { _ => .None }
+            let body_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.body_bytes())?) } catch { std.Malformed { .. } => .None }
             if body_opt is .Some(bs) {
                 if (try std.json.decode<std.json.Value>(bs)).ok() is .Some(root) {
                     if get_str(root, "kind") is .Some(k) {
@@ -4752,15 +5172,15 @@ priv fn handle_api_rss_poll(
     cfg: bitblood.config.DaemonConfig,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
-    let role_opt = match check_request_security_with_role(cfg, req, extract_client_ip(req)) {
-        .Ok(r) => r,
+    let auth_ctx_opt = match check_request_security_ctx(cfg, req, extract_client_ip(req)) {
+        .Ok(ctx) => ctx,
         .Err(err_resp) => return err_resp,
     }
-    if check_role_action(role_opt, bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
+    if check_role_action(auth_ctx_role_opt(auth_ctx_opt), bitblood.auth.AuthAction.WriteTorrents) is .Some(err_resp) {
         return err_resp
     }
     let expected_sid = std.sync.Shared.with_mutex(engine) { eng => eng.session_id.clone() }
-    if check_rest_csrf_or_api_auth(req, expected_sid) is .Some(err_resp) {
+    if check_rest_csrf_or_api_auth(req, expected_sid, auth_ctx_method_opt(auth_ctx_opt)) is .Some(err_resp) {
         return err_resp
     }
 
@@ -4775,17 +5195,21 @@ priv fn handle_api_rss_poll(
         }
     }
     let now_s = bitblood.engine.now_unix_secs()
-    let matches = bitblood.rss.poll_due_feeds(
+    let matches = bitblood.rss.poll_due_feeds_deferred(
         mut rss_cfg,
-        mut rss_seen,
+        rss_seen,
         now_s,
         bitblood.rss.DEFAULT_RSS_TIMEOUT_MS,
     )
     let match_count = matches.len()
-    let added = bitblood.daemon.process_rss_matches(engine, matches)
-    try { bitblood.rss.save_rss_config(cfg.config_dir, rss_cfg)? } catch { _ => () }
-    if match_count > 0 {
-        try { bitblood.rss.save_rss_seen(cfg.config_dir, rss_seen)? } catch { _ => () }
+    let (added, marked_seen) = bitblood.daemon.process_rss_matches_with_seen(engine, matches, mut rss_seen)
+    if (try bitblood.rss.save_rss_config(cfg.config_dir, rss_cfg)) is .Err(err) {
+        return rest_json_err(500u16, err.describe())
+    }
+    if marked_seen > 0 {
+        if (try bitblood.rss.save_rss_seen(cfg.config_dir, rss_seen)) is .Err(err) {
+            return rest_json_err(500u16, err.describe())
+        }
     }
     rest_json_ok("{\"feeds_polled\":${enabled_count},\"matches\":${match_count},\"added\":${added}}")
 }

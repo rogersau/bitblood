@@ -912,7 +912,7 @@ test "seed-ratio and seed-idle auto-stop enforcement" {
             seed_ratio_limit_x100: 150, // 1.50x global ratio = 49152 bytes on 32768 byte torrent
         }
         let eng = bitblood.engine.EngineState.new(cfg, "")
-        let s1 = eng.add_torrent_bytes(
+        let _s1 = eng.add_torrent_bytes(
             bitblood_proto.metainfo.build_single_file_torrent("s1.bin", p1, 16384, .Some("http://tr.example/announce")),
             .None, false, [],
         )?
@@ -1556,5 +1556,288 @@ test "post-verify transition to Seeding bumps coord_wake_seq and resets announce
         assert st2 == bitblood.engine.STATUS_SEED
         assert next2 == 0
         assert ev2_completed
+    }
+}
+
+test "BEP 52 V2 piece_layers and url_list survive SQLite persist and EngineState.load_from_db reload (C4)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_c4_v2_db_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let src_file = tmp.join("v2_payload.bin")?
+        let payload: Vec<u8> = Vec.with_capacity(49152)
+        for i in 0..49152 {
+            payload.push(((i * 13 + 7) & 0xFF).to_u8())
+        }
+        std.sys.Fs.write(src_file, payload)?
+
+        let opts = bitblood.creator.CreateTorrentOptions {
+            source_path: src_file,
+            piece_length: 16384,
+            trackers: ["http://127.0.0.1:6969/announce"],
+            web_seeds: ["https://cdn.example.org/v2_payload.bin"],
+            format: bitblood_proto.metainfo.TorrentFormat.V2,
+        }
+        let raw_v2 = bitblood.creator.create_torrent_bytes(opts)?
+        let parsed_orig = bitblood_proto.metainfo.parse_torrent(raw_v2)?
+        assert parsed_orig.format == bitblood_proto.metainfo.TorrentFormat.V2
+        assert parsed_orig.piece_layers.len() > 0
+        assert parsed_orig.url_list == ["https://cdn.example.org/v2_payload.bin"]
+
+        let db_path = tmp.join("v2.db")?
+        let done_dir = tmp.join("done")?
+        let inc_dir = tmp.join("inc")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir,
+            incomplete_dir: inc_dir,
+            incomplete_dir_enabled: true,
+            watch_dir_enabled: false,
+        }
+
+        {
+            let eng1 = bitblood.engine.EngineState.new(cfg.clone(), db_path.clone())
+            let added = eng1.add_torrent_bytes(raw_v2, .None, false, [])?
+            assert !added.duplicate
+            eng1.persist_all()
+        }
+
+        // Reload in fresh EngineState and verify piece_layers, url_list, and V2 SHA-256 verification!
+        let eng2 = bitblood.engine.EngineState.new(cfg, db_path)
+        eng2.load_from_db()
+        assert eng2.torrents.len() == 1
+        let .Some(reloaded_meta) = eng2.torrents[0].meta else {
+            assert false
+            return
+        }
+        assert reloaded_meta.format == bitblood_proto.metainfo.TorrentFormat.V2
+        assert reloaded_meta.piece_layers.len() == parsed_orig.piece_layers.len()
+        assert reloaded_meta.piece_layers == parsed_orig.piece_layers
+        assert reloaded_meta.url_list == ["https://cdn.example.org/v2_payload.bin"]
+        assert bitblood.storage.verify_piece_bytes(reloaded_meta, 0, payload[0..16384])
+        assert bitblood.storage.verify_piece_bytes(reloaded_meta, 1, payload[16384..32768])
+        let bad_piece = Vec.filled(16384, 0xFFu8)
+        assert !bitblood.storage.verify_piece_bytes(reloaded_meta, 0, bad_piece)
+    }
+}
+
+test "engine overflow clamping (H11), scan_u64_at, verify_queue skip-removed (H4), meta_gen, and fail-closed rpc_bind (H8)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_h4_h11_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. scan_u64_at overflow safety.
+        let p0: u64 = 0
+        assert bitblood.engine.scan_u64_at(std.bytes.of_str("12345,"), mut p0) == .Some(12345u64)
+        assert p0 == 5
+        let p1: u64 = 0
+        assert bitblood.engine.scan_u64_at(std.bytes.of_str("18446744073709551615"), mut p1) == .Some(std.u64.MAX)
+        assert p1 == 20
+        let p2: u64 = 0
+        assert bitblood.engine.scan_u64_at(std.bytes.of_str("18446744073709551616"), mut p2).is_none()
+        let p3: u64 = 0
+        assert bitblood.engine.scan_u64_at(std.bytes.of_str("999999999999999999999999"), mut p3).is_none()
+
+        // 2. BEP 9 metadata piece reply overflow safety (X-C3): 2^50 * 16384 = 2^64 would trap without check!
+        let big_piece: u64 = 1125899906842624u64
+        let rej = bitblood.peer.encode_metadata_piece_reply(big_piece, b"dummy-info")
+        let dec_rej = bitblood_proto.wire.decode_metadata_msg(rej)?
+        assert dec_rej == bitblood_proto.wire.MetadataMsg.Reject { piece: big_piece }
+        let _ = bitblood.peer.encode_metadata_piece_reply(std.u64.MAX, b"dummy-info")
+
+        // 3. Fail-closed RPC bind parser (H8): supports IPv4 & IPv6, rejects invalid strings.
+        assert bitblood.daemon.parse_rpc_bind_addr("127.0.0.1", 9091u16).is_some()
+        assert bitblood.daemon.parse_rpc_bind_addr("::1", 9091u16).is_some()
+        assert bitblood.daemon.parse_rpc_bind_addr("[::1]", 9091u16).is_some()
+        assert bitblood.daemon.parse_rpc_bind_addr("not-an-ip", 9091u16).is_none()
+        assert bitblood.daemon.parse_rpc_bind_addr("", 9091u16).is_none()
+
+        // 4. Engine speed-limit & idle-min overflow clamping (H11).
+        let done_dir = tmp.join("done")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir.clone(),
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+            rename_partial_files: false,
+            watch_dir_enabled: false,
+            speed_limit_down_enabled: true,
+            speed_limit_down_kbps: std.u64.MAX,
+            speed_limit_up_enabled: true,
+            speed_limit_up_kbps: std.u64.MAX,
+            seed_idle_limited: true,
+            seed_idle_limit: std.u64.MAX,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let now_ns = std.sys.Clock.now()
+        eng.sync_rate_limiters(now_ns)
+        assert eng.dl_limit_cached_bps == bitblood.engine.MAX_SPEED_LIMIT_KBPS * 1000
+        assert eng.ul_limit_cached_bps == bitblood.engine.MAX_SPEED_LIMIT_KBPS * 1000
+
+        // Add two torrents; verify put_piece_block_pooled returns InvalidBounds (NOT SpillToDisk) on bad offset!
+        let d1: Vec<u8> = Vec.filled(16384, 0x33u8)
+        let d2: Vec<u8> = Vec.filled(16384, 0x44u8)
+        std.sys.Fs.write(std.path.join(done_dir, "v1.bin"), d1)?
+        std.sys.Fs.write(std.path.join(done_dir, "v2.bin"), d2)?
+        let r1 = bitblood_proto.metainfo.build_single_file_torrent("v1.bin", d1, 16384, .None)
+        let r2 = bitblood_proto.metainfo.build_single_file_torrent("v2.bin", d2, 16384, .None)
+        let a1 = eng.add_torrent_bytes(r1, .None, false, [])?
+        let a2 = eng.add_torrent_bytes(r2, .None, false, [])?
+        let _ = eng.enforce_seed_limits(bitblood.engine.now_unix_ms()) // must NOT overflow on seed_idle_limit = MAX!
+
+        let bad_out = eng.torrents[0].put_piece_block_pooled(
+            mut eng.piece_buf_pool,
+            0u32,
+            16384u32,
+            12000u32,
+            Vec.filled(8000, 0x99u8),
+        )
+        assert bad_out == bitblood.engine.PutBlockOutcome.InvalidBounds
+        assert !eng.torrents[0].disk_spilled_pieces.contains(0u32)
+
+        // 5. verify_queue skipping removed/missing torrent IDs without stranding later entries (H4) + meta_gen bump!
+        eng.torrents[1].finalized = false
+        eng.torrents[1].status = bitblood.engine.STATUS_DOWNLOAD
+        let gen_before = eng.torrents[1].meta_gen
+        // Inject a bogus ghost torrent ID at the FRONT of verify_queue ahead of a1 & a2!
+        eng.verify_queue.push((999999, bitblood.engine.STATUS_DOWNLOAD))
+        eng.verify_torrents(.Some([a1.id, a2.id]))
+        eng.remove_torrents([a1.id], false)
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+        bitblood.engine.process_verify_queue_unlocked(shared)
+        let (a2_fin, a2_gen, q_rem) = std.sync.Shared.with_mutex(shared) { e =>
+            let idx = e.find_by_id(a2.id) ?? 0
+            (e.torrents[idx].finalized, e.torrents[idx].meta_gen, e.verify_queue.len())
+        }
+        assert a2_fin
+        assert a2_gen > gen_before
+        assert q_rem == 0
+    }
+}
+
+test "peer flush_piece_batch rejects oversized/misaligned Piece without overwriting verified piece on disk (C1)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_c1_peer_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let done_dir = tmp.join("done")?
+        let inc_dir = tmp.join("inc")?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let p0: Vec<u8> = Vec.filled(16384, 0x11u8)
+        let p1: Vec<u8> = Vec.filled(16384, 0x22u8)
+        let payload = std.bytes.Bytes.with_capacity(32768)
+        payload.push_bytes(p0)
+        payload.push_bytes(p1)
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("victim.bin", payload.view_of(), 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+
+        // Pre-write and verify piece 1 on disk in incomplete_dir so piece 1 is verified while piece 0 is missing.
+        bitblood.storage.write_block(meta, inc_dir, true, 1u32, 0u32, p1)?
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: done_dir,
+            incomplete_dir: inc_dir.clone(),
+            incomplete_dir_enabled: true,
+            rename_partial_files: true,
+            watch_dir_enabled: false,
+            dht_enabled: false,
+            encryption: "tolerated",
+            allow_private_http: true,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let added = eng.add_torrent_bytes(raw_t, .None, false, [])?
+        assert !eng.torrents[0].finalized
+        let ih = eng.torrents[0].info_hash
+
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let lsn = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lsn)
+        let port = std.sys.Net.local_port(lsn)?
+
+        scope {
+            // Malicious peer: completes handshake, sends HaveAll + Unchoke, then sends an OVERSIZED
+            // 24 KiB Piece frame for piece=0 offset=0 (trying to spill over into verified piece 1 on disk!)
+            // plus a misaligned Piece frame (offset=13), then closes cleanly.
+            let evil_srv = fork {
+                let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lsn)?) } catch { _ => .None }
+                if move conn_opt is .Some(conn) {
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.with_capacity(256)
+                    let read_ok = true
+                    while rx.len() < bitblood_proto.wire.HANDSHAKE_LEN {
+                        let ready = try { bitblood.tracker.wait_readable(conn, 2000)? } catch { _ => false }
+                        if !ready { read_ok = false; break }
+                        let n = try { std.sys.Net.recv_upto(conn, mut rx, 256)? } catch { _ => 0 }
+                        if n == 0 { read_ok = false; break }
+                    }
+                    if read_ok {
+                        let srv_hs = bitblood_proto.wire.Handshake.new(ih, [0xEEu8; 20], false)
+                        let _ = try std.sys.Net.send(conn, bitblood_proto.wire.encode_handshake(srv_hs))
+                        let _ = try std.sys.Net.send(conn, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Bitfield { bytes: [0xC0u8] }))
+                        let _ = try std.sys.Net.send(conn, bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Unchoke))
+                        // Oversized piece 0 (24576 bytes -> would overwrite 8 KiB of piece 1 if unvalidated!)
+                        let _ = try std.sys.Net.send(
+                            conn,
+                            bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Piece {
+                                piece: 0u32,
+                                offset: 0u32,
+                                data: Vec.filled(24576, 0xFEu8),
+                            }),
+                        )
+                        // Misaligned piece 0 (offset = 13)
+                        let _ = try std.sys.Net.send(
+                            conn,
+                            bitblood_proto.wire.encode_message(bitblood_proto.wire.Message.Piece {
+                                piece: 0u32,
+                                offset: 13u32,
+                                data: Vec.filled(16384, 0xFDu8),
+                            }),
+                        )
+                        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+                    }
+                }
+            }
+
+            let peer_task = fork {
+                let e_p = shared.share()
+                defer std.sync.Shared.release_mutex(move e_p)
+                let st_p = stop.share()
+                defer std.sync.Shared.release_atomic(move st_p)
+                bitblood.peer.run_outbound_peer(
+                    e_p,
+                    added.id,
+                    bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: port },
+                    st_p,
+                )
+            }
+
+            let _ = std.tasks.Task.join(move evil_srv)
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            let _ = std.tasks.Task.join(move peer_task)
+        }
+
+        // Verified piece 1 on disk MUST still match p1 byte-for-byte (ZERO corruption from oversized piece 0)!
+        let disk_p1 = bitblood.storage.read_block(meta, inc_dir, true, 1u32, 0u32, 16384u32)?
+        assert disk_p1 == p1
+        let (has0, has1) = std.sync.Shared.with_mutex(shared) { e =>
+            if e.torrents[0].picker is .Some(p) {
+                (p.have.has(0), p.have.has(1))
+            } else {
+                (false, false)
+            }
+        }
+        assert !has0
+        assert has1
     }
 }

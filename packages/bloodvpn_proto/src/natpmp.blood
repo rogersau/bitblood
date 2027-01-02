@@ -8,6 +8,7 @@ pub const OP_PUBLIC_ADDR: u8 = 0u8
 pub const OP_MAP_UDP: u8 = 1u8
 pub const OP_MAP_TCP: u8 = 2u8
 
+@derive(Copy)
 pub enum NatPmpProtoError {
     Truncated,
     BadVersion { got: u8 },
@@ -15,6 +16,7 @@ pub enum NatPmpProtoError {
     ResultError { code: u16 },
 }
 
+@derive(Copy)
 pub struct NatPmpMapping {
     pub is_tcp: bool,
     pub epoch_secs: u32,

@@ -140,14 +140,8 @@ test "Tracker interval, min_interval, warning_message, and failure_reason parsin
     assert fail_reason == .Some("torrent not registered")
 
     // Non-dict bencode must fail as BadResponse.
-    let non_dict_ok = try {
-        let _ = bitblood_proto.tracker.parse_http_announce_response(b"i42e")?
-        true
-    } catch {
-        bitblood_proto.tracker.TrackerError.BadResponse { .. } => false,
-        _ => true,
-    }
-    assert !non_dict_ok
+    assert (try bitblood_proto.tracker.parse_http_announce_response(b"i42e"))
+        is .Err(bitblood_proto.tracker.TrackerError.BadResponse { .. })
 
     // UDP short BEP 15 error packets (action == 3) on both connect (< 16B) and announce (< 20B).
     let udp_err = std.bytes.Bytes.new()
@@ -482,4 +476,108 @@ test "DHT random_id_in_bucket, stale bucket detection, and snapshot roundtrip" {
     assert dec_snap.nodes[1] == n_b42
     assert dec_snap.nodes6.len() == 1
     assert dec_snap.nodes6[0] == n6
+}
+
+test "M3 tracker & DHT peer caps, IPv6 UDP tracker URLs, and AddressFamilies reply codec" {
+    // 1. Tracker HTTP compact v4, compact v6, dict-list, and UDP announce cap peers at MAX_TRACKER_PEERS (512).
+    let raw_peers4 = std.bytes.Bytes.with_capacity(600 * 6)
+    let raw_peers6 = std.bytes.Bytes.with_capacity(600 * 18)
+    for i in 0..600 {
+        raw_peers4.push_byte(198u8)
+        raw_peers4.push_byte(51u8)
+        raw_peers4.push_byte(((i / 250) + 1).to_u8())
+        raw_peers4.push_byte(((i % 250) + 1).to_u8())
+        raw_peers4.push_u16_be((6881 + (i % 1000)).to_u16())
+
+        for j in 0..14 {
+            raw_peers6.push_byte(0u8)
+        }
+        raw_peers6.push_byte(((i / 250) + 1).to_u8())
+        raw_peers6.push_byte(((i % 250) + 1).to_u8())
+        raw_peers6.push_u16_be((6881 + (i % 1000)).to_u16())
+    }
+    let compact4 = raw_peers4.into_vec()
+    let compact6 = raw_peers6.into_vec()
+
+    let http_resp = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("interval"), value: bitblood_proto.bencode.Value.from_int(600) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers"), value: bitblood_proto.bencode.Value.from_bytes(compact4.clone()) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("peers6"), value: bitblood_proto.bencode.Value.from_bytes(move compact6) },
+    ]))
+    let parsed_http = bitblood_proto.tracker.parse_http_announce_response(http_resp)?
+    assert parsed_http.peers.len() == bitblood_proto.tracker.MAX_TRACKER_PEERS
+    assert parsed_http.peers6.len() == bitblood_proto.tracker.MAX_TRACKER_PEERS
+
+    let udp_reply = std.bytes.Bytes.new()
+    udp_reply.push_u32_be(1u32)
+    udp_reply.push_u32_be(0x7777u32)
+    udp_reply.push_u32_be(600u32)
+    udp_reply.push_u32_be(5u32)
+    udp_reply.push_u32_be(10u32)
+    udp_reply.push_bytes(compact4)
+    let parsed_udp = bitblood_proto.tracker.decode_udp_announce(udp_reply.into_vec(), 0x7777u32)?
+    assert parsed_udp.peers.len() == bitblood_proto.tracker.MAX_TRACKER_PEERS
+
+    // 2. UDP tracker URL parser supports bracketed IPv6 [host]:port and rejects invalid forms.
+    let (h6, p6) = bitblood_proto.tracker.parse_udp_tracker_url("udp://[2001:db8::1]:1337/announce")?
+    assert h6 == "2001:db8::1" && p6 == 1337u16
+    let (h6b, p6b) = bitblood_proto.tracker.parse_udp_tracker_url("UDP://[::1]:6969")?
+    assert h6b == "::1" && p6b == 6969u16
+    assert (try bitblood_proto.tracker.parse_udp_tracker_url("udp://2001:db8::1:1337/announce")) is .Err(.BadUrl { .. })
+    assert (try bitblood_proto.tracker.parse_udp_tracker_url("udp://[not-ipv6]:1337/announce")) is .Err(.BadUrl { .. })
+    assert (try bitblood_proto.tracker.parse_udp_tracker_url("udp://[::1]:0/announce")) is .Err(.BadUrl { .. })
+    assert (try bitblood_proto.tracker.parse_udp_tracker_url("udp://[::1]:70000/announce")) is .Err(.BadUrl { .. })
+
+    // 3. DHT decode_packet caps values at MAX_DHT_VALUES (64) and nodes at MAX_DHT_NODES (64).
+    let self_id: [u8; 20] = [0x42u8; 20]
+    let vals_list: Vec<bitblood_proto.bencode.Value> = Vec.with_capacity(100)
+    for i in 0..100 {
+        vals_list.push(bitblood_proto.bencode.Value.from_bytes(
+            bitblood_proto.wire.encode_compact_peers_v4([
+                bitblood_proto.wire.PeerAddr { ip: [10u8, 0u8, 0u8, (i + 1).to_u8()], port: (6881 + i).to_u16() },
+            ]),
+        ))
+    }
+    let big_nodes: Vec<bitblood_proto.dht.CompactNode> = Vec.with_capacity(100)
+    for i in 0..100 {
+        let nid: [u8; 20] = [0u8; 20]
+        nid[19] = (i + 1).to_u8()
+        big_nodes.push(bitblood_proto.dht.CompactNode {
+            id: nid,
+            addr: bitblood_proto.wire.PeerAddr { ip: [10u8, 1u8, 0u8, (i + 1).to_u8()], port: (6881 + i).to_u16() },
+        })
+    }
+    let big_r = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("id"), value: bitblood_proto.bencode.Value.from_bytes(self_id.to_vec()) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("nodes"), value: bitblood_proto.bencode.Value.from_bytes(bitblood_proto.dht.encode_compact_nodes(big_nodes)) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("values"), value: bitblood_proto.bencode.Value.from_list(move vals_list) },
+    ])
+    let big_pkt = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("r"), value: move big_r },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("t"), value: bitblood_proto.bencode.Value.from_bytes(b"zz".to_vec()) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("y"), value: bitblood_proto.bencode.Value.from_str("r") },
+    ]))
+    let dec_big = bitblood_proto.dht.decode_packet(big_pkt)?
+    if dec_big is bitblood_proto.dht.DhtPacket.Response { nodes, peers, .. } {
+        assert peers.len() == bitblood_proto.dht.MAX_DHT_VALUES
+        assert nodes.len() == bitblood_proto.dht.MAX_DHT_NODES
+    } else {
+        assert false
+    }
+
+    // 4. AddressFamilies typed reply encoder roundtrip.
+    let fam_pkt = bitblood_proto.dht.encode_nodes_reply_families(
+        b"f1",
+        self_id,
+        bitblood_proto.dht.AddressFamilies.V4Only,
+        [big_nodes[0]],
+        [],
+        .None,
+    )
+    let dec_fam = bitblood_proto.dht.decode_packet(fam_pkt)?
+    if dec_fam is bitblood_proto.dht.DhtPacket.Response { nodes, nodes6, .. } {
+        assert nodes.len() == 1 && nodes6.len() == 0
+    } else {
+        assert false
+    }
 }

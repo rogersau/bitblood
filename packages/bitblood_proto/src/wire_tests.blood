@@ -308,6 +308,211 @@ test "zero-copy frame decoder and direct encoders parity" {
     pos += c6
     assert pos == raw.len()
 
-    // Partial frame returns .None without error.
-    assert (bitblood_proto.wire.try_decode_frame_zc(raw[0..(raw.len() - 1)])?).is_none() || raw.len() > 0
+    // Partial frame (truncated final HaveAll frame) returns .None without error.
+    let tail_start = pos - c6
+    assert (bitblood_proto.wire.try_decode_frame_zc(raw[tail_start..(raw.len() - 1)])?).is_none()
+    // Also check truncated 3-byte prefix returns .None.
+    assert (bitblood_proto.wire.try_decode_frame_zc(raw[0..3])?).is_none()
+}
+
+test "C3 BEP 52 handshake bit, HashRequest/Hashes/HashReject wire messages, and Fast IDs in try_decode_frame" {
+    // 1. Handshake BEP 52 V2 bit (reserved[7] & 0x10).
+    let ih: [u8; 20] = [0x11u8; 20]
+    let pid: [u8; 20] = [0x22u8; 20]
+    let h0 = bitblood_proto.wire.Handshake.new(ih, pid, true)
+    assert !h0.supports_v2()
+    let h_v2 = h0.with_v2_support()
+    assert h_v2.supports_v2()
+    assert h_v2.supports_dht()
+    assert (h_v2.reserved[7] & bitblood_proto.wire.V2_EXTENSION_BIT) == 0x10u8
+    let dec_h = bitblood_proto.wire.decode_handshake(bitblood_proto.wire.encode_handshake(h_v2))?
+    assert dec_h.supports_v2()
+
+    // 2. BEP 52 wire message IDs 21 (HashRequest), 22 (Hashes), 23 (HashReject).
+    let root: [u8; 32] = [0xABu8; 32]
+    let h1: [u8; 32] = [0x11u8; 32]
+    let h2: [u8; 32] = [0x22u8; 32]
+    let h3: [u8; 32] = [0x33u8; 32]
+    let req_msg = bitblood_proto.wire.HashMessage.HashRequest {
+        pieces_root: root,
+        base_layer: 1u32,
+        index: 4u32,
+        length: 2u32,
+        proof_layers: 2u32,
+    }
+    let hashes_msg = bitblood_proto.wire.HashMessage.Hashes {
+        pieces_root: root,
+        base_layer: 1u32,
+        index: 4u32,
+        length: 2u32,
+        proof_layers: 2u32,
+        hashes: [h1, h2, h3],
+    }
+    let rej_msg = bitblood_proto.wire.HashMessage.HashReject {
+        pieces_root: root,
+        base_layer: 1u32,
+        index: 4u32,
+        length: 2u32,
+        proof_layers: 2u32,
+    }
+
+    let raw_req = bitblood_proto.wire.encode_hash_message(req_msg)
+    assert raw_req.len() == 4 + 1 + 48
+    let raw_hashes = bitblood_proto.wire.encode_hash_message(hashes_msg)
+    assert raw_hashes.len() == 4 + 1 + 48 + 3 * 32
+    let raw_rej = bitblood_proto.wire.encode_hash_message(rej_msg)
+    assert raw_rej.len() == 4 + 1 + 48
+
+    // Roundtrip through try_decode_frame, try_decode_frame_v2, and try_decode_zero_copy_frame.
+    assert bitblood_proto.wire.try_decode_frame(raw_req)? == .Some((bitblood_proto.wire.Message.Hash { msg: move req_msg }, raw_req.len()))
+    assert bitblood_proto.wire.try_decode_frame_v2(raw_hashes)? == .Some((bitblood_proto.wire.WireMessage.Hash { msg: move hashes_msg }, raw_hashes.len()))
+    assert bitblood_proto.wire.try_decode_frame_v2(raw_rej)? == .Some((bitblood_proto.wire.WireMessage.Hash { msg: move rej_msg }, raw_rej.len()))
+
+    let .Some((zc_req, c_req)) = bitblood_proto.wire.try_decode_zero_copy_frame(raw_req)? else { assert false }
+    assert c_req == raw_req.len()
+    assert zc_req == bitblood_proto.wire.ZeroCopyFrame.HashRequest {
+        root_start: 5,
+        base_layer: 1u32,
+        index: 4u32,
+        length: 2u32,
+        proof_layers: 2u32,
+    }
+    let .Some((zc_h, c_h)) = bitblood_proto.wire.try_decode_zero_copy_frame(raw_hashes)? else { assert false }
+    assert c_h == raw_hashes.len()
+    assert zc_h == bitblood_proto.wire.ZeroCopyFrame.Hashes {
+        root_start: 5,
+        base_layer: 1u32,
+        index: 4u32,
+        length: 2u32,
+        proof_layers: 2u32,
+        hashes_start: 53,
+        hashes_len: 96,
+    }
+    let .Some((zc_rej, _)) = bitblood_proto.wire.try_decode_zero_copy_frame(raw_rej)? else { assert false }
+    assert zc_rej is bitblood_proto.wire.ZeroCopyFrame.HashReject { .. }
+
+    // Reject invalid hash request params: non-power-of-two length (3), > 512 (1024), misaligned index (index=3, len=2).
+    let bad_len3 = bitblood_proto.wire.encode_hash_message(bitblood_proto.wire.HashMessage.HashRequest {
+        pieces_root: root,
+        base_layer: 0u32,
+        index: 0u32,
+        length: 3u32,
+        proof_layers: 0u32,
+    })
+    assert (try bitblood_proto.wire.try_decode_frame_v2(bad_len3)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+    assert (try bitblood_proto.wire.try_decode_zero_copy_frame(bad_len3)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_len1024 = bitblood_proto.wire.encode_hash_message(bitblood_proto.wire.HashMessage.HashRequest {
+        pieces_root: root,
+        base_layer: 0u32,
+        index: 0u32,
+        length: 1024u32,
+        proof_layers: 0u32,
+    })
+    assert (try bitblood_proto.wire.try_decode_frame_v2(bad_len1024)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_align = bitblood_proto.wire.encode_hash_message(bitblood_proto.wire.HashMessage.HashRequest {
+        pieces_root: root,
+        base_layer: 0u32,
+        index: 3u32,
+        length: 2u32,
+        proof_layers: 0u32,
+    })
+    assert (try bitblood_proto.wire.try_decode_frame_v2(bad_align)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    // 3. BEP 6 Fast IDs 13..=17 decoded by try_decode_frame too!
+    let fast_wire = bitblood_proto.wire.encode_fast_message(bitblood_proto.wire.FastMessage.AllowedFast { piece: 12u32 })
+    assert bitblood_proto.wire.try_decode_frame(fast_wire)?
+        == .Some((bitblood_proto.wire.Message.Fast { msg: bitblood_proto.wire.FastMessage.AllowedFast { piece: 12u32 } }, fast_wire.len()))
+}
+
+test "C3 + M2 V2 MetadataAssembler (SHA-256 + lazy alloc), ext handshake/metadata validation, overflow guard, and PEX caps" {
+    // 1. V2 MetadataAssembler verifies full SHA-256 and allocates pieces lazily.
+    let raw_info = Vec.filled(20000, 0x7Cu8)
+    let sha256_h = std.crypto.sha256(raw_info)
+    let asm_v2 = bitblood_proto.wire.MetadataAssembler.new_v2(sha256_h, raw_info.len())?
+    assert asm_v2.piece_count == 2
+    assert asm_v2.pieces[0].is_none() && asm_v2.pieces[1].is_none()
+    assert !asm_v2.put_piece(0, raw_info[0..16384])
+    assert asm_v2.pieces[0].is_some() && asm_v2.pieces[1].is_none()
+    assert asm_v2.put_piece(1, raw_info[16384..20000])
+    assert asm_v2.finish()? == raw_info
+
+    // Tampered V2 metadata fails MetadataHashMismatch.
+    let bad_asm_v2 = bitblood_proto.wire.MetadataAssembler.new_v2(sha256_h, raw_info.len())?
+    let mut_tail = raw_info[16384..20000].to_vec()
+    mut_tail[0] = mut_tail[0] ^ 0x01u8
+    let _ = bad_asm_v2.put_piece(0, raw_info[0..16384])
+    let _ = bad_asm_v2.put_piece(1, mut_tail)
+    assert (try bad_asm_v2.finish()) == .Err(bitblood_proto.wire.WireError.MetadataHashMismatch)
+
+    // Hybrid MetadataAssembler verifies BOTH SHA-1 and SHA-256.
+    let sha1_h = std.crypto.sha1(raw_info)
+    let asm_hyb = bitblood_proto.wire.MetadataAssembler.new_hybrid(sha1_h, sha256_h, raw_info.len())?
+    let _ = asm_hyb.put_piece(0, raw_info[0..16384])
+    let _ = asm_hyb.put_piece(1, raw_info[16384..20000])
+    assert asm_hyb.finish()? == raw_info
+
+    // 2. decode_ext_handshake rejects non-dict bencode.
+    assert (try bitblood_proto.wire.decode_ext_handshake(b"i42e")) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+    assert (try bitblood_proto.wire.decode_ext_handshake(b"l4:spame")) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    // 3. decode_metadata_msg rejects trailing bytes on Request/Reject and invalid Data piece/size.
+    let bad_req = std.bytes.Bytes.new()
+    bad_req.push_bytes(bitblood_proto.wire.encode_metadata_request(0))
+    bad_req.push_str("JUNK")
+    assert (try bitblood_proto.wire.decode_metadata_msg(bad_req.into_vec())) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_rej = std.bytes.Bytes.new()
+    bad_rej.push_bytes(bitblood_proto.wire.encode_metadata_reject(0))
+    bad_rej.push_str("X")
+    assert (try bitblood_proto.wire.decode_metadata_msg(bad_rej.into_vec())) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_data_oob = bitblood_proto.wire.encode_metadata_data(5, 1000, Vec.filled(1000, 0xAAu8))
+    assert (try bitblood_proto.wire.decode_metadata_msg(bad_data_oob)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_data_len = bitblood_proto.wire.encode_metadata_data(0, 1000, Vec.filled(500, 0xAAu8))
+    assert (try bitblood_proto.wire.decode_metadata_msg(bad_data_len)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    // 4. encode_piece_header_into guards u32 overflow without trapping.
+    let hdr_out = std.bytes.Bytes.new()
+    bitblood_proto.wire.encode_piece_header_into(0u32, 0u32, std.u32.MAX, mut hdr_out)
+    assert hdr_out.len() == 13
+
+    // 5. decode_pex_data rejects non-divisible compact lengths and caps peers at MAX_PEX_PEERS (50).
+    let bad_pex4 = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("added"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(7, 1u8)) },
+    ]))
+    assert (try bitblood_proto.wire.decode_pex_data(bad_pex4)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let bad_pex6 = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("added6"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(19, 1u8)) },
+    ]))
+    assert (try bitblood_proto.wire.decode_pex_data(bad_pex6)) == .Err(bitblood_proto.wire.WireError.InvalidPayload)
+
+    let many_peers: Vec<bitblood_proto.wire.PeerAddr> = Vec.with_capacity(80)
+    for i in 0..80 {
+        many_peers.push(bitblood_proto.wire.PeerAddr { ip: [198u8, 51u8, 100u8, (i + 1).to_u8()], port: (6881 + i).to_u16() })
+    }
+    let big_pex = bitblood_proto.wire.encode_pex_data(bitblood_proto.wire.PexData {
+        added: many_peers.clone(),
+        dropped: many_peers,
+    })
+    let dec_big = bitblood_proto.wire.decode_pex_data(big_pex)?
+    assert dec_big.added.len() == bitblood_proto.wire.MAX_PEX_PEERS
+    assert dec_big.dropped.len() == bitblood_proto.wire.MAX_PEX_PEERS
+}
+
+test "wire property fuzz: arbitrary bytes never trap in frame or extension decoders" {
+    verify.property(seed: 9001, trials: 300) { mut t =>
+        let raw = t.vec<u8>(128) { mut g => g.draw<u8>() }
+        let _ = try bitblood_proto.wire.try_decode_frame(raw)
+        let _ = try bitblood_proto.wire.try_decode_frame_zc(raw)
+        let _ = try bitblood_proto.wire.try_decode_zero_copy_frame(raw)
+        let _ = try bitblood_proto.wire.try_decode_frame_v2(raw)
+        let _ = try bitblood_proto.wire.decode_ext_handshake(raw)
+        let _ = try bitblood_proto.wire.decode_metadata_msg(raw)
+        let _ = try bitblood_proto.wire.decode_pex_data(raw)
+        true
+    }
 }

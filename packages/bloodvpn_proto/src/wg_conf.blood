@@ -56,18 +56,7 @@ pub struct WgInterfaceStats {
 }
 
 pub fn ascii_lower(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 0x41u8 && b <= 0x5Au8 {
-            out.push_byte(b + 32u8)
-        } else if b < 128u8 {
-            out.push_byte(b)
-        } else {
-            out.push(std.text.from_utf8_lossy([b]))
-        }
-    }
-    out
+    std.text.ascii_lower_str(s)
 }
 
 pub fn str_slice(s: str, from: u64, to: u64) -> str {
@@ -104,7 +93,7 @@ pub fn validate_base64_key32(b64: str, field: str) -> [u8; 32] fails { WgError }
     let raw: Vec<u8> = try {
         std.enc.base64_decode_vec(v.view_of(), std.enc.Base64.Standard)?
     } catch {
-        _ => fail WgError.InvalidKey { field: field.clone() },
+        std.Malformed { .. } => fail WgError.InvalidKey { field: field.clone() },
     }
     if raw.len() != 32 {
         fail WgError.InvalidKey { field: field.clone() }
@@ -126,70 +115,73 @@ pub fn derive_public_key_b64(private_key_b64: str) -> str fails { WgError } {
 pub fn parse_u64_ascii(s: str) -> Option<u64> {
     let t = s.trim()
     let n = t.len()
-    if n == 0 || n > 20 {
+    if n == 0 || n > 20 || t.byte(0) == 0x2Bu8 {
         return .None
     }
-    let acc: u64 = 0
-    for i in 0..n {
-        let b = t.byte(i)
-        if b < 0x30u8 || b > 0x39u8 {
-            return .None
-        }
-        acc = acc * 10 + (b - 0x30u8).to_u64()
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
     }
-    .Some(acc)
 }
 
 pub fn parse_i64_ascii(s: str) -> Option<i64> {
     let .Some(v) = parse_u64_ascii(s) else { return .None }
+    if v > 9223372036854775807u64 {
+        return .None
+    }
     .Some(v.to_i64())
 }
 
 pub fn parse_ipv4_literal(s: str) -> Option<[u8; 4]> {
-    let parts = s.trim().split(".")
-    if parts.len() != 4 {
-        return .None
+    let t = s.trim()
+    let parsed: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
     }
-    let out: [u8; 4] = [0u8; 4]
-    for i in 0..4 {
-        let p = parts[i]
-        if p.is_empty() || p.len() > 3 {
-            return .None
-        }
-        let .Some(v) = parse_u64_ascii(p) else { return .None }
-        if v > 255 {
-            return .None
-        }
-        out[i] = v.to_u8()
+    match parsed {
+        .Some(ip) => .Some(ip.octets()),
+        .None => .None,
     }
-    .Some(out)
 }
 
 pub fn is_valid_ipv6_literal(s: str) -> bool {
     let t = s.trim()
-    let n = t.len()
-    if n < 2 || n > 45 {
-        return false
+    try {
+        let _ = std.sys.Ipv6Addr.parse(t)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
     }
-    let colons: u64 = 0
-    for i in 0..n {
-        let b = t.byte(i)
-        if b == 0x3Au8 {
-            colons += 1
-        } else {
-            let ok = (b >= 0x30u8 && b <= 0x39u8)
-                || (b >= 0x61u8 && b <= 0x66u8)
-                || (b >= 0x41u8 && b <= 0x46u8)
-                || b == 0x2Eu8
-            if !ok {
-                return false
-            }
-        }
-    }
-    colons >= 2 && colons <= 7
 }
 
+/// Validate a non-zero-prefix IPv4/IPv6 CIDR (rejects `/0` so `0.0.0.0/0` / `::/0` cannot disable the kill-switch).
 pub fn validate_cidr(cidr: str) -> bool {
+    let s = cidr.trim()
+    let parts = s.split("/")
+    if parts.len() != 2 {
+        return false
+    }
+    let ip_part = parts[0]
+    let .Some(prefix) = parse_u64_ascii(parts[1]) else {
+        return false
+    }
+    if prefix == 0 {
+        return false
+    }
+    if parse_ipv4_literal(ip_part).is_some() {
+        return prefix <= 32
+    }
+    if is_valid_ipv6_literal(ip_part) {
+        return prefix <= 128
+    }
+    false
+}
+
+/// Validate a WireGuard `AllowedIPs` CIDR (permits `/0` for default routes `0.0.0.0/0` and `::/0`).
+pub fn validate_allowed_ip_cidr(cidr: str) -> bool {
     let s = cidr.trim()
     let parts = s.split("/")
     if parts.len() != 2 {
@@ -213,14 +205,22 @@ pub fn is_valid_host_token(s: str) -> bool {
     if n == 0 || n > 253 {
         return false
     }
+    if s.byte(0) == 0x2Du8 || s.byte(0) == 0x2Eu8 || s.byte(n - 1) == 0x2Du8 || s.byte(n - 1) == 0x2Eu8 {
+        return false
+    }
+    let prev_dot = false
     for i in 0..n {
         let b = s.byte(i)
+        if b == 0x2Eu8 {
+            if prev_dot { return false }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
         let ok = (b >= 0x61u8 && b <= 0x7Au8)
             || (b >= 0x41u8 && b <= 0x5Au8)
             || (b >= 0x30u8 && b <= 0x39u8)
             || b == 0x2Du8
-            || b == 0x2Eu8
-            || b == 0x3Au8
         if !ok {
             return false
         }
@@ -237,14 +237,14 @@ pub fn parse_endpoint(ep: str) -> (str, u16) fails { WgError } {
     let host = ""
     let port_str = ""
     if s.byte(0) == 0x5Bu8 {
-        let close_idx: Option<u64> = .None
+        let close_opt: Option<u64> = .None
         for i in 1..n {
             if s.byte(i) == 0x5Du8 {
-                close_idx = .Some(i)
+                close_opt = .Some(i)
                 break
             }
         }
-        let .Some(ci) = close_idx else {
+        let .Some(ci) = close_opt else {
             fail WgError.InvalidEndpoint { value: ep.clone() }
         }
         if ci + 2 >= n || s.byte(ci + 1) != 0x3Au8 {
@@ -256,13 +256,13 @@ pub fn parse_endpoint(ep: str) -> (str, u16) fails { WgError } {
             fail WgError.InvalidEndpoint { value: ep.clone() }
         }
     } else {
-        let colon_idx: Option<u64> = .None
+        let colon_opt: Option<u64> = .None
         for i in 0..n {
             if s.byte(i) == 0x3Au8 {
-                colon_idx = .Some(i)
+                colon_opt = .Some(i)
             }
         }
-        let .Some(ci) = colon_idx else {
+        let .Some(ci) = colon_opt else {
             fail WgError.InvalidEndpoint { value: ep.clone() }
         }
         host = str_slice(s, 0, ci)
@@ -270,6 +270,9 @@ pub fn parse_endpoint(ep: str) -> (str, u16) fails { WgError } {
         if !is_valid_host_token(host) {
             fail WgError.InvalidEndpoint { value: ep.clone() }
         }
+    }
+    if port_str.len() == 0 || port_str.len() > 5 {
+        fail WgError.InvalidEndpoint { value: ep.clone() }
     }
     let .Some(p) = parse_u64_ascii(port_str) else {
         fail WgError.InvalidEndpoint { value: ep.clone() }
@@ -386,7 +389,7 @@ pub fn parse_wg_conf(text: str) -> WgConfig fails { WgError } {
                 for ii in 0..items.len() {
                     let c = items[ii].trim()
                     if !c.is_empty() {
-                        if !validate_cidr(c) {
+                        if !validate_allowed_ip_cidr(c) {
                             fail WgError.InvalidCidr { value: c }
                         }
                         allowed_ips.push(c)
@@ -442,44 +445,44 @@ pub fn parse_wg_conf(text: str) -> WgConfig fails { WgError } {
 }
 
 /// Render a clean `wg setconf`-compatible file (strips `wg-quick`-only keys like Address/DNS/MTU).
-pub fn render_wg_setconf(cfg: WgConfig, resolved_endpoint_ip: str) -> str {
+pub fn render_wg_setconf(config: WgConfig, resolved_endpoint_ip: str) -> str {
     let out = "[Interface]\n"
-    out.push("PrivateKey = ${cfg.private_key}\n")
-    if cfg.listen_port is .Some(lp) {
+    out.push("PrivateKey = ${config.private_key}\n")
+    if config.listen_port is .Some(lp) {
         out.push("ListenPort = ${lp}\n")
     }
-    if cfg.fwmark > 0u32 {
-        out.push("FwMark = ${cfg.fwmark}\n")
+    if config.fwmark > 0u32 {
+        out.push("FwMark = ${config.fwmark}\n")
     }
     out.push("\n[Peer]\n")
-    out.push("PublicKey = ${cfg.peer.public_key}\n")
-    if cfg.peer.preshared_key is .Some(psk) {
+    out.push("PublicKey = ${config.peer.public_key}\n")
+    if config.peer.preshared_key is .Some(psk) {
         out.push("PresharedKey = ${psk}\n")
     }
     let ep_formatted = if is_valid_ipv6_literal(resolved_endpoint_ip) {
-        "[${resolved_endpoint_ip}]:${cfg.peer.endpoint_port}"
+        "[${resolved_endpoint_ip}]:${config.peer.endpoint_port}"
     } else {
-        "${resolved_endpoint_ip}:${cfg.peer.endpoint_port}"
+        "${resolved_endpoint_ip}:${config.peer.endpoint_port}"
     }
     out.push("Endpoint = ${ep_formatted}\n")
     out.push("AllowedIPs = ")
-    for i in 0..cfg.peer.allowed_ips.len() {
+    for i in 0..config.peer.allowed_ips.len() {
         if i > 0 {
             out.push(", ")
         }
-        out.push(cfg.peer.allowed_ips[i])
+        out.push(config.peer.allowed_ips[i])
     }
     out.push("\n")
-    if cfg.peer.persistent_keepalive > 0u16 {
-        out.push("PersistentKeepalive = ${cfg.peer.persistent_keepalive}\n")
+    if config.peer.persistent_keepalive > 0u16 {
+        out.push("PersistentKeepalive = ${config.peer.persistent_keepalive}\n")
     }
     out
 }
 
 /// Extract the first IPv4 address (without prefix length) from `WgConfig.addresses`.
-pub fn first_ipv4_address(cfg: WgConfig) -> Option<str> {
-    for i in 0..cfg.addresses.len() {
-        let parts = cfg.addresses[i].split("/")
+pub fn first_ipv4_address(config: WgConfig) -> Option<str> {
+    for i in 0..config.addresses.len() {
+        let parts = config.addresses[i].split("/")
         if parts.len() == 2 && parse_ipv4_literal(parts[0]).is_some() {
             return .Some(parts[0].clone())
         }

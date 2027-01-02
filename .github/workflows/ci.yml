@@ -6,13 +6,22 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
 env:
-  BLOOD_VERSION: "0.0.29"
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_CC: "clang-18"
 
 jobs:
   check-test-build:
-    name: Blood check, test & release build (Linux x86_64)
+    name: Blood check, lint, test & release build (Linux x86_64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,7 +29,10 @@ jobs:
       - name: Install native linker toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/bin/clang
+          sudo ln -sf /usr/bin/lld-18 /usr/bin/lld
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -34,6 +46,9 @@ jobs:
       - name: Typecheck & capability verify
         run: blood check
 
+      - name: Lint
+        run: blood lint
+
       - name: Run full test suite
         run: blood test
 
@@ -45,3 +60,36 @@ jobs:
           ls -lh out/bitblood out/bloodvpn
           ./out/bitblood --version
           ./out/bloodvpn --help | head -n 5
+
+  desktop:
+    name: Desktop check, lint, test & release build (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/bin/clang
+          sudo ln -sf /usr/bin/lld-18 /usr/bin/lld
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Desktop fetch, check, test, lint & build
+        run: |
+          cd desktop
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint
+          mkdir -p ../out
+          blood build --frozen --release -o ../out/bitblood-desktop bitblood_desktop.main
+          ls -lh ../out/bitblood-desktop

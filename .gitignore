@@ -6,3 +6,14 @@
 .blood-cache
 site/assets/*.mp4
 .wrangler
+.env
+.env.*
+!.env.example
+/config/
+/data/
+/vpn/
+/shadow-data/
+/dist/
+/stage-*/
+/desktop/out/
+/desktop/target/

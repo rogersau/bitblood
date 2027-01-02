@@ -231,7 +231,7 @@ pub fn derive_key_b(shared_secret: [u8; 96], info_hash: [u8; 20]) -> [u8; 20] {
 // RC4 Stream Cipher (with BEP 8 1024-byte initial discard)
 // ---------------------------------------------------------------------------
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Rc4State {
     s: [u8; 256],
     i: u8,
@@ -425,7 +425,7 @@ pub fn Rc4State.apply(mut st: Rc4State, data: [u8]) -> Vec<u8> {
 }
 
 /// Active MSE stream cipher pair for post-handshake payload encryption/decryption.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct MseCipher {
     pub crypto_mode: u32,
     encrypt: Rc4State,
@@ -433,19 +433,18 @@ pub struct MseCipher {
 }
 
 pub fn MseCipher.plaintext() -> MseCipher {
-    let zero_rc4 = Rc4State { s: [0u8; 256], i: 0u8, j: 0u8 }
     MseCipher {
         crypto_mode: CRYPTO_PLAINTEXT,
-        encrypt: zero_rc4,
-        decrypt: zero_rc4,
+        encrypt: Rc4State { s: [0u8; 256], i: 0u8, j: 0u8 },
+        decrypt: Rc4State { s: [0u8; 256], i: 0u8, j: 0u8 },
     }
 }
 
 pub fn MseCipher.new(crypto_mode: u32, encrypt: Rc4State, decrypt: Rc4State) -> MseCipher {
     MseCipher {
         crypto_mode: crypto_mode,
-        encrypt: encrypt,
-        decrypt: decrypt,
+        encrypt: encrypt.clone(),
+        decrypt: decrypt.clone(),
     }
 }
 
@@ -567,8 +566,8 @@ pub fn build_initiator_handshake(
 
     InitiatorHandshakeOutput {
         message: out.into_vec(),
-        enc_a: enc_a,
-        dec_b: dec_b,
+        enc_a: move enc_a,
+        dec_b: move dec_b,
     }
 }
 
@@ -668,8 +667,8 @@ pub fn parse_initiator_handshake(
         crypto_select: crypto_select,
         initial_payload: move initial_payload,
         bytes_consumed: ia_end,
-        enc_b: enc_b,
-        dec_a: dec_a,
+        enc_b: move enc_b,
+        dec_a: move dec_a,
     }
 }
 
@@ -698,11 +697,11 @@ pub fn build_responder_handshake(
     plain.push_u16_be(pad_d.len().to_u16())
     plain.push_bytes(pad_d)
 
-    let st = enc_b
+    let st = enc_b.clone()
     let encrypted = st.apply(plain.into_vec())
     ResponderStep4Output {
         message: move encrypted,
-        enc_b: st,
+        enc_b: move st,
     }
 }
 
@@ -723,7 +722,7 @@ pub fn parse_responder_handshake(
     policy: EncryptionPolicy,
 ) -> InitiatorStep4Result fails { MseError } {
     // Peek ENCRYPT_B(VC) using a copy of dec_b (VC is 8 zero bytes).
-    let probe = dec_b
+    let probe = dec_b.clone()
     let expected_enc_vc = probe.apply([0u8; 8])
 
     let sync_opt = find_bounded(stream, expected_enc_vc, MAX_PAD_LEN)
@@ -738,7 +737,7 @@ pub fn parse_responder_handshake(
         fail MseError.ShortBuffer
     }
 
-    let mut_dec = dec_b
+    let mut_dec = dec_b.clone()
     let fixed_dec = mut_dec.apply(stream[sync_pos..(sync_pos + 14)])
     let zero_vc: [u8; 8] = [0u8; 8]
     if !std.crypto.ct_eq(fixed_dec[0..8], zero_vc) {
@@ -766,7 +765,7 @@ pub fn parse_responder_handshake(
     InitiatorStep4Result {
         crypto_select: crypto_select,
         bytes_consumed: pad_d_end,
-        dec_b: mut_dec,
+        dec_b: move mut_dec,
     }
 }
 

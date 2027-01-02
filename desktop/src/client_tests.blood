@@ -1,0 +1,1114 @@
+namespace bitblood_desktop.client_tests
+
+// ============================================================================
+// Live HTTP Fixture App
+// ============================================================================
+
+priv const ROUTE_EVENTS: u32 = 1u32
+priv const ROUTE_RPC: u32 = 2u32
+priv const ROUTE_FALLBACK_EVENTS: u32 = 3u32
+priv const ROUTE_FALLBACK_RPC: u32 = 4u32
+priv const ROUTE_PROTECTED_EVENTS: u32 = 5u32
+priv const ROUTE_PROTECTED_RPC: u32 = 6u32
+priv const ROUTE_AUTHED_RPC: u32 = 7u32
+priv const ROUTE_CREATE: u32 = 8u32
+priv const ROUTE_SEARCH: u32 = 9u32
+priv const ROUTE_INDEXERS_GET: u32 = 10u32
+priv const ROUTE_INDEXERS_POST: u32 = 11u32
+priv const ROUTE_INDEXERS_DELETE: u32 = 12u32
+priv const ROUTE_RSS_GET: u32 = 13u32
+priv const ROUTE_RSS_POST: u32 = 14u32
+priv const ROUTE_RSS_DELETE: u32 = 15u32
+priv const ROUTE_RSS_POLL: u32 = 16u32
+priv const ROUTE_LOOP_CSRF: u32 = 17u32
+priv const ROUTE_INVALID_EVENTS: u32 = 18u32
+priv const ROUTE_INVALID_RPC: u32 = 19u32
+
+priv struct Captured {
+    pub rpc_calls: u64 = 0,
+    pub csrf_calls: u64 = 0,
+    pub last_rpc_body: str = "",
+    pub last_rpc_method: str = "",
+    pub last_session: str = "",
+    pub last_api_key: str = "",
+    pub last_auth: str = "",
+    pub events_calls: u64 = 0,
+    pub last_inm: str = "",
+    pub last_query: str = "",
+    pub last_api_body: str = "",
+    pub last_api_path: str = "",
+}
+
+priv const FIXTURE_TORRENT_JSON: str = "{\"id\":42,\"hashString\":\"hash42\",\"name\":\"Fixture.Torrent\",\"status\":4,\"totalSize\":10000,\"leftUntilDone\":2500,\"percentDone\":0.75,\"metadataPercentComplete\":1,\"rateDownload\":100,\"rateUpload\":50,\"eta\":25,\"uploadedEver\":500,\"downloadedEver\":7500,\"uploadRatio\":0.066,\"addedDate\":1000,\"doneDate\":0,\"peersConnected\":3,\"queuePosition\":1,\"downloadDir\":\"/downloads\",\"labels\":[\"tv\",\"hd\"],\"error\":0,\"errorString\":\"\",\"isFinished\":false,\"isPrivate\":true,\"sequentialDownload\":true,\"pieceCount\":10,\"pieceSize\":16384,\"downloadLimited\":true,\"downloadLimit\":500,\"uploadLimited\":true,\"uploadLimit\":250,\"seedRatioMode\":1,\"seedRatioLimit\":1.5,\"seedIdleMode\":2,\"seedIdleLimit\":15,\"honorsSessionLimits\":false,\"magnetLink\":\"magnet:?xt=urn:btih:hash42\",\"files\":[{\"name\":\"a.mkv\",\"length\":6000,\"bytesCompleted\":4500},{\"name\":\"b.srt\",\"length\":4000,\"bytesCompleted\":3000}],\"fileStats\":[{\"wanted\":true,\"priority\":1,\"bytesCompleted\":4500},{\"wanted\":false,\"priority\":-1,\"bytesCompleted\":3000}],\"wanted\":[1,0],\"priorities\":[1,-1],\"trackers\":[{\"id\":0,\"tier\":0,\"announce\":\"http://tracker1\"},{\"id\":1,\"tier\":1,\"announce\":\"http://tracker2\"}],\"trackerStats\":[{\"id\":0,\"tier\":0,\"announce\":\"http://tracker1\",\"hasAnnounced\":true,\"lastAnnounceSucceeded\":true,\"lastAnnounceResult\":\"Success\",\"lastAnnouncePeerCount\":5,\"seederCount\":10,\"leecherCount\":4},{\"id\":1,\"tier\":1,\"announce\":\"http://tracker2\",\"hasAnnounced\":false,\"lastAnnounceSucceeded\":false,\"lastAnnounceResult\":\"\",\"lastAnnouncePeerCount\":0,\"seederCount\":-1,\"leecherCount\":-1}],\"peers\":[{\"address\":\"1.2.3.4\",\"port\":6881,\"clientName\":\"qBit\",\"flagStr\":\"DUI\",\"isIncoming\":true,\"progress\":0.5,\"rateToClient\":1000,\"rateToPeer\":200}]}"
+
+priv const FIXTURE_SSE_BODY: str = "retry: 2000\nid: v7\nevent: snapshot\ndata: {\"stats\":{\"activeTorrentCount\":2,\"pausedTorrentCount\":1,\"torrentCount\":3,\"downloadSpeed\":1234,\"uploadSpeed\":5678},\"session\":{\"alt-speed-enabled\":true,\"alt-speed-down\":11,\"alt-speed-up\":22,\"download-dir\":\"/downloads\"},\"torrents\":[{\"id\":42,\"hashString\":\"hash42\",\"name\":\"Fixture.Torrent\",\"status\":4,\"totalSize\":10000,\"leftUntilDone\":2500,\"percentDone\":0.75,\"metadataPercentComplete\":1,\"rateDownload\":100,\"rateUpload\":50,\"eta\":25,\"uploadedEver\":500,\"downloadedEver\":7500,\"uploadRatio\":0.066,\"addedDate\":1000,\"doneDate\":0,\"peersConnected\":3,\"queuePosition\":1,\"downloadDir\":\"/downloads\",\"labels\":[\"tv\",\"hd\"],\"error\":0,\"errorString\":\"\",\"isFinished\":false,\"isPrivate\":true,\"sequentialDownload\":true}]}\n\n"
+
+priv const FIXTURE_SESSION_ARGS: str = "{\"download-dir\":\"/downloads\",\"incomplete-dir\":\"/incomplete\",\"incomplete-dir-enabled\":true,\"rename-partial-files\":true,\"start-added-torrents\":false,\"speed-limit-down-enabled\":true,\"speed-limit-down\":123,\"speed-limit-up-enabled\":true,\"speed-limit-up\":456,\"alt-speed-enabled\":true,\"alt-speed-down\":10,\"alt-speed-up\":20,\"alt-speed-time-enabled\":true,\"alt-speed-time-begin\":600,\"alt-speed-time-end\":1200,\"alt-speed-time-day\":31,\"download-queue-enabled\":false,\"download-queue-size\":7,\"seedRatioLimited\":true,\"seedRatioLimit\":1.5,\"idle-seeding-limit-enabled\":true,\"idle-seeding-limit\":45,\"peer-port\":51515,\"peer-limit-global\":300,\"peer-limit-per-torrent\":70,\"encryption\":\"required\",\"dht-enabled\":false,\"pex-enabled\":false,\"lpd-enabled\":true,\"port-forwarding-enabled\":true,\"bind-interface\":\"eth0\",\"socks5-enabled\":true,\"socks5-host\":\"127.0.0.1\",\"socks5-port\":1081,\"socks5-username\":\"u\",\"socks5-password\":\"p\",\"blocklist-enabled\":true,\"blocklist-url\":\"http://list.example/blocklist\",\"streaming-enabled\":false,\"qbit-api-enabled\":false,\"script-torrent-done-enabled\":true,\"script-torrent-done-filename\":\"/scripts/done.sh\",\"webhook-url\":\"http://hook.example/notify\"}"
+
+priv const FIXTURE_CREATE_RESP: str = "{\"ok\":true,\"output_path\":\"/dl/out.torrent\",\"info_hash_v1\":\"abc123\",\"format\":\"v1\"}"
+
+priv const FIXTURE_CREATE_V2_RESP: str = "{\"ok\":true,\"output_path\":\"/dl/out-v2.torrent\",\"info_hash_v1\":\"\",\"info_hash_v2\":\"v2hash\",\"format\":\"v2\"}"
+
+priv const FIXTURE_SEARCH_RESP: str = "{\"results\":[{\"title\":\"Ubuntu 24.04\",\"size_bytes\":1234567,\"seeders\":42,\"peers\":7,\"indexer_name\":\"MockIdx\",\"magnet_uri\":\"magnet:?xt=urn:btih:aaa\",\"download_url\":\"http://dl.example/file\",\"link\":\"http://link.example/file\",\"category\":\"2000\"}],\"count\":1}"
+
+priv const FIXTURE_INDEXERS_RESP: str = "{\"indexers\":[{\"id\":\"idx-1\",\"name\":\"Mock Indexer\",\"url\":\"http://idx.example\",\"api_key\":\"secret-key\",\"kind\":\"torznab\",\"categories\":[],\"enabled\":true}]}"
+
+priv const FIXTURE_RSS_RESP: str = "{\"feeds\":[{\"id\":\"feed-1\",\"name\":\"Fixture Feed\",\"url\":\"http://feed.example/rss\",\"interval_secs\":300,\"enabled\":true,\"last_error\":\"\"}],\"rules\":[{\"id\":\"rule-1\",\"name\":\"Fixture Rule\",\"enabled\":true,\"must_contain\":\"1080p\",\"must_not_contain\":\"cam\",\"use_glob\":false,\"download_dir\":\"/dl\",\"label\":\"tv\",\"paused\":false}]}"
+
+priv fn fixture_json(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn fixture_json_method(body: str) -> str {
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if root_opt is .Some(root) {
+        if root.get_view("method") is .Some(mv) {
+            if mv.as_str() is .Some(s) {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn fixture_rpc_response(method: str, body: str) -> http.Response {
+    if method == "session-stats" {
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"activeTorrentCount\":2,\"pausedTorrentCount\":1,\"torrentCount\":3,\"downloadSpeed\":1234,\"uploadSpeed\":5678}}")
+    }
+    if method == "torrent-get" {
+        if body.contains("\"ids\":[999]") {
+            return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrents\":[]}}")
+        }
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrents\":[${FIXTURE_TORRENT_JSON}]}}")
+    }
+    if method == "session-get" {
+        return fixture_json("{\"result\":\"success\",\"arguments\":${FIXTURE_SESSION_ARGS}}")
+    }
+    if method == "torrent-add" {
+        if body.contains("dupe") {
+            return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrent-duplicate\":{\"id\":11,\"name\":\"Dupe.Torrent\",\"hashString\":\"dupe-hash\"}}}")
+        }
+        if body.contains("\"metainfo\"") {
+            return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrent-added\":{\"id\":10,\"name\":\"Meta.Torrent\",\"hashString\":\"meta-hash\"}}}")
+        }
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrent-added\":{\"id\":11,\"name\":\"Uri.Torrent\",\"hashString\":\"uri-hash\"}}}")
+    }
+    if method == "boom" {
+        return fixture_json("{\"result\":\"method name not recognized: boom\",\"arguments\":{}}")
+    }
+    if method == "http-500" {
+        return http.Response.text(500u16, "{\"error\":\"server broke\"}")
+            .with_header("Content-Type", "application/json")
+    }
+    fixture_json("{\"result\":\"success\",\"arguments\":{}}")
+}
+
+priv layer ClientFixtureApp(state: std.sync.Shared<std.sync.Mutex<Captured>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/transmission/events", ROUTE_EVENTS)?
+        b.add(http.Method.Post, "/transmission/rpc", ROUTE_RPC)?
+        b.add(http.Method.Get, "/fallback/events", ROUTE_FALLBACK_EVENTS)?
+        b.add(http.Method.Post, "/fallback/rpc", ROUTE_FALLBACK_RPC)?
+        b.add(http.Method.Get, "/protected/events", ROUTE_PROTECTED_EVENTS)?
+        b.add(http.Method.Post, "/protected/rpc", ROUTE_PROTECTED_RPC)?
+        b.add(http.Method.Post, "/authed/rpc", ROUTE_AUTHED_RPC)?
+        b.add(http.Method.Post, "/loopcsrf/rpc", ROUTE_LOOP_CSRF)?
+        b.add(http.Method.Get, "/invalid/events", ROUTE_INVALID_EVENTS)?
+        b.add(http.Method.Post, "/invalid/rpc", ROUTE_INVALID_RPC)?
+        b.add(http.Method.Post, "/transmission/api/torrent/create", ROUTE_CREATE)?
+        b.add(http.Method.Get, "/transmission/api/search", ROUTE_SEARCH)?
+        b.add(http.Method.Get, "/transmission/api/indexers", ROUTE_INDEXERS_GET)?
+        b.add(http.Method.Post, "/transmission/api/indexers", ROUTE_INDEXERS_POST)?
+        b.add(http.Method.Delete, "/transmission/api/indexers", ROUTE_INDEXERS_DELETE)?
+        b.add(http.Method.Get, "/transmission/api/rss", ROUTE_RSS_GET)?
+        b.add(http.Method.Post, "/transmission/api/rss", ROUTE_RSS_POST)?
+        b.add(http.Method.Delete, "/transmission/api/rss", ROUTE_RSS_DELETE)?
+        b.add(http.Method.Post, "/transmission/api/rss/poll", ROUTE_RSS_POLL)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        let path_str = std.text.from_utf8_lossy(req.path())
+        let query_str = std.text.from_utf8_lossy(req.query())
+        let body_str = std.text.from_utf8_lossy(req.body_bytes())
+        let auth = req.header("Authorization") ?? ""
+        let api_key = req.header("X-Api-Key") ?? ""
+        let sid = req.header("X-Transmission-Session-Id") ?? ""
+        let inm = req.header("If-None-Match") ?? ""
+
+        std.sync.Shared.with_mutex(state) { mut c =>
+            c.last_session = sid.clone()
+            c.last_api_key = api_key.clone()
+            c.last_auth = auth.clone()
+            c.last_inm = inm.clone()
+            c.last_query = query_str.clone()
+            c.last_api_body = body_str.clone()
+            c.last_api_path = path_str.clone()
+        }
+
+        if rid == ROUTE_EVENTS {
+            std.sync.Shared.with_mutex(state) { mut c =>
+                c.events_calls += 1
+            }
+            if inm == "\"v7\"" {
+                return http.Response.empty(304u16)
+                    .with_header("ETag", "\"v7\"")
+            }
+            return http.Response.text(200u16, FIXTURE_SSE_BODY.clone())
+                .with_header("Content-Type", "text/event-stream; charset=utf-8")
+                .with_header("ETag", "\"v7\"")
+        }
+        if rid == ROUTE_FALLBACK_EVENTS {
+            return http.Response.text(404u16, "Not Found")
+        }
+        if rid == ROUTE_PROTECTED_EVENTS {
+            return http.Response.text(401u16, "{\"error\":\"unauthorized\"}")
+                .with_header("Content-Type", "application/json")
+        }
+        if rid == ROUTE_INVALID_EVENTS {
+            return http.Response.text(200u16, "data: {not json}\n\n")
+                .with_header("Content-Type", "text/event-stream")
+                .with_header("ETag", "\"bad\"")
+        }
+        if rid == ROUTE_LOOP_CSRF {
+            std.sync.Shared.with_mutex(state) { mut c =>
+                c.csrf_calls += 1
+            }
+            return http.Response.text(409u16, "{\"error\":\"still missing\"}")
+                .with_header("X-Transmission-Session-Id", "loop-sid")
+                .with_header("Content-Type", "application/json")
+        }
+
+        if rid == ROUTE_RPC || rid == ROUTE_FALLBACK_RPC || rid == ROUTE_PROTECTED_RPC || rid == ROUTE_AUTHED_RPC || rid == ROUTE_INVALID_RPC {
+            let method = fixture_json_method(body_str)
+            std.sync.Shared.with_mutex(state) { mut c =>
+                c.rpc_calls += 1
+                c.last_rpc_body = body_str.clone()
+                c.last_rpc_method = method.clone()
+            }
+            if rid == ROUTE_PROTECTED_RPC {
+                return fixture_rpc_response(method, body_str)
+            }
+            if rid == ROUTE_AUTHED_RPC {
+                let expected_basic = std.enc.base64_str(std.bytes.of_str("admin:secret"), std.enc.Base64.Standard)
+                let ok_auth = api_key == "key-abc" || auth == "Basic ${expected_basic}"
+                if !ok_auth {
+                    return http.Response.text(401u16, "{\"error\":\"unauthorized\"}")
+                        .with_header("Content-Type", "application/json")
+                }
+                return fixture_rpc_response(method, body_str)
+            }
+            if sid != "sess-123" {
+                return http.Response.text(409u16, "{\"error\":\"missing session id\"}")
+                    .with_header("X-Transmission-Session-Id", "sess-123")
+                    .with_header("Content-Type", "application/json")
+            }
+            return fixture_rpc_response(method, body_str)
+        }
+
+        let requires_csrf = rid == ROUTE_CREATE
+            || rid == ROUTE_INDEXERS_POST
+            || rid == ROUTE_INDEXERS_DELETE
+            || rid == ROUTE_RSS_POST
+            || rid == ROUTE_RSS_DELETE
+            || rid == ROUTE_RSS_POLL
+        if requires_csrf && sid != "sess-123" {
+            return http.Response.text(409u16, "{\"error\":\"missing session id\"}")
+                .with_header("X-Transmission-Session-Id", "sess-123")
+                .with_header("Content-Type", "application/json")
+        }
+
+        if rid == ROUTE_CREATE {
+            if body_str.contains("\"format\":\"v2\"") {
+                return fixture_json(FIXTURE_CREATE_V2_RESP)
+            }
+            return fixture_json(FIXTURE_CREATE_RESP)
+        }
+        if rid == ROUTE_SEARCH {
+            return fixture_json(FIXTURE_SEARCH_RESP)
+        }
+        if rid == ROUTE_INDEXERS_GET {
+            return fixture_json(FIXTURE_INDEXERS_RESP)
+        }
+        if rid == ROUTE_INDEXERS_POST || rid == ROUTE_INDEXERS_DELETE {
+            return fixture_json("{\"indexers\":[]}")
+        }
+        if rid == ROUTE_RSS_GET || rid == ROUTE_RSS_POST || rid == ROUTE_RSS_DELETE {
+            return fixture_json(FIXTURE_RSS_RESP)
+        }
+        if rid == ROUTE_RSS_POLL {
+            return fixture_json("{\"feeds_polled\":2,\"matches\":1,\"added\":1}")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+// ============================================================================
+// Pure Parsing, Encoding, and URL Helper Tests
+// ============================================================================
+
+test "client urls, error descriptions, and reconfigure" {
+    let profile = bitblood_desktop.models.ConnectionProfile {
+        url: "http://127.0.0.1:9091/",
+        rpc_path: "/transmission/",
+    }
+    let c = bitblood_desktop.client.DaemonClient.new(profile)
+    assert c.session_id == ""
+    assert c.last_events_etag == ""
+    assert c.api_base_url() == "http://127.0.0.1:9091/transmission/"
+    assert c.rpc_url() == "http://127.0.0.1:9091/transmission/rpc"
+    assert c.events_url() == "http://127.0.0.1:9091/transmission/events"
+
+    let root_profile = bitblood_desktop.models.ConnectionProfile {
+        url: "http://host:9091",
+        rpc_path: "/",
+    }
+    let rc = bitblood_desktop.client.DaemonClient.new(root_profile)
+    assert rc.api_base_url() == "http://host:9091/"
+    assert rc.rpc_url() == "http://host:9091/rpc"
+    assert rc.events_url() == "http://host:9091/events"
+
+    let empty_profile = bitblood_desktop.models.ConnectionProfile {
+        url: "",
+        rpc_path: "",
+    }
+    let ec = bitblood_desktop.client.DaemonClient.new(empty_profile)
+    assert ec.rpc_url() == "http://127.0.0.1:9091/transmission/rpc"
+
+    let mut_c = c
+    mut_c.session_id = "old-sid"
+    mut_c.last_events_etag = "\"v1\""
+    mut_c.reconfigure(bitblood_desktop.models.ConnectionProfile {
+        url: "http://other:8080",
+        rpc_path: "custom",
+    })
+    assert mut_c.profile.url == "http://other:8080"
+    assert mut_c.profile.rpc_path == "custom"
+    assert mut_c.session_id == ""
+    assert mut_c.last_events_etag == ""
+    assert mut_c.rpc_url() == "http://other:8080/custom/rpc"
+
+    let e_http = bitblood_desktop.client.Error.Http { status: 502u16, message: "bad gateway" }
+    assert bitblood_desktop.client.Error.describe(e_http) == "HTTP 502: bad gateway"
+    let e_http_empty = bitblood_desktop.client.Error.Http { status: 500u16, message: "" }
+    assert bitblood_desktop.client.Error.describe(e_http_empty) == "HTTP 500"
+    let e_http_zero = bitblood_desktop.client.Error.Http { status: 0u16, message: "raw failure" }
+    assert bitblood_desktop.client.Error.describe(e_http_zero) == "raw failure"
+    let e_net = bitblood_desktop.client.Error.Network { message: "connection refused" }
+    assert bitblood_desktop.client.Error.describe(e_net) == "connection refused"
+    let e_proto = bitblood_desktop.client.Error.Protocol { message: "not success" }
+    assert bitblood_desktop.client.Error.describe(e_proto).contains("not success")
+}
+
+test "url_encode_query_component percent encodes query values" {
+    assert bitblood_desktop.client.url_encode_query_component("") == ""
+    assert bitblood_desktop.client.url_encode_query_component("abcXYZ019-_.~") == "abcXYZ019-_.~"
+    assert bitblood_desktop.client.url_encode_query_component("hello world") == "hello%20world"
+    assert bitblood_desktop.client.url_encode_query_component("ubuntu 24.04 & more") == "ubuntu%2024.04%20%26%20more"
+    assert bitblood_desktop.client.url_encode_query_component("a/b?c=d+e") == "a%2Fb%3Fc%3Dd%2Be"
+    assert bitblood_desktop.client.url_encode_query_component("100%") == "100%25"
+    assert bitblood_desktop.client.url_encode_query_component("caf\u{e9}") == "caf%C3%A9"
+}
+
+test "parse SSE snapshot text handles events, multiline data, and invalid input" {
+    let snap_opt = bitblood_desktop.client.parse_sse_snapshot_text(FIXTURE_SSE_BODY)
+    assert snap_opt.is_some()
+    let .Some(snap) = snap_opt else { return }
+    assert snap.used_sse
+    assert snap.stats.active_torrent_count == 2
+    assert snap.stats.paused_torrent_count == 1
+    assert snap.stats.torrent_count == 3
+    assert snap.stats.download_speed == 1234
+    assert snap.stats.upload_speed == 5678
+    assert snap.session.is_none()
+    assert snap.session_update.is_some()
+    if snap.session_update is .Some(u) {
+        assert u.alt_speed_enabled == .Some(true)
+        assert u.alt_speed_down == .Some(11)
+        assert u.alt_speed_up == .Some(22)
+        assert u.download_dir == .Some("/downloads")
+        // Only fields emitted by /events are present in the partial update.
+        assert u.speed_limit_down.is_none()
+        assert u.speed_limit_up.is_none()
+        assert u.speed_limit_down_enabled.is_none()
+        assert u.speed_limit_up_enabled.is_none()
+    }
+    assert snap.torrents.len() == 1
+    let t = snap.torrents[0]
+    assert t.id == 42
+    assert t.hash_string == "hash42"
+    assert t.name == "Fixture.Torrent"
+    assert t.status == 4u8
+    assert t.total_size == 10000
+    assert t.left_until_done == 2500
+    assert t.percent_done == 0.75
+    assert t.metadata_percent_complete == 1.0
+    assert t.rate_download == 100
+    assert t.rate_upload == 50
+    assert t.eta == 25
+    assert t.uploaded_ever == 500
+    assert t.downloaded_ever == 7500
+    assert t.upload_ratio > 0.06 && t.upload_ratio < 0.07
+    assert t.added_date == 1000
+    assert t.done_date == 0
+    assert t.peers_connected == 3
+    assert t.queue_position == 1
+    assert t.download_dir == "/downloads"
+    assert t.labels.len() == 2
+    assert t.labels[0] == "tv"
+    assert t.labels[1] == "hd"
+    assert t.error == 0
+    assert t.error_string == ""
+    assert !t.is_finished
+    assert t.is_private
+    assert t.sequential_download
+
+    // CRLF framing and multiline data joining are accepted.
+    let multi = "retry: 1000\r\nevent: snapshot\r\ndata: {\"stats\":{\"downloadSpeed\":5},\r\ndata: \"torrents\":[]}\r\n\r\n"
+    let mopt = bitblood_desktop.client.parse_sse_snapshot_text(multi)
+    assert mopt.is_some()
+    if mopt is .Some(ms) {
+        assert ms.stats.download_speed == 5
+        assert ms.torrents.len() == 0
+        assert ms.session.is_none()
+        assert ms.session_update.is_none()
+    }
+
+    assert bitblood_desktop.client.parse_sse_snapshot_text("").is_none()
+    assert bitblood_desktop.client.parse_sse_snapshot_text("retry: 1000\nevent: ping\n\n").is_none()
+    assert bitblood_desktop.client.parse_sse_snapshot_text("data: {not json}\n\n").is_none()
+    assert bitblood_desktop.client.parse_sse_snapshot_text("data: [1,2,3]\n\n").is_none()
+}
+
+test "session settings parse and JSON encode round-trip" {
+    let defaults = bitblood_desktop.client.parse_session_settings(std.json.Value.Null)
+    assert defaults.download_dir == ""
+    assert defaults.alt_speed_down == 50
+    assert defaults.peer_port == 33022u16
+    assert defaults.streaming_enabled
+    assert defaults.qbit_api_enabled
+
+    let raw = std.json.decode<std.json.Value>(FIXTURE_SESSION_ARGS)?
+    let parsed = bitblood_desktop.client.parse_session_settings(raw)
+    assert parsed.download_dir == "/downloads"
+    assert parsed.incomplete_dir == "/incomplete"
+    assert parsed.incomplete_dir_enabled
+    assert parsed.rename_partial_files
+    assert !parsed.start_added_torrents
+    assert parsed.speed_limit_down_enabled
+    assert parsed.speed_limit_down == 123
+    assert parsed.speed_limit_up_enabled
+    assert parsed.speed_limit_up == 456
+    assert parsed.alt_speed_enabled
+    assert parsed.alt_speed_down == 10
+    assert parsed.alt_speed_up == 20
+    assert parsed.alt_speed_time_enabled
+    assert parsed.alt_speed_time_begin == 600
+    assert parsed.alt_speed_time_end == 1200
+    assert parsed.alt_speed_time_day == 31
+    assert !parsed.download_queue_enabled
+    assert parsed.download_queue_size == 7
+    assert parsed.seed_ratio_limited
+    assert parsed.seed_ratio_limit == 1.5
+    assert parsed.idle_seeding_limit_enabled
+    assert parsed.idle_seeding_limit == 45
+    assert parsed.peer_port == 51515u16
+    assert parsed.peer_limit_global == 300
+    assert parsed.peer_limit_per_torrent == 70
+    assert parsed.encryption == "required"
+    assert !parsed.dht_enabled
+    assert !parsed.pex_enabled
+    assert parsed.lpd_enabled
+    assert parsed.port_forwarding_enabled
+    assert parsed.bind_interface == "eth0"
+    assert parsed.socks5_enabled
+    assert parsed.socks5_host == "127.0.0.1"
+    assert parsed.socks5_port == 1081u16
+    assert parsed.socks5_username == "u"
+    assert parsed.socks5_password == "p"
+    assert parsed.blocklist_enabled
+    assert parsed.blocklist_url == "http://list.example/blocklist"
+    assert !parsed.streaming_enabled
+    assert !parsed.qbit_api_enabled
+    assert parsed.script_torrent_done_enabled
+    assert parsed.script_torrent_done_filename == "/scripts/done.sh"
+    assert parsed.webhook_url == "http://hook.example/notify"
+
+    let custom = bitblood_desktop.models.SessionSettings {
+        download_dir: "/data/\"Movies\"",
+        incomplete_dir: "/data/incomplete",
+        incomplete_dir_enabled: true,
+        rename_partial_files: true,
+        start_added_torrents: false,
+        speed_limit_down_enabled: true,
+        speed_limit_down: 2048,
+        speed_limit_up_enabled: true,
+        speed_limit_up: 512,
+        alt_speed_enabled: true,
+        alt_speed_down: 64,
+        alt_speed_up: 32,
+        alt_speed_time_enabled: true,
+        alt_speed_time_begin: 480,
+        alt_speed_time_end: 1380,
+        alt_speed_time_day: 62,
+        download_queue_enabled: false,
+        download_queue_size: 9,
+        seed_ratio_limited: true,
+        seed_ratio_limit: 1.75,
+        idle_seeding_limit_enabled: true,
+        idle_seeding_limit: 55,
+        peer_port: 51413u16,
+        peer_limit_global: 200,
+        peer_limit_per_torrent: 40,
+        encryption: "required",
+        dht_enabled: false,
+        pex_enabled: false,
+        lpd_enabled: true,
+        port_forwarding_enabled: true,
+        bind_interface: "wg0",
+        socks5_enabled: true,
+        socks5_host: "proxy.local",
+        socks5_port: 1085u16,
+        socks5_username: "user",
+        socks5_password: "pass",
+        blocklist_enabled: true,
+        blocklist_url: "http://block.example/list",
+        streaming_enabled: false,
+        qbit_api_enabled: false,
+        script_torrent_done_enabled: true,
+        script_torrent_done_filename: "/bin/done",
+        webhook_url: "https://hook.example/x",
+    }
+    let encoded = bitblood_desktop.client.encode_session_settings_json(custom)
+    let encoded_v = std.json.decode<std.json.Value>(encoded)?
+    assert encoded_v.is_object()
+    assert encoded_v.get("download-dir")?.as_str() == .Some("/data/\"Movies\"")
+    assert encoded_v.get("incomplete-dir")?.as_str() == .Some("/data/incomplete")
+    assert encoded_v.get("peer-port")?.as_u64() == .Some(51413)
+    assert encoded_v.get("seedRatioLimited")?.as_bool() == .Some(true)
+    assert encoded_v.get("alt-speed-enabled")?.as_bool() == .Some(true)
+    let decoded = bitblood_desktop.client.parse_session_settings(encoded_v)
+    assert decoded == custom
+
+    // Empty incomplete-dir is omitted so the daemon does not reject `""`.
+    let minimal_json = bitblood_desktop.client.encode_session_settings_json(bitblood_desktop.models.SessionSettings {})
+    assert !minimal_json.contains("\"incomplete-dir\":")
+
+    // Snake_case port fallbacks are accepted from daemon/API payloads.
+    let snake_v = std.json.decode<std.json.Value>("{\"peer_port\":51414,\"socks5_port\":1086}")?
+    let snake = bitblood_desktop.client.parse_session_settings(snake_v)
+    assert snake.peer_port == 51414u16
+    assert snake.socks5_port == 1086u16
+}
+
+test "torrent summary and detail parsing" {
+    let torrent_v = std.json.decode<std.json.Value>(FIXTURE_TORRENT_JSON)?
+    let summary = bitblood_desktop.client.parse_torrent_summary(torrent_v)
+    assert summary.id == 42
+    assert summary.name == "Fixture.Torrent"
+    assert summary.status == 4u8
+    assert summary.percent_done == 0.75
+    assert summary.labels.len() == 2
+    assert summary.sequential_download
+
+    let detail = bitblood_desktop.client.parse_torrent_detail(torrent_v)
+    assert detail.summary.id == 42
+    assert detail.magnet_link == "magnet:?xt=urn:btih:hash42"
+    assert detail.piece_count == 10
+    assert detail.piece_size == 16384
+    assert detail.download_limited
+    assert detail.download_limit == 500
+    assert detail.upload_limited
+    assert detail.upload_limit == 250
+    assert detail.seed_ratio_mode == 1
+    assert detail.seed_ratio_limit == 1.5
+    assert detail.seed_idle_mode == 2
+    assert detail.seed_idle_limit == 15
+    assert !detail.honors_session_limits
+    assert detail.files.len() == 2
+    assert detail.files[0].index == 0
+    assert detail.files[0].name == "a.mkv"
+    assert detail.files[0].length == 6000
+    assert detail.files[0].bytes_completed == 4500
+    assert detail.files[0].wanted
+    assert detail.files[0].priority == 1
+    assert detail.files[1].index == 1
+    assert detail.files[1].name == "b.srt"
+    assert detail.files[1].length == 4000
+    assert detail.files[1].bytes_completed == 3000
+    assert !detail.files[1].wanted
+    assert detail.files[1].priority == -1
+    assert detail.trackers.len() == 2
+    assert detail.trackers[0].id == 0
+    assert detail.trackers[0].tier == 0
+    assert detail.trackers[0].announce == "http://tracker1"
+    assert detail.trackers[0].has_announced
+    assert detail.trackers[0].last_announce_succeeded
+    assert detail.trackers[0].last_announce_result == "Success"
+    assert detail.trackers[0].last_announce_peer_count == 5
+    assert detail.trackers[0].seeder_count == 10
+    assert detail.trackers[0].leecher_count == 4
+    assert detail.trackers[1].announce == "http://tracker2"
+    assert !detail.trackers[1].has_announced
+    assert detail.trackers[1].seeder_count == -1
+    assert detail.trackers[1].leecher_count == -1
+    assert detail.peers.len() == 1
+    assert detail.peers[0].address == "1.2.3.4"
+    assert detail.peers[0].port == 6881u16
+    assert detail.peers[0].client_name == "qBit"
+    assert detail.peers[0].flag_str == "DUI"
+    assert detail.peers[0].is_incoming
+    assert detail.peers[0].progress == 0.5
+    assert detail.peers[0].rate_to_client == 1000
+    assert detail.peers[0].rate_to_peer == 200
+
+    // Missing fields fall back to model defaults; trackers fall back when trackerStats absent.
+    let minimal_v = std.json.decode<std.json.Value>("{\"id\":7,\"name\":\"Minimal\",\"trackers\":[{\"announce\":\"udp://t.example:80\"}]}")?
+    let minimal = bitblood_desktop.client.parse_torrent_detail(minimal_v)
+    assert minimal.summary.id == 7
+    assert minimal.summary.name == "Minimal"
+    assert minimal.summary.metadata_percent_complete == 1.0
+    assert minimal.summary.eta == -1
+    assert minimal.summary.labels.len() == 0
+    assert minimal.seed_ratio_limit == 2.0
+    assert minimal.seed_idle_limit == 30
+    assert minimal.honors_session_limits
+    assert minimal.trackers.len() == 1
+    assert minimal.trackers[0].id == 0
+    assert minimal.trackers[0].announce == "udp://t.example:80"
+    assert minimal.trackers[0].seeder_count == -1
+    assert minimal.files.len() == 0
+    assert minimal.peers.len() == 0
+
+    let empty_detail = bitblood_desktop.client.parse_torrent_detail(std.json.Value.Null)
+    assert empty_detail.summary.id == 0
+    assert empty_detail.files.len() == 0
+    assert bitblood_desktop.client.parse_torrent_summary(std.json.Value.Null).name == ""
+}
+
+// ============================================================================
+// Live HTTP Client Integration Tests
+// ============================================================================
+
+test "live client RPC, CSRF, auth, polling, SSE/ETag, fallback, and REST endpoints" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let state = std.sync.Shared.new_mutex(Captured {})
+        defer std.sync.Shared.release_mutex(move state)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let s = state.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { ClientFixtureApp(s) } {
+                    let outcome: Option<str> = try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                        .None
+                    } catch {
+                        std.sys.IoError { .. } => .Some("fixture server stopped"),
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("fixture route conflict"),
+                    }
+                    outcome
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            let base_url = "http://127.0.0.1:${port}"
+            let profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/transmission/",
+            }
+            let client = bitblood_desktop.client.DaemonClient.new(profile)
+            assert client.rpc_url() == "${base_url}/transmission/rpc"
+            assert client.events_url() == "${base_url}/transmission/events"
+            assert client.api_base_url() == "${base_url}/transmission/"
+
+            // CSRF 409 handshake + retried RPC on a fresh client.
+            let stats_v = client.rpc("session-stats", "{}")?
+            assert client.session_id == "sess-123"
+            assert stats_v.get("activeTorrentCount")?.as_u64() == .Some(2)
+            assert std.sync.Shared.with_mutex(state) { c => c.last_session.clone() } == "sess-123"
+
+            // Protocol error surfacing.
+            let boom_res = try client.rpc("boom", "{}")
+            assert boom_res is .Err(bitblood_desktop.client.Error.Protocol { .. })
+            match boom_res {
+                .Err(bitblood_desktop.client.Error.Protocol { message }) => {
+                    assert message.contains("boom")
+                }
+                _ => assert false,
+            }
+
+            // HTTP error surfacing with JSON error detail.
+            let http_res = try client.rpc("http-500", "{}")
+            match http_res {
+                .Err(bitblood_desktop.client.Error.Http { status, message }) => {
+                    assert status == 500u16
+                    assert message == "server broke"
+                }
+                _ => assert false,
+            }
+
+            // Inspector fetch (found + missing).
+            let detail_opt = client.fetch_inspector(42)?
+            assert detail_opt.is_some()
+            if detail_opt is .Some(detail) {
+                assert detail.summary.id == 42
+                assert detail.summary.name == "Fixture.Torrent"
+                assert detail.files.len() == 2
+                assert detail.trackers.len() == 2
+                assert detail.peers.len() == 1
+                assert detail.magnet_link == "magnet:?xt=urn:btih:hash42"
+            }
+            let inspector_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert inspector_body.contains("\"fields\"")
+            assert inspector_body.contains("\"magnetLink\"")
+            assert client.fetch_inspector(999)?.is_none()
+
+            // Session fetch + save + alt speed.
+            let session = client.fetch_session()?
+            let expected_session_v = std.json.decode<std.json.Value>(FIXTURE_SESSION_ARGS)?
+            let expected_session = bitblood_desktop.client.parse_session_settings(expected_session_v)
+            assert session == expected_session
+
+            let new_session = bitblood_desktop.models.SessionSettings {
+                download_dir: "/new/downloads",
+                alt_speed_enabled: true,
+                seed_ratio_limit: 3.5,
+            }
+            client.save_session(new_session)?
+            let saved_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert saved_body.contains("\"download-dir\":\"/new/downloads\"")
+            assert saved_body.contains("\"alt-speed-enabled\":true")
+            assert saved_body.contains("\"seedRatioLimit\":3.5")
+
+            client.set_alt_speed(false)?
+            let alt_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert alt_body.contains("\"alt-speed-enabled\":false")
+
+            // Torrent actions and removal.
+            client.torrent_action("torrent-start", [42, 43])?
+            let action_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert action_body.contains("\"method\":\"torrent-start\"")
+            assert action_body.contains("\"ids\":[42,43]")
+
+            client.remove_torrents([42], true)?
+            let remove_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert remove_body.contains("\"method\":\"torrent-remove\"")
+            assert remove_body.contains("\"delete-local-data\":true")
+            assert remove_body.contains("\"ids\":[42]")
+
+            // Add torrent via URI and metainfo.
+            let uri_outcome = client.add_torrent_uri("magnet:?xt=urn:btih:aaa", "/dl", ["tv", "4k"], true)?
+            assert uri_outcome.name == "Uri.Torrent"
+            assert !uri_outcome.duplicate
+            let add_uri_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert add_uri_body.contains("\"filename\":\"magnet:?xt=urn:btih:aaa\"")
+            assert add_uri_body.contains("\"download-dir\":\"/dl\"")
+            assert add_uri_body.contains("\"labels\":[\"tv\",\"4k\"]")
+            assert add_uri_body.contains("\"paused\":true")
+
+            let dup_outcome = client.add_torrent_uri("magnet:?xt=urn:btih:dupe", "", [], false)?
+            assert dup_outcome.name == "Dupe.Torrent"
+            assert dup_outcome.duplicate
+
+            let meta_outcome = client.add_torrent_metainfo("QUJD", "fallback.torrent", "", [], false)?
+            assert meta_outcome.name == "Meta.Torrent"
+            assert !meta_outcome.duplicate
+            let add_meta_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert add_meta_body.contains("\"metainfo\":\"QUJD\"")
+            assert add_meta_body.contains("\"paused\":false")
+            assert !add_meta_body.contains("\"download-dir\"")
+
+            // File wanted/priority, tracker, sequential, labels, location.
+            client.set_file_wanted(42, [0, 1], true)?
+            let wanted_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert wanted_body.contains("\"files-wanted\":[0,1]")
+            client.set_file_wanted(42, [1], false)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"files-unwanted\":[1]")
+
+            client.set_file_priority(42, 0, 1)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"priority-high\":[0]")
+            client.set_file_priority(42, 1, -1)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"priority-low\":[1]")
+            client.set_file_priority(42, 2, 0)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"priority-normal\":[2]")
+
+            client.add_tracker(42, "http://tracker.example/announce")?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"trackerAdd\":[\"http://tracker.example/announce\"]")
+            client.remove_tracker(42, 3)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"trackerRemove\":[3]")
+            client.set_sequential(42, true)?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"sequential-download\":true")
+            client.set_labels(42, ["movies", "hd"])?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }.contains("\"labels\":[\"movies\",\"hd\"]")
+            client.move_location(42, "/moved", true)?
+            let move_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert move_body.contains("\"method\":\"torrent-set-location\"")
+            assert move_body.contains("\"location\":\"/moved\"")
+            assert move_body.contains("\"move\":true")
+
+            client.save_torrent_limits(bitblood_desktop.models.TorrentLimitsUpdate {
+                id: 42,
+                download_limited: true,
+                download_limit: 500,
+                upload_limited: true,
+                upload_limit: 250,
+                seed_ratio_mode: 1,
+                seed_ratio_limit: 1.5,
+                seed_idle_mode: 2,
+                seed_idle_limit: 15,
+                honors_session_limits: false,
+            })?
+            let limits_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert limits_body.contains("\"downloadLimited\":true")
+            assert limits_body.contains("\"downloadLimit\":500")
+            assert limits_body.contains("\"uploadLimit\":250")
+            assert limits_body.contains("\"seedRatioMode\":1")
+            assert limits_body.contains("\"seedRatioLimit\":1.5")
+            assert limits_body.contains("\"honorsSessionLimits\":false")
+
+            // REST create torrent.
+            let created = client.create_torrent(bitblood_desktop.models.CreateTorrentRequest {
+                source_path: "/downloads/src",
+                output_path: "/downloads/out.torrent",
+                format: "hybrid",
+                piece_size: 16384,
+                trackers: ["http://t.example/announce"],
+                webseeds: ["http://w.example/file"],
+                comment: "hello",
+                is_private: true,
+            })?
+            assert created.output_path == "/dl/out.torrent"
+            assert created.info_hash == "abc123"
+            let create_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert create_body.contains("\"source_path\":\"/downloads/src\"")
+            assert create_body.contains("\"output_path\":\"/downloads/out.torrent\"")
+            assert create_body.contains("\"format\":\"hybrid\"")
+            assert create_body.contains("\"trackers\":[\"http://t.example/announce\"]")
+            assert create_body.contains("\"webseeds\":[\"http://w.example/file\"]")
+            assert create_body.contains("\"is_private\":true")
+            assert create_body.contains("\"private\":true")
+            let created_v2 = client.create_torrent(bitblood_desktop.models.CreateTorrentRequest {
+                source_path: "/downloads/src",
+                output_path: "/dl/out-v2.torrent",
+                format: "v2",
+            })?
+            assert created_v2.output_path == "/dl/out-v2.torrent"
+            assert created_v2.info_hash == "v2hash"
+
+            // Search + query encoding.
+            let results = client.search_indexers("ubuntu 24", "2000")?
+            assert results.len() == 1
+            assert results[0].title == "Ubuntu 24.04"
+            assert results[0].size_bytes == 1234567
+            assert results[0].seeders == 42
+            assert results[0].peers == 7
+            assert results[0].indexer_name == "MockIdx"
+            assert results[0].magnet_uri == "magnet:?xt=urn:btih:aaa"
+            assert results[0].download_url == "http://dl.example/file"
+            assert results[0].link == "http://link.example/file"
+            assert results[0].category == "2000"
+            assert std.sync.Shared.with_mutex(state) { c => c.last_query.clone() } == "q=ubuntu%2024&cat=2000"
+
+            let results2 = client.search_indexers("only", "")?
+            assert results2.len() == 1
+            assert std.sync.Shared.with_mutex(state) { c => c.last_query.clone() } == "q=only"
+
+            // Raw API request strips a leading slash before joining the base URL.
+            let raw_idx = client.api_request(.Get, "/api/indexers", .None)?
+            assert raw_idx.get_view("indexers").is_some()
+
+            // Indexers CRUD.
+            let indexers = client.load_indexers()?
+            assert indexers.len() == 1
+            assert indexers[0].id == "idx-1"
+            assert indexers[0].name == "Mock Indexer"
+            assert indexers[0].url == "http://idx.example"
+            assert indexers[0].api_key == "secret-key"
+            assert indexers[0].kind == "torznab"
+            assert indexers[0].enabled
+
+            client.add_indexer(bitblood_desktop.models.IndexerEntry {
+                id: "idx-2",
+                name: "Added Indexer",
+                url: "https://added.example",
+                api_key: "added-key",
+                kind: "newznab",
+                enabled: false,
+            })?
+            let idx_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert idx_body.contains("\"id\":\"idx-2\"")
+            assert idx_body.contains("\"kind\":\"newznab\"")
+            assert idx_body.contains("\"categories\":[]")
+            assert idx_body.contains("\"enabled\":false")
+
+            client.add_indexer(bitblood_desktop.models.IndexerEntry {
+                name: "Auto Id Indexer",
+                url: "https://auto.example",
+            })?
+            let auto_idx_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert !auto_idx_body.contains("\"id\"")
+
+            client.delete_indexer("idx/1 x")?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_query.clone() } == "id=idx%2F1%20x"
+
+            // RSS CRUD + poll.
+            let rss = client.load_rss()?
+            assert rss.feeds.len() == 1
+            assert rss.feeds[0].id == "feed-1"
+            assert rss.feeds[0].name == "Fixture Feed"
+            assert rss.feeds[0].url == "http://feed.example/rss"
+            assert rss.feeds[0].interval_secs == 300
+            assert rss.feeds[0].enabled
+            assert rss.feeds[0].last_error == ""
+            assert rss.rules.len() == 1
+            assert rss.rules[0].id == "rule-1"
+            assert rss.rules[0].name == "Fixture Rule"
+            assert rss.rules[0].must_contain == "1080p"
+            assert rss.rules[0].must_not_contain == "cam"
+            assert !rss.rules[0].use_glob
+            assert rss.rules[0].download_dir == "/dl"
+            assert rss.rules[0].label == "tv"
+            assert !rss.rules[0].paused
+
+            client.add_rss_feed(bitblood_desktop.models.RssFeedEntry {
+                id: "feed-2",
+                name: "Added Feed",
+                url: "https://feed.example/new",
+                interval_secs: 600,
+                enabled: true,
+            })?
+            let feed_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert feed_body.contains("\"kind\":\"feed\"")
+            assert feed_body.contains("\"id\":\"feed-2\"")
+            assert feed_body.contains("\"interval_secs\":600")
+
+            client.add_rss_feed(bitblood_desktop.models.RssFeedEntry {
+                name: "Auto Id Feed",
+                url: "https://feed.example/auto",
+            })?
+            let auto_feed_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert !auto_feed_body.contains("\"id\"")
+
+            client.add_rss_rule(bitblood_desktop.models.RssRuleEntry {
+                id: "rule-2",
+                name: "Added Rule",
+                enabled: true,
+                must_contain: "2160p",
+                must_not_contain: "ts",
+                use_glob: true,
+                download_dir: "/dl/4k",
+                label: "movies",
+                paused: true,
+            })?
+            let rule_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert rule_body.contains("\"kind\":\"rule\"")
+            assert rule_body.contains("\"feed_ids\":[]")
+            assert rule_body.contains("\"must_contain\":\"2160p\"")
+            assert rule_body.contains("\"use_glob\":true")
+            assert rule_body.contains("\"paused\":true")
+
+            client.add_rss_rule(bitblood_desktop.models.RssRuleEntry {
+                name: "Auto Id Rule",
+            })?
+            let auto_rule_body = std.sync.Shared.with_mutex(state) { c => c.last_api_body.clone() }
+            assert !auto_rule_body.contains("\"id\"")
+
+            client.delete_rss("rule", "rule 1")?
+            assert std.sync.Shared.with_mutex(state) { c => c.last_query.clone() } == "kind=rule&id=rule%201"
+
+            // API 409 CSRF retry on a fresh client.
+            let api_fresh = bitblood_desktop.client.DaemonClient.new(profile)
+            let poll_pair = api_fresh.poll_rss()?
+            assert poll_pair.0 == 2
+            assert poll_pair.1 == 1
+            assert api_fresh.session_id == "sess-123"
+
+            // SSE snapshot -> ETag cache -> 304 Not Modified -> force_full bypass.
+            let poll_client = bitblood_desktop.client.DaemonClient.new(profile)
+            let p1 = poll_client.poll_snapshot(false)?
+            assert p1 is bitblood_desktop.client.PollResult.Snapshot { .. }
+            if p1 is bitblood_desktop.client.PollResult.Snapshot { snap } {
+                assert snap.used_sse
+                assert snap.stats.active_torrent_count == 2
+                assert snap.stats.download_speed == 1234
+                assert snap.stats.upload_speed == 5678
+                assert snap.session.is_none()
+                assert snap.session_update.is_some()
+                if snap.session_update is .Some(u) {
+                    assert u.alt_speed_enabled == .Some(true)
+                    assert u.alt_speed_down == .Some(11)
+                    assert u.alt_speed_up == .Some(22)
+                    assert u.download_dir == .Some("/downloads")
+                }
+                assert snap.torrents.len() == 1
+                assert snap.torrents[0].id == 42
+                assert snap.torrents[0].labels.len() == 2
+            }
+            assert poll_client.last_events_etag == "\"v7\""
+
+            let p2 = poll_client.poll_snapshot(false)?
+            assert p2 is bitblood_desktop.client.PollResult.NotModified { used_sse: true }
+            assert std.sync.Shared.with_mutex(state) { c => c.last_inm.clone() } == "\"v7\""
+
+            let p3 = poll_client.poll_snapshot(true)?
+            assert p3 is bitblood_desktop.client.PollResult.Snapshot { .. }
+            if p3 is bitblood_desktop.client.PollResult.Snapshot { snap } {
+                assert snap.used_sse
+                assert snap.torrents[0].name == "Fixture.Torrent"
+            }
+
+            // RPC fallback when /events is unavailable (404 -> Transmission polling + CSRF).
+            let fb_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/fallback/",
+            }
+            let fb_client = bitblood_desktop.client.DaemonClient.new(fb_profile)
+            let p4 = fb_client.poll_snapshot(false)?
+            assert fs_is_fallback_snapshot(p4)
+            assert fb_client.session_id == "sess-123"
+            if p4 is bitblood_desktop.client.PollResult.Snapshot { snap } {
+                assert !snap.used_sse
+                assert snap.stats.active_torrent_count == 2
+                assert snap.stats.torrent_count == 3
+                assert snap.stats.download_speed == 1234
+                assert snap.session.is_some()
+                if snap.session is .Some(s) {
+                    assert s.download_dir == "/downloads"
+                    assert s.alt_speed_enabled
+                }
+                assert snap.torrents.len() == 1
+                assert snap.torrents[0].id == 42
+                assert snap.torrents[0].name == "Fixture.Torrent"
+            }
+
+            // Invalid SSE payload falls back to RPC but never saves the ETag.
+            let inv_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/invalid/",
+            }
+            let inv_client = bitblood_desktop.client.DaemonClient.new(inv_profile)
+            let p5 = inv_client.poll_snapshot(false)?
+            assert fs_is_fallback_snapshot(p5)
+            assert inv_client.last_events_etag == ""
+            assert inv_client.session_id == "sess-123"
+
+            // Repeated 409 with the same session id stops retrying after one retry.
+            let loop_client = bitblood_desktop.client.DaemonClient.new(bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/loopcsrf/",
+            })
+            let loop_res = try loop_client.rpc("session-stats", "{}")
+            match loop_res {
+                .Err(bitblood_desktop.client.Error.Http { status, .. }) => assert status == 409u16,
+                _ => assert false,
+            }
+            assert std.sync.Shared.with_mutex(state) { c => c.csrf_calls } == 2u64
+
+            // Network errors propagate instead of falling back to RPC polling.
+            let net_client = bitblood_desktop.client.DaemonClient.new(bitblood_desktop.models.ConnectionProfile {
+                url: "http://127.0.0.1:1",
+                rpc_path: "/transmission/",
+            })
+            let net_res = try net_client.poll_snapshot(false)
+            match net_res {
+                .Err(bitblood_desktop.client.Error.Network { .. }) => (),
+                _ => assert false,
+            }
+
+            // 401 on /events must fail immediately instead of falling back to RPC.
+            let prot_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/protected/",
+            }
+            let prot_client = bitblood_desktop.client.DaemonClient.new(prot_profile)
+            let prot_res = try prot_client.poll_snapshot(false)
+            match prot_res {
+                .Err(bitblood_desktop.client.Error.Http { status, message }) => {
+                    assert status == 401u16
+                    assert message == "unauthorized"
+                }
+                _ => assert false,
+            }
+
+            // Auth headers: X-Api-Key and Basic auth against /authed/rpc.
+            let api_key_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/authed/",
+                api_key: "key-abc",
+            }
+            let api_key_client = bitblood_desktop.client.DaemonClient.new(api_key_profile)
+            let ak_stats = api_key_client.rpc("session-stats", "{}")?
+            assert ak_stats.get("torrentCount")?.as_u64() == .Some(3)
+            assert std.sync.Shared.with_mutex(state) { c => c.last_api_key.clone() } == "key-abc"
+            assert std.sync.Shared.with_mutex(state) { c => c.last_auth.clone() } == ""
+
+            let basic_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/authed/",
+                username: "admin",
+                password: "secret",
+            }
+            let basic_client = bitblood_desktop.client.DaemonClient.new(basic_profile)
+            let _ = basic_client.rpc("session-stats", "{}")?
+            let expected_basic = std.enc.base64_str(std.bytes.of_str("admin:secret"), std.enc.Base64.Standard)
+            assert std.sync.Shared.with_mutex(state) { c => c.last_auth.clone() } == "Basic ${expected_basic}"
+            assert std.sync.Shared.with_mutex(state) { c => c.last_api_key.clone() } == ""
+
+            let bad_auth_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/authed/",
+                username: "admin",
+                password: "wrong",
+            }
+            let bad_auth_client = bitblood_desktop.client.DaemonClient.new(bad_auth_profile)
+            let bad_res = try bad_auth_client.rpc("session-stats", "{}")
+            match bad_res {
+                .Err(bitblood_desktop.client.Error.Http { status, message }) => {
+                    assert status == 401u16
+                    assert message == "unauthorized"
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+priv fn fs_is_fallback_snapshot(r: bitblood_desktop.client.PollResult) -> bool {
+    match r {
+        .Snapshot { snap } => !snap.used_sse,
+        .NotModified { .. } => false,
+    }
+}

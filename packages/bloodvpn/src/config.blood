@@ -2,6 +2,7 @@ namespace bloodvpn.config
 
 // Gluetun-compatible environment & CLI configuration + shared live runtime state.
 
+@derive(Copy)
 pub enum PortForwardMode {
     Off,
     Static,
@@ -9,6 +10,7 @@ pub enum PortForwardMode {
     Pia,
 }
 
+@derive(Copy)
 pub enum TorrentSyncKind {
     None,
     Transmission,
@@ -19,15 +21,15 @@ pub struct VpnConfig {
     pub proxy_only: bool = false,
     pub vpn_provider: str = "custom",
     pub pia_user: str = "",
-    pub pia_pass: str = "",
+    pub pia_pass: std.Redacted<str> = std.Redacted.new(""),
     pub pia_region: str = "aus",
     pub pia_pf_cache_path: str = "/config/pia_pf.json",
     pub wg_conf_path: str = "",
     pub wg_iface: str = "wg0",
-    pub wg_private_key: str = "",
+    pub wg_private_key: std.Redacted<str> = std.Redacted.new(""),
     pub wg_addresses: str = "",
     pub wg_public_key: str = "",
-    pub wg_preshared_key: str = "",
+    pub wg_preshared_key: std.Redacted<str> = std.Redacted.new(""),
     pub wg_endpoint_ip: str = "",
     pub wg_endpoint_port: u16 = 51820u16,
     pub wg_mtu: u16 = 1280u16,
@@ -36,6 +38,7 @@ pub struct VpnConfig {
     pub wg_fwmark: u32 = 51820u32,
 
     pub firewall_enabled: bool = true,
+    pub firewall_teardown_on_exit: bool = false,
     pub lan_subnets: Vec<str> = [],
     pub vpn_input_ports: Vec<u16> = [],
     pub extra_local_ports: Vec<u16> = [],
@@ -48,16 +51,17 @@ pub struct VpnConfig {
     pub port_status_file: str = "/tmp/bloodvpn/forwarded_port",
 
     pub torrent_sync_kind: TorrentSyncKind = TorrentSyncKind.None,
+    pub torrent_sync_explicit_none: bool = false,
     pub torrent_sync_url: str = "",
     pub torrent_sync_user: str = "",
-    pub torrent_sync_pass: str = "",
+    pub torrent_sync_pass: std.Redacted<str> = std.Redacted.new(""),
 
     pub socks5_enabled: bool = true,
     pub socks5_port: u16 = 1080u16,
     pub http_proxy_enabled: bool = true,
     pub http_proxy_port: u16 = 8888u16,
     pub proxy_user: str = "",
-    pub proxy_password: str = "",
+    pub proxy_password: std.Redacted<str> = std.Redacted.new(""),
     pub proxy_bind_vpn_ip: bool = true,
 
     pub control_enabled: bool = true,
@@ -99,7 +103,7 @@ pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
 }
 
 pub fn parse_env_bool(raw: str) -> Option<bool> {
-    let v = bloodvpn_proto.wg_conf.ascii_lower(raw.trim())
+    let v = std.text.ascii_lower_str(raw.trim())
     if v == "1" || v == "true" || v == "on" || v == "yes" {
         return .Some(true)
     }
@@ -115,7 +119,7 @@ pub fn split_csv_nonempty(raw: str) -> Vec<str> {
     for i in 0..parts.len() {
         let t = parts[i].trim()
         if !t.is_empty() {
-            out.push(t.clone())
+            out.push(t)
         }
     }
     out
@@ -134,99 +138,142 @@ pub fn parse_port_csv(raw: str) -> Vec<u16> {
     out
 }
 
-pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
+priv fn lookup_var(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    let i = pairs.len()
+    while i > 0 {
+        i -= 1
+        let (k, v) = pairs[i]
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Pure env-pair parser for `VpnConfig` (enables deterministic unit testing without mutating host env).
+pub fn load_from_pairs(pairs: Vec<(str, str)>) -> VpnConfig {
     let cfg = VpnConfig {}
 
-    if std.sys.Env.var("BLOODVPN_PROXY_ONLY") is .Some(v) {
+    if lookup_var(pairs, "BLOODVPN_PROXY_ONLY") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.proxy_only = b }
     }
-    if std.sys.Env.var("VPN_PROVIDER") is .Some(v) {
-        let p = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
-        if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
-            cfg.vpn_provider = "pia"
+
+    // 1. Parse explicit provider override first.
+    let explicit_provider = false
+    if lookup_var(pairs, "VPN_PROVIDER") is .Some(v) {
+        let p = std.text.ascii_lower_str(v.trim())
+        if !p.is_empty() {
+            explicit_provider = true
+            if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
+                cfg.vpn_provider = "pia"
+            } else {
+                cfg.vpn_provider = p
+            }
         }
-    } else if std.sys.Env.var("VPN_SERVICE_PROVIDER") is .Some(v) {
-        let p = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
-        if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
-            cfg.vpn_provider = "pia"
+    } else if lookup_var(pairs, "VPN_SERVICE_PROVIDER") is .Some(v) {
+        let p = std.text.ascii_lower_str(v.trim())
+        if !p.is_empty() {
+            explicit_provider = true
+            if p == "pia" || p == "private internet access" || p == "privateinternetaccess" {
+                cfg.vpn_provider = "pia"
+            } else {
+                cfg.vpn_provider = p
+            }
         }
     }
-    if std.sys.Env.var("PIA_USER") is .Some(v) {
-        cfg.pia_user = v.trim()
-    } else if std.sys.Env.var("OPENVPN_USER") is .Some(v) {
-        cfg.pia_user = v.trim()
-    }
-    if std.sys.Env.var("PIA_PASS") is .Some(v) {
-        cfg.pia_pass = v.trim()
-    } else if std.sys.Env.var("PIA_PASSWORD") is .Some(v) {
-        cfg.pia_pass = v.trim()
-    } else if std.sys.Env.var("OPENVPN_PASSWORD") is .Some(v) {
-        cfg.pia_pass = v.trim()
-    }
-    if std.sys.Env.var("PIA_REGION") is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() { cfg.pia_region = t }
-    } else if std.sys.Env.var("SERVER_REGIONS") is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() { cfg.pia_region = t }
-    }
-    if std.sys.Env.var("PIA_PF_CACHE_FILE") is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() { cfg.pia_pf_cache_path = t }
-    }
-    if !cfg.pia_user.is_empty() && !cfg.pia_pass.is_empty() && cfg.wg_conf_path.is_empty() && cfg.wg_private_key.is_empty() {
-        cfg.vpn_provider = "pia"
-    }
-    if std.sys.Env.var("WIREGUARD_CONF") is .Some(v) {
+
+    // 2. Load WireGuard config/key fields BEFORE PIA auto-detection.
+    if lookup_var(pairs, "WIREGUARD_CONF") is .Some(v) {
         cfg.wg_conf_path = v.trim()
-    } else if std.sys.Env.var("BLOODVPN_WG_CONF") is .Some(v) {
+    } else if lookup_var(pairs, "BLOODVPN_WG_CONF") is .Some(v) {
         cfg.wg_conf_path = v.trim()
     }
-    if std.sys.Env.var("WIREGUARD_INTERFACE") is .Some(v) {
+    if lookup_var(pairs, "WIREGUARD_INTERFACE") is .Some(v) {
         let t = v.trim()
         if !t.is_empty() { cfg.wg_iface = t }
     }
-    if std.sys.Env.var("WIREGUARD_PRIVATE_KEY") is .Some(v) { cfg.wg_private_key = v.trim() }
-    if std.sys.Env.var("WIREGUARD_ADDRESSES") is .Some(v) { cfg.wg_addresses = v.trim() }
-    if std.sys.Env.var("WIREGUARD_PUBLIC_KEY") is .Some(v) { cfg.wg_public_key = v.trim() }
-    if std.sys.Env.var("WIREGUARD_PRESHARED_KEY") is .Some(v) { cfg.wg_preshared_key = v.trim() }
-    if std.sys.Env.var("VPN_ENDPOINT_IP") is .Some(v) { cfg.wg_endpoint_ip = v.trim() }
-    if std.sys.Env.var("VPN_ENDPOINT_PORT") is .Some(v) {
+    if lookup_var(pairs, "WIREGUARD_PRIVATE_KEY") is .Some(v) {
+        cfg.wg_private_key = std.Redacted.new(v.trim())
+    }
+    if lookup_var(pairs, "WIREGUARD_ADDRESSES") is .Some(v) { cfg.wg_addresses = v.trim() }
+    if lookup_var(pairs, "WIREGUARD_PUBLIC_KEY") is .Some(v) { cfg.wg_public_key = v.trim() }
+    if lookup_var(pairs, "WIREGUARD_PRESHARED_KEY") is .Some(v) {
+        cfg.wg_preshared_key = std.Redacted.new(v.trim())
+    }
+    if lookup_var(pairs, "VPN_ENDPOINT_IP") is .Some(v) { cfg.wg_endpoint_ip = v.trim() }
+    if lookup_var(pairs, "VPN_ENDPOINT_PORT") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(p) {
             if p > 0 && p <= 65535 { cfg.wg_endpoint_port = p.to_u16() }
         }
     }
-    if std.sys.Env.var("WIREGUARD_MTU") is .Some(v) {
+    if lookup_var(pairs, "WIREGUARD_MTU") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(m) {
             if m >= 576 && m <= 9000 { cfg.wg_mtu = m.to_u16() }
         }
     }
-    if std.sys.Env.var("WIREGUARD_DNS") is .Some(v) { cfg.wg_dns = v.trim() }
-    if std.sys.Env.var("WIREGUARD_KEEPALIVE") is .Some(v) {
+    if lookup_var(pairs, "WIREGUARD_DNS") is .Some(v) { cfg.wg_dns = v.trim() }
+    if lookup_var(pairs, "WIREGUARD_KEEPALIVE") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(ka) {
             if ka <= 65535 { cfg.wg_keepalive = ka.to_u16() }
         }
     }
 
-    if std.sys.Env.var("FIREWALL_ENABLED") is .Some(v) {
+    // 3. Load PIA credentials and auto-detect PIA ONLY when provider was not explicitly set
+    //    and no WireGuard conf/private key was provided.
+    if lookup_var(pairs, "PIA_USER") is .Some(v) {
+        cfg.pia_user = v.trim()
+    } else if lookup_var(pairs, "OPENVPN_USER") is .Some(v) {
+        cfg.pia_user = v.trim()
+    }
+    if lookup_var(pairs, "PIA_PASS") is .Some(v) {
+        cfg.pia_pass = std.Redacted.new(v.trim())
+    } else if lookup_var(pairs, "PIA_PASSWORD") is .Some(v) {
+        cfg.pia_pass = std.Redacted.new(v.trim())
+    } else if lookup_var(pairs, "OPENVPN_PASSWORD") is .Some(v) {
+        cfg.pia_pass = std.Redacted.new(v.trim())
+    }
+    if lookup_var(pairs, "PIA_REGION") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_region = t }
+    } else if lookup_var(pairs, "SERVER_REGIONS") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_region = t }
+    }
+    if lookup_var(pairs, "PIA_PF_CACHE_FILE") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { cfg.pia_pf_cache_path = t }
+    }
+    if !explicit_provider
+        && !cfg.pia_user.is_empty()
+        && !cfg.pia_pass.expose().is_empty()
+        && cfg.wg_conf_path.is_empty()
+        && cfg.wg_private_key.expose().is_empty()
+    {
+        cfg.vpn_provider = "pia"
+    }
+
+    if lookup_var(pairs, "FIREWALL_ENABLED") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.firewall_enabled = b }
     }
-    if std.sys.Env.var("FIREWALL_OUTBOUND_SUBNETS") is .Some(v) {
+    if lookup_var(pairs, "FIREWALL_TEARDOWN_ON_EXIT") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) { cfg.firewall_teardown_on_exit = b }
+    }
+    if lookup_var(pairs, "FIREWALL_OUTBOUND_SUBNETS") is .Some(v) {
         cfg.lan_subnets = split_csv_nonempty(v)
     }
-    if std.sys.Env.var("FIREWALL_VPN_INPUT_PORTS") is .Some(v) {
+    if lookup_var(pairs, "FIREWALL_VPN_INPUT_PORTS") is .Some(v) {
         cfg.vpn_input_ports = parse_port_csv(v)
     }
-    if std.sys.Env.var("FIREWALL_LOCAL_PORTS") is .Some(v) {
+    if lookup_var(pairs, "FIREWALL_LOCAL_PORTS") is .Some(v) {
         cfg.extra_local_ports = parse_port_csv(v)
     }
-    if std.sys.Env.var("BLOODVPN_EXEC") is .Some(v) {
+    if lookup_var(pairs, "BLOODVPN_EXEC") is .Some(v) {
         let t = v.trim()
         if !t.is_empty() { cfg.exec_cmd = t }
     }
 
-    if std.sys.Env.var("VPN_PORT_FORWARDING") is .Some(v) {
-        let lower = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
+    if lookup_var(pairs, "VPN_PORT_FORWARDING") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v.trim())
         if lower == "pia" || (cfg.vpn_provider == "pia" && (lower == "on" || lower == "true" || lower == "1")) {
             cfg.port_forward_mode = PortForwardMode.Pia
         } else if lower == "natpmp" || lower == "on" || lower == "true" || lower == "1" {
@@ -242,75 +289,80 @@ pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
         cfg.port_forward_mode = PortForwardMode.Static
     }
 
-    if std.sys.Env.var("NATPMP_GATEWAY") is .Some(v) {
+    if lookup_var(pairs, "NATPMP_GATEWAY") is .Some(v) {
         let t = v.trim()
         if !t.is_empty() { cfg.natpmp_gateway = t }
     }
-    if std.sys.Env.var("VPN_PORT_FORWARDING_STATUS_FILE") is .Some(v) {
+    if lookup_var(pairs, "VPN_PORT_FORWARDING_STATUS_FILE") is .Some(v) {
         let t = v.trim()
         if !t.is_empty() { cfg.port_status_file = t }
     }
 
-    if std.sys.Env.var("TORRENT_SYNC_URL") is .Some(v) {
+    if lookup_var(pairs, "TORRENT_SYNC_URL") is .Some(v) {
         cfg.torrent_sync_url = v.trim()
         if !cfg.torrent_sync_url.is_empty() {
             cfg.torrent_sync_kind = TorrentSyncKind.Transmission
         }
     }
-    if std.sys.Env.var("TORRENT_SYNC_TYPE") is .Some(v) {
-        let lower = bloodvpn_proto.wg_conf.ascii_lower(v.trim())
+    if lookup_var(pairs, "TORRENT_SYNC_TYPE") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v.trim())
         if lower == "qbit" || lower == "qbittorrent" {
             cfg.torrent_sync_kind = TorrentSyncKind.Qbit
+            cfg.torrent_sync_explicit_none = false
         } else if lower == "transmission" || lower == "bitblood" {
             cfg.torrent_sync_kind = TorrentSyncKind.Transmission
+            cfg.torrent_sync_explicit_none = false
         } else if lower == "none" || lower == "off" {
             cfg.torrent_sync_kind = TorrentSyncKind.None
+            cfg.torrent_sync_explicit_none = true
         }
     }
-    if std.sys.Env.var("TORRENT_SYNC_USER") is .Some(v) { cfg.torrent_sync_user = v }
-    if std.sys.Env.var("TORRENT_SYNC_PASSWORD") is .Some(v) { cfg.torrent_sync_pass = v }
+    if lookup_var(pairs, "TORRENT_SYNC_USER") is .Some(v) { cfg.torrent_sync_user = v }
+    if lookup_var(pairs, "TORRENT_SYNC_PASSWORD") is .Some(v) {
+        cfg.torrent_sync_pass = std.Redacted.new(v)
+    }
 
-    if std.sys.Env.var("SOCKS5_ENABLED") is .Some(v) {
+    if lookup_var(pairs, "SOCKS5_ENABLED") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.socks5_enabled = b }
     }
-    if std.sys.Env.var("SOCKS5_PORT") is .Some(v) {
+    if lookup_var(pairs, "SOCKS5_PORT") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(p) {
             if p > 0 && p <= 65535 { cfg.socks5_port = p.to_u16() }
         }
     }
-    if std.sys.Env.var("HTTPPROXY") is .Some(v) {
+    if lookup_var(pairs, "HTTPPROXY") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.http_proxy_enabled = b }
-    } else if std.sys.Env.var("HTTP_PROXY_ENABLED") is .Some(v) {
+    } else if lookup_var(pairs, "HTTP_PROXY_ENABLED") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.http_proxy_enabled = b }
     }
-    if std.sys.Env.var("HTTP_PROXY_PORT") is .Some(v) {
+    if lookup_var(pairs, "HTTP_PROXY_PORT") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(p) {
             if p > 0 && p <= 65535 { cfg.http_proxy_port = p.to_u16() }
         }
     }
-    if std.sys.Env.var("PROXY_USER") is .Some(v) {
+    if lookup_var(pairs, "PROXY_USER") is .Some(v) {
         cfg.proxy_user = v
-    } else if std.sys.Env.var("HTTPPROXY_USER") is .Some(v) {
+    } else if lookup_var(pairs, "HTTPPROXY_USER") is .Some(v) {
         cfg.proxy_user = v
     }
-    if std.sys.Env.var("PROXY_PASSWORD") is .Some(v) {
-        cfg.proxy_password = v
-    } else if std.sys.Env.var("HTTPPROXY_PASSWORD") is .Some(v) {
-        cfg.proxy_password = v
+    if lookup_var(pairs, "PROXY_PASSWORD") is .Some(v) {
+        cfg.proxy_password = std.Redacted.new(v)
+    } else if lookup_var(pairs, "HTTPPROXY_PASSWORD") is .Some(v) {
+        cfg.proxy_password = std.Redacted.new(v)
     }
-    if std.sys.Env.var("PROXY_BIND_VPN_IP") is .Some(v) {
+    if lookup_var(pairs, "PROXY_BIND_VPN_IP") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.proxy_bind_vpn_ip = b }
     }
 
-    if std.sys.Env.var("CONTROL_ENABLED") is .Some(v) {
+    if lookup_var(pairs, "CONTROL_ENABLED") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.control_enabled = b }
     }
-    if std.sys.Env.var("CONTROL_PORT") is .Some(v) {
+    if lookup_var(pairs, "CONTROL_PORT") is .Some(v) {
         if bloodvpn_proto.wg_conf.parse_u64_ascii(v) is .Some(p) {
             if p > 0 && p <= 65535 { cfg.control_port = p.to_u16() }
         }
     }
-    if std.sys.Env.var("PUBLIC_IP_CHECK_URL") is .Some(v) {
+    if lookup_var(pairs, "PUBLIC_IP_CHECK_URL") is .Some(v) {
         let t = v.trim()
         if !t.is_empty() { cfg.public_ip_check_url = t }
     }
@@ -318,23 +370,26 @@ pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
     cfg
 }
 
+pub fn load_from_env() -> VpnConfig needs { std.sys.Env } {
+    load_from_pairs(std.sys.Env.vars())
+}
+
 /// Resolve a `WgConfig` either from `WIREGUARD_CONF` file or from Gluetun-style `WIREGUARD_*` env vars.
-pub fn resolve_wg_config(cfg: VpnConfig) -> Result<bloodvpn_proto.wg_conf.WgConfig, str>
+pub fn resolve_wg_config(config: VpnConfig) -> Result<bloodvpn_proto.wg_conf.WgConfig, str>
 needs { std.sys.Fs } {
-    if !cfg.wg_conf_path.is_empty() {
-        let raw_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(cfg.wg_conf_path)?)
+    if !config.wg_conf_path.is_empty() {
+        let raw_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(config.wg_conf_path)?)
         } catch {
-            _ => .None,
+            std.sys.IoError { kind, path } => .Err("failed to read WireGuard config '${path}' (${kind})"),
+            std.Malformed { at } => .Err("WireGuard config '${config.wg_conf_path}' is not valid UTF-8 at byte ${at}"),
         }
-        let .Some(raw) = raw_opt else {
-            return .Err("failed to read WireGuard config '${cfg.wg_conf_path}'")
-        }
+        let raw = raw_res?
         let parsed = try bloodvpn_proto.wg_conf.parse_wg_conf(raw)
         match parsed {
             .Ok(wg) => {
-                wg.interface_name = cfg.wg_iface.clone()
-                wg.fwmark = cfg.wg_fwmark
+                wg.interface_name = config.wg_iface.clone()
+                wg.fwmark = config.wg_fwmark
                 return .Ok(move wg)
             },
             .Err(e) => return .Err(e.message()),
@@ -342,28 +397,33 @@ needs { std.sys.Fs } {
     }
 
     // Build synthetic `.conf` from Gluetun-compatible environment variables.
-    if cfg.wg_private_key.is_empty() {
+    if config.wg_private_key.expose().is_empty() {
         return .Err("missing WIREGUARD_CONF or WIREGUARD_PRIVATE_KEY")
     }
+    let ep_fmt = if bloodvpn_proto.wg_conf.is_valid_ipv6_literal(config.wg_endpoint_ip) {
+        "[${config.wg_endpoint_ip}]:${config.wg_endpoint_port}"
+    } else {
+        "${config.wg_endpoint_ip}:${config.wg_endpoint_port}"
+    }
     let synth = "[Interface]\n"
-    synth.push("PrivateKey = ${cfg.wg_private_key}\n")
-    synth.push("Address = ${cfg.wg_addresses}\n")
-    if !cfg.wg_dns.is_empty() {
-        synth.push("DNS = ${cfg.wg_dns}\n")
+    synth.push("PrivateKey = ${config.wg_private_key.expose()}\n")
+    synth.push("Address = ${config.wg_addresses}\n")
+    if !config.wg_dns.is_empty() {
+        synth.push("DNS = ${config.wg_dns}\n")
     }
-    synth.push("MTU = ${cfg.wg_mtu}\n\n[Peer]\n")
-    synth.push("PublicKey = ${cfg.wg_public_key}\n")
-    if !cfg.wg_preshared_key.is_empty() {
-        synth.push("PresharedKey = ${cfg.wg_preshared_key}\n")
+    synth.push("MTU = ${config.wg_mtu}\n\n[Peer]\n")
+    synth.push("PublicKey = ${config.wg_public_key}\n")
+    if !config.wg_preshared_key.expose().is_empty() {
+        synth.push("PresharedKey = ${config.wg_preshared_key.expose()}\n")
     }
-    synth.push("Endpoint = ${cfg.wg_endpoint_ip}:${cfg.wg_endpoint_port}\n")
+    synth.push("Endpoint = ${ep_fmt}\n")
     synth.push("AllowedIPs = 0.0.0.0/0, ::/0\n")
-    synth.push("PersistentKeepalive = ${cfg.wg_keepalive}\n")
+    synth.push("PersistentKeepalive = ${config.wg_keepalive}\n")
 
     match try bloodvpn_proto.wg_conf.parse_wg_conf(synth) {
         .Ok(wg) => {
-            wg.interface_name = cfg.wg_iface.clone()
-            wg.fwmark = cfg.wg_fwmark
+            wg.interface_name = config.wg_iface.clone()
+            wg.fwmark = config.wg_fwmark
             .Ok(move wg)
         },
         .Err(e) => .Err(e.message()),

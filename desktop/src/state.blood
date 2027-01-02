@@ -1,0 +1,1800 @@
+namespace bitblood_desktop.state
+
+// ============================================================================
+// Modal & Desktop Side-Effect Enums
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ModalKind {
+    Closed,
+    Connection,
+    AddTorrent,
+    Settings,
+    CreateTorrent,
+    SearchRss,
+    ConfirmDelete { pub ids: Vec<u64>, pub label: str },
+}
+
+@derive(Eq, Show)
+pub enum DesktopSideEffect {
+    PickTorrentFiles,
+    PickCreateSource { pub directory: bool },
+    PickCreateOutput,
+    OpenUrl { pub url: str },
+    RevealFile { pub path: str },
+    Notify { pub title: str, pub body: str },
+    SetDockBadge { pub label: Option<str> },
+    CopyText { pub text: str, pub ok_message: str },
+    SaveProfile { pub profile: bitblood_desktop.models.ConnectionProfile },
+}
+
+// ============================================================================
+// Parsing / Formatting Helpers
+// ============================================================================
+
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return fallback
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => .None,
+    }
+    if parsed is .Some(v) { v } else { fallback }
+}
+
+priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return fallback
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(v) { v } else { fallback }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn fmt_f64(x: f64) -> str {
+    let out = ""
+    out.push_f64_shortest(x)
+    out
+}
+
+priv fn parse_positive_u64_or(raw: str, fallback: u64) -> u64 {
+    let v = parse_u64_or(raw, fallback)
+    if v == 0 { fallback } else { v }
+}
+
+priv fn parse_port_or(raw: str, fallback: u64) -> u64 {
+    let v = parse_positive_u64_or(raw, fallback)
+    if v > 65535 { v = 65535 }
+    v
+}
+
+priv fn parse_list_values(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in bitblood_desktop.models.parse_lines(raw) {
+        let normalized = std.text.replace(line, ",", " ")
+        for part in std.text.split_whitespace(normalized) {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Form Draft Structs
+// ============================================================================
+
+pub struct ConnectionDraft {
+    pub url: ui.TextField = ui.TextField {},
+    pub rpc_path: ui.TextField = ui.TextField {},
+    pub username: ui.TextField = ui.TextField {},
+    pub password: ui.TextField = ui.TextField {},
+    pub api_key: ui.TextField = ui.TextField {},
+}
+
+pub fn ConnectionDraft.from_profile(p: bitblood_desktop.models.ConnectionProfile) -> ConnectionDraft {
+    let d = ConnectionDraft {}
+    d.url.set(p.url)
+    d.rpc_path.set(p.rpc_path)
+    d.username.set(p.username)
+    d.password.set(p.password)
+    d.api_key.set(p.api_key)
+    d
+}
+
+pub fn ConnectionDraft.to_profile(d: ConnectionDraft) -> bitblood_desktop.models.ConnectionProfile {
+    bitblood_desktop.models.ConnectionProfile {
+        url: bitblood_desktop.models.normalize_daemon_url(d.url.value),
+        rpc_path: bitblood_desktop.models.normalize_base_url(d.rpc_path.value),
+        username: std.text.trim(d.username.value),
+        password: d.password.value.clone(),
+        api_key: std.text.trim(d.api_key.value),
+    }
+}
+
+pub struct AddTorrentDraft {
+    pub uri: ui.TextField = ui.TextField {},
+    pub download_dir: ui.TextField = ui.TextField {},
+    pub labels: ui.TextField = ui.TextField {},
+    pub torrent_paths: Vec<str> = [],
+    pub paused: bool = false,
+}
+
+pub struct InspectorDraft {
+    pub new_tracker: ui.TextField = ui.TextField {},
+    pub labels: ui.TextField = ui.TextField {},
+    pub location: ui.TextField = ui.TextField {},
+    pub dl_limit: ui.TextField = ui.TextField {},
+    pub ul_limit: ui.TextField = ui.TextField {},
+    pub ratio_limit: ui.TextField = ui.TextField {},
+    pub idle_limit: ui.TextField = ui.TextField {},
+    pub move_data: bool = true,
+    pub dl_limited: bool = false,
+    pub ul_limited: bool = false,
+    pub ratio_mode: u64 = 0,
+    pub idle_mode: u64 = 0,
+    pub honors_session_limits: bool = true,
+    pub dirty: bool = false,
+}
+
+pub fn InspectorDraft.populate_from_detail(mut d: InspectorDraft, detail: bitblood_desktop.models.TorrentDetail) {
+    d.labels.set(std.text.join(detail.summary.labels, ", "))
+    d.location.set(detail.summary.download_dir)
+    d.dl_limit.set("${detail.download_limit}")
+    d.ul_limit.set("${detail.upload_limit}")
+    d.ratio_limit.set(fmt_f64(detail.seed_ratio_limit))
+    d.idle_limit.set("${detail.seed_idle_limit}")
+    d.move_data = true
+    d.dl_limited = detail.download_limited
+    d.ul_limited = detail.upload_limited
+    d.ratio_mode = detail.seed_ratio_mode
+    d.idle_mode = detail.seed_idle_mode
+    d.honors_session_limits = detail.honors_session_limits
+    d.dirty = false
+}
+
+pub struct SettingsDraft {
+    pub download_dir: ui.TextField = ui.TextField {},
+    pub incomplete_dir: ui.TextField = ui.TextField {},
+    pub incomplete_dir_enabled: bool = false,
+    pub rename_partial_files: bool = false,
+    pub start_added_torrents: bool = true,
+    pub speed_limit_down_enabled: bool = false,
+    pub speed_limit_down: ui.TextField = ui.TextField {},
+    pub speed_limit_up_enabled: bool = false,
+    pub speed_limit_up: ui.TextField = ui.TextField {},
+    pub alt_speed_enabled: bool = false,
+    pub alt_speed_down: ui.TextField = ui.TextField {},
+    pub alt_speed_up: ui.TextField = ui.TextField {},
+    pub alt_speed_time_enabled: bool = false,
+    pub alt_speed_time_begin: ui.TextField = ui.TextField {},
+    pub alt_speed_time_end: ui.TextField = ui.TextField {},
+    pub alt_speed_time_day: u64 = 127,
+    pub download_queue_enabled: bool = true,
+    pub download_queue_size: ui.TextField = ui.TextField {},
+    pub seed_ratio_limited: bool = false,
+    pub seed_ratio_limit: ui.TextField = ui.TextField {},
+    pub idle_seeding_limit_enabled: bool = false,
+    pub idle_seeding_limit: ui.TextField = ui.TextField {},
+    pub peer_port: ui.TextField = ui.TextField {},
+    pub peer_limit_global: ui.TextField = ui.TextField {},
+    pub peer_limit_per_torrent: ui.TextField = ui.TextField {},
+    pub encryption_index: u64 = 1,
+    pub dht_enabled: bool = true,
+    pub pex_enabled: bool = true,
+    pub lpd_enabled: bool = false,
+    pub port_forwarding_enabled: bool = false,
+    pub bind_interface: ui.TextField = ui.TextField {},
+    pub socks5_enabled: bool = false,
+    pub socks5_host: ui.TextField = ui.TextField {},
+    pub socks5_port: ui.TextField = ui.TextField {},
+    pub socks5_username: ui.TextField = ui.TextField {},
+    pub socks5_password: ui.TextField = ui.TextField {},
+    pub blocklist_enabled: bool = false,
+    pub blocklist_url: ui.TextField = ui.TextField {},
+    pub streaming_enabled: bool = true,
+    pub qbit_api_enabled: bool = true,
+    pub script_torrent_done_enabled: bool = false,
+    pub script_torrent_done_filename: ui.TextField = ui.TextField {},
+    pub webhook_url: ui.TextField = ui.TextField {},
+    pub dirty: bool = false,
+}
+
+priv fn encryption_to_index(enc: str) -> u64 {
+    let lower = std.text.ascii_lower_str(enc)
+    if lower == "tolerated" {
+        0
+    } else if lower == "required" {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn index_to_encryption(index: u64) -> str {
+    if index == 0 {
+        "tolerated"
+    } else if index == 2 {
+        "required"
+    } else {
+        "preferred"
+    }
+}
+
+pub fn SettingsDraft.from_settings(s: bitblood_desktop.models.SessionSettings) -> SettingsDraft {
+    let d = SettingsDraft {}
+    d.download_dir.set(s.download_dir)
+    d.incomplete_dir.set(s.incomplete_dir)
+    d.incomplete_dir_enabled = s.incomplete_dir_enabled
+    d.rename_partial_files = s.rename_partial_files
+    d.start_added_torrents = s.start_added_torrents
+    d.speed_limit_down_enabled = s.speed_limit_down_enabled
+    d.speed_limit_down.set("${s.speed_limit_down}")
+    d.speed_limit_up_enabled = s.speed_limit_up_enabled
+    d.speed_limit_up.set("${s.speed_limit_up}")
+    d.alt_speed_enabled = s.alt_speed_enabled
+    d.alt_speed_down.set("${s.alt_speed_down}")
+    d.alt_speed_up.set("${s.alt_speed_up}")
+    d.alt_speed_time_enabled = s.alt_speed_time_enabled
+    d.alt_speed_time_begin.set(bitblood_desktop.models.mins_to_time_str(s.alt_speed_time_begin))
+    d.alt_speed_time_end.set(bitblood_desktop.models.mins_to_time_str(s.alt_speed_time_end))
+    d.alt_speed_time_day = s.alt_speed_time_day
+    d.download_queue_enabled = s.download_queue_enabled
+    d.download_queue_size.set("${s.download_queue_size}")
+    d.seed_ratio_limited = s.seed_ratio_limited
+    d.seed_ratio_limit.set(fmt_f64(s.seed_ratio_limit))
+    d.idle_seeding_limit_enabled = s.idle_seeding_limit_enabled
+    d.idle_seeding_limit.set("${s.idle_seeding_limit}")
+    d.peer_port.set("${s.peer_port}")
+    d.peer_limit_global.set("${s.peer_limit_global}")
+    d.peer_limit_per_torrent.set("${s.peer_limit_per_torrent}")
+    d.encryption_index = encryption_to_index(s.encryption)
+    d.dht_enabled = s.dht_enabled
+    d.pex_enabled = s.pex_enabled
+    d.lpd_enabled = s.lpd_enabled
+    d.port_forwarding_enabled = s.port_forwarding_enabled
+    d.bind_interface.set(s.bind_interface)
+    d.socks5_enabled = s.socks5_enabled
+    d.socks5_host.set(s.socks5_host)
+    d.socks5_port.set("${s.socks5_port}")
+    d.socks5_username.set(s.socks5_username)
+    d.socks5_password.set(s.socks5_password)
+    d.blocklist_enabled = s.blocklist_enabled
+    d.blocklist_url.set(s.blocklist_url)
+    d.streaming_enabled = s.streaming_enabled
+    d.qbit_api_enabled = s.qbit_api_enabled
+    d.script_torrent_done_enabled = s.script_torrent_done_enabled
+    d.script_torrent_done_filename.set(s.script_torrent_done_filename)
+    d.webhook_url.set(s.webhook_url)
+    d.dirty = false
+    d
+}
+
+pub fn SettingsDraft.to_settings(d: SettingsDraft) -> bitblood_desktop.models.SessionSettings {
+    let queue_size = max_u64(1, parse_positive_u64_or(d.download_queue_size.value, 5))
+    let idle_limit = max_u64(1, parse_positive_u64_or(d.idle_seeding_limit.value, 30))
+    let peer_global = max_u64(1, parse_positive_u64_or(d.peer_limit_global.value, 240))
+    let peer_per = max_u64(1, parse_positive_u64_or(d.peer_limit_per_torrent.value, 60))
+    let peer_port = parse_port_or(d.peer_port.value, 33022).to_u16()
+    let socks_port = parse_port_or(d.socks5_port.value, 1080).to_u16()
+    let ratio_limit = parse_f64_or(d.seed_ratio_limit.value, 0.0)
+    let ratio = if ratio_limit < 0.0 { 0.0 } else { ratio_limit }
+    bitblood_desktop.models.SessionSettings {
+        download_dir: std.text.trim(d.download_dir.value),
+        incomplete_dir: std.text.trim(d.incomplete_dir.value),
+        incomplete_dir_enabled: d.incomplete_dir_enabled,
+        rename_partial_files: d.rename_partial_files,
+        start_added_torrents: d.start_added_torrents,
+        speed_limit_down_enabled: d.speed_limit_down_enabled,
+        speed_limit_down: parse_u64_or(d.speed_limit_down.value, 0),
+        speed_limit_up_enabled: d.speed_limit_up_enabled,
+        speed_limit_up: parse_u64_or(d.speed_limit_up.value, 0),
+        alt_speed_enabled: d.alt_speed_enabled,
+        alt_speed_down: parse_u64_or(d.alt_speed_down.value, 0),
+        alt_speed_up: parse_u64_or(d.alt_speed_up.value, 0),
+        alt_speed_time_enabled: d.alt_speed_time_enabled,
+        alt_speed_time_begin: bitblood_desktop.models.time_str_to_mins(d.alt_speed_time_begin.value),
+        alt_speed_time_end: bitblood_desktop.models.time_str_to_mins(d.alt_speed_time_end.value),
+        alt_speed_time_day: d.alt_speed_time_day,
+        download_queue_enabled: d.download_queue_enabled,
+        download_queue_size: queue_size,
+        seed_ratio_limited: d.seed_ratio_limited,
+        seed_ratio_limit: ratio,
+        idle_seeding_limit_enabled: d.idle_seeding_limit_enabled,
+        idle_seeding_limit: idle_limit,
+        peer_port: peer_port,
+        peer_limit_global: peer_global,
+        peer_limit_per_torrent: peer_per,
+        encryption: index_to_encryption(d.encryption_index),
+        dht_enabled: d.dht_enabled,
+        pex_enabled: d.pex_enabled,
+        lpd_enabled: d.lpd_enabled,
+        port_forwarding_enabled: d.port_forwarding_enabled,
+        bind_interface: std.text.trim(d.bind_interface.value),
+        socks5_enabled: d.socks5_enabled,
+        socks5_host: std.text.trim(d.socks5_host.value),
+        socks5_port: socks_port,
+        socks5_username: d.socks5_username.value.clone(),
+        socks5_password: d.socks5_password.value.clone(),
+        blocklist_enabled: d.blocklist_enabled,
+        blocklist_url: std.text.trim(d.blocklist_url.value),
+        streaming_enabled: d.streaming_enabled,
+        qbit_api_enabled: d.qbit_api_enabled,
+        script_torrent_done_enabled: d.script_torrent_done_enabled,
+        script_torrent_done_filename: std.text.trim(d.script_torrent_done_filename.value),
+        webhook_url: std.text.trim(d.webhook_url.value),
+    }
+}
+
+pub struct CreateTorrentDraft {
+    pub source_path: ui.TextField = ui.TextField {},
+    pub output_path: ui.TextField = ui.TextField {},
+    pub piece_size: ui.TextField = ui.TextField {},
+    pub trackers: ui.TextField = ui.TextField {},
+    pub webseeds: ui.TextField = ui.TextField {},
+    pub comment: ui.TextField = ui.TextField {},
+    pub format_index: u64 = 0,
+    pub is_private: bool = false,
+}
+
+pub struct SearchRssDraft {
+    pub search_query: ui.TextField = ui.TextField {},
+    pub search_category: ui.TextField = ui.TextField {},
+    pub idx_name: ui.TextField = ui.TextField {},
+    pub idx_url: ui.TextField = ui.TextField {},
+    pub idx_api_key: ui.TextField = ui.TextField {},
+    pub rss_feed_name: ui.TextField = ui.TextField {},
+    pub rss_feed_url: ui.TextField = ui.TextField {},
+    pub rss_feed_interval: ui.TextField = ui.TextField {},
+    pub rss_rule_name: ui.TextField = ui.TextField {},
+    pub rss_rule_must: ui.TextField = ui.TextField {},
+    pub rss_rule_must_not: ui.TextField = ui.TextField {},
+    pub rss_rule_label: ui.TextField = ui.TextField {},
+    pub rss_rule_dir: ui.TextField = ui.TextField {},
+    pub idx_kind_index: u64 = 0,
+    pub rss_rule_glob: bool = false,
+    pub rss_rule_paused: bool = false,
+    pub searching: bool = false,
+    pub polling_rss: bool = false,
+}
+
+// ============================================================================
+// Field IDs & Messages
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FieldId {
+    Search,
+    ConnUrl,
+    ConnRpcPath,
+    ConnUser,
+    ConnPass,
+    ConnApiKey,
+    AddUri,
+    AddDir,
+    AddLabels,
+    InspNewTracker,
+    InspLabels,
+    InspLocation,
+    InspDlLimit,
+    InspUlLimit,
+    InspRatioLimit,
+    InspIdleLimit,
+    SetDlDir,
+    SetIncDir,
+    SetDlLim,
+    SetUlLim,
+    SetAltDl,
+    SetAltUl,
+    SetAltBegin,
+    SetAltEnd,
+    SetQueueSize,
+    SetRatioLim,
+    SetIdleLim,
+    SetPeerPort,
+    SetPeerGlobal,
+    SetPeerPer,
+    SetBindInterface,
+    SetSocks5Host,
+    SetSocks5Port,
+    SetSocks5User,
+    SetSocks5Pass,
+    SetBlocklistUrl,
+    SetScriptPath,
+    SetWebhookUrl,
+    CreateSource,
+    CreateOutput,
+    CreatePieceSize,
+    CreateTrackers,
+    CreateWebseeds,
+    CreateComment,
+    SearchQuery,
+    SearchCategory,
+    IdxName,
+    IdxUrl,
+    IdxApiKey,
+    RssFeedName,
+    RssFeedUrl,
+    RssFeedInterval,
+    RssRuleName,
+    RssRuleMust,
+    RssRuleMustNot,
+    RssRuleLabel,
+    RssRuleDir,
+}
+
+pub enum Msg {
+    Noop,
+    FieldChanged { pub id: FieldId, pub change: ui.FieldChange },
+    PollTick,
+    TickToasts { pub dt_ms: u32 },
+    WorkerBatch { pub events: Vec<bitblood_desktop.models.WorkerEvent> },
+    WorkerEventMsg { pub event: bitblood_desktop.models.WorkerEvent },
+    ForceRefresh,
+    ToggleTheme,
+    ToggleAltSpeed,
+    SetStatusFilter { pub filter: bitblood_desktop.models.StatusFilter },
+    SetStatusFilterIndex { pub index: u64 },
+    SetLabelFilter { pub label: str },
+    ToggleSortMenu,
+    SetSortBy { pub sort_by: bitblood_desktop.models.SortBy },
+    SetSortIndex { pub index: u64 },
+    ToggleSortDir,
+    ToggleSelectOne { pub id: u64 },
+    ToggleSelectAllVisible,
+    TorrentAction { pub method: str, pub id: u64 },
+    BulkAction { pub method: str },
+    RequestRemove { pub ids: Vec<u64>, pub delete_local_data: bool, pub label: str },
+    ConfirmDeleteAction,
+    CloseModal,
+    OpenConnectionModal,
+    SubmitConnection,
+    OpenAddModal { pub prefill_uri: str },
+    PickTorrentFiles,
+    PickedTorrentFiles { pub paths: Vec<str> },
+    ClearPickedTorrentFiles,
+    ToggleAddPaused,
+    SubmitAddTorrent,
+    OpenInspector { pub id: u64 },
+    CloseInspector,
+    SetInspectorTab { pub index: u64 },
+    CopyMagnet,
+    RevealDownloadDir { pub path: str },
+    ToggleSequential { pub id: u64, pub enabled: bool },
+    QueueMove { pub method: str, pub id: u64 },
+    SaveInspectorLabels,
+    ToggleInspMoveData,
+    MoveInspectorLocation,
+    ToggleInspDlLimited,
+    ToggleInspUlLimited,
+    SetInspRatioMode { pub mode: u64 },
+    SetInspIdleMode { pub mode: u64 },
+    ToggleInspHonorsLimits,
+    SaveInspectorLimits,
+    SetFileWanted { pub id: u64, pub file_index: u64, pub wanted: bool },
+    SetAllFilesWanted { pub id: u64, pub wanted: bool },
+    SetFilePriority { pub id: u64, pub file_index: u64, pub priority: i64 },
+    StreamFile { pub id: u64, pub file_index: u64 },
+    CopyStreamUrl { pub id: u64, pub file_index: u64 },
+    AddTracker,
+    RemoveTracker { pub id: u64, pub tracker_id: u64 },
+    OpenSettingsModal,
+    ToggleSettingFlag { pub key: str },
+    ToggleSettingDayBit { pub bit: u64 },
+    SetSettingEncryption { pub index: u64 },
+    SubmitSettings,
+    OpenCreateModal,
+    PickCreateSource { pub directory: bool },
+    PickedCreateSource { pub path: str },
+    PickCreateOutput,
+    PickedCreateOutput { pub path: str },
+    SetCreateFormat { pub index: u64 },
+    ToggleCreatePrivate,
+    SubmitCreateTorrent,
+    OpenSearchRssModal { pub tab: bitblood_desktop.models.SearchRssTab },
+    SetSearchRssTab { pub index: u64 },
+    RunSearch,
+    DownloadSearchResult { pub index: u64 },
+    SetIndexerKind { pub index: u64 },
+    SubmitAddIndexer,
+    DeleteIndexer { pub id: str },
+    SubmitAddRssFeed,
+    ToggleRssRuleGlob,
+    ToggleRssRulePaused,
+    SubmitAddRssRule,
+    DeleteRss { pub kind: str, pub id: str },
+    PollRssNow,
+    DismissToast { pub id: u64 },
+    DesktopEffectError { pub message: str },
+}
+
+// ============================================================================
+// Main Application State
+// ============================================================================
+
+pub struct AppState {
+    pub profile: bitblood_desktop.models.ConnectionProfile = bitblood_desktop.models.ConnectionProfile {},
+    pub connection: bitblood_desktop.models.ConnectionState = .Connecting,
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark,
+    pub stats: bitblood_desktop.models.SessionStats = bitblood_desktop.models.SessionStats {},
+    pub session: bitblood_desktop.models.SessionSettings = bitblood_desktop.models.SessionSettings {},
+    pub torrents: Vec<bitblood_desktop.models.TorrentSummary> = [],
+    pub known_finished_ids: Vec<u64> = [],
+    pub initialized_finished_tracking: bool = false,
+    pub search_field: ui.TextField = ui.TextField {},
+    pub status_filter: bitblood_desktop.models.StatusFilter = .All,
+    pub label_filter: str = "",
+    pub sort_by: bitblood_desktop.models.SortBy = .Added,
+    pub sort_asc: bool = false,
+    pub sort_menu_open: bool = false,
+    pub selected_ids: Vec<u64> = [],
+    pub inspected_id: Option<u64> = .None,
+    pub inspected_detail: Option<bitblood_desktop.models.TorrentDetail> = .None,
+    pub inspector_tab: bitblood_desktop.models.InspectorTab = .Info,
+    pub inspector_draft: InspectorDraft = InspectorDraft {},
+    pub modal: ModalKind = .Closed,
+    pub conn_draft: ConnectionDraft = ConnectionDraft {},
+    pub add_draft: AddTorrentDraft = AddTorrentDraft {},
+    pub settings_draft: SettingsDraft = SettingsDraft {},
+    pub create_draft: CreateTorrentDraft = CreateTorrentDraft {},
+    pub search_rss_tab: bitblood_desktop.models.SearchRssTab = .Search,
+    pub search_rss_draft: SearchRssDraft = SearchRssDraft {},
+    pub search_results: Vec<bitblood_desktop.models.SearchResultItem> = [],
+    pub indexers: Vec<bitblood_desktop.models.IndexerEntry> = [],
+    pub rss: bitblood_desktop.models.RssStateSnapshot = bitblood_desktop.models.RssStateSnapshot {},
+    pub toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new(),
+    pub pending_commands: Vec<bitblood_desktop.models.WorkerCommand> = [],
+    pub pending_effects: Vec<DesktopSideEffect> = [],
+    pub last_badge_count: Option<u64> = .None,
+    pub poll_in_flight: bool = false,
+    pub poll_backoff_ms: u64 = 2000,
+    pub poll_backoff_wait_ms: u64 = 0,
+    pub conn_epoch: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StatusCounts {
+    pub all: u64 = 0,
+    pub downloading: u64 = 0,
+    pub seeding: u64 = 0,
+    pub queued: u64 = 0,
+    pub stopped: u64 = 0,
+    pub error: u64 = 0,
+}
+
+pub fn AppState.new(profile: bitblood_desktop.models.ConnectionProfile) -> AppState {
+    let state = AppState { profile: profile.clone() }
+    state.conn_draft = ConnectionDraft.from_profile(profile)
+    state.pending_commands.push(bitblood_desktop.models.WorkerCommand.Configure {
+        profile: profile.clone(),
+        conn_epoch: state.conn_epoch,
+    })
+    state
+}
+
+// ============================================================================
+// Pure Queries / Helpers
+// ============================================================================
+
+pub fn take_commands(mut state: AppState) -> Vec<bitblood_desktop.models.WorkerCommand> {
+    std.mem.take(mut state.pending_commands)
+}
+
+pub fn take_effects(mut state: AppState) -> Vec<DesktopSideEffect> {
+    std.mem.take(mut state.pending_effects)
+}
+
+priv fn queue_refresh(mut state: AppState, force_full: bool) {
+    state.poll_in_flight = true
+    state.pending_commands.push(bitblood_desktop.models.WorkerCommand.Refresh {
+        force_full: force_full,
+        inspected_id: state.inspected_id,
+        conn_epoch: state.conn_epoch,
+    })
+}
+
+pub fn push_toast(mut state: AppState, tone: ui.kit.ToastTone, title: str, detail: str) {
+    let _ = state.toasts.push(tone, title.clone(), detail.clone(), ui.kit.DEFAULT_TOAST_TTL_MS, true)
+}
+
+pub fn is_selected(state: AppState, id: u64) -> bool {
+    state.selected_ids.contains(id)
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    let a_nan = std.f64.is_nan(a)
+    let b_nan = std.f64.is_nan(b)
+    if a_nan && b_nan {
+        .Equal
+    } else if a_nan {
+        .Less
+    } else if b_nan {
+        .Greater
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn reverse_ordering(o: std.Ordering) -> std.Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn compare_torrents(
+    a: bitblood_desktop.models.TorrentSummary,
+    b: bitblood_desktop.models.TorrentSummary,
+    sort_by: bitblood_desktop.models.SortBy,
+    asc: bool,
+) -> std.Ordering {
+    let primary = match sort_by {
+        .Name => std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name)),
+        .Progress => cmp_f64(a.percent_done, b.percent_done),
+        .Size => cmp_u64(a.total_size, b.total_size),
+        .Down => cmp_u64(a.rate_download, b.rate_download),
+        .Up => cmp_u64(a.rate_upload, b.rate_upload),
+        .Ratio => cmp_f64(a.upload_ratio, b.upload_ratio),
+        .Added => cmp_u64(a.added_date, b.added_date),
+    }
+    if primary is .Equal {
+        return cmp_u64(a.id, b.id)
+    }
+    if asc { primary } else { reverse_ordering(primary) }
+}
+
+pub fn filtered_torrents(state: AppState) -> Vec<bitblood_desktop.models.TorrentSummary> {
+    let query = std.text.ascii_lower_str(std.text.trim(state.search_field.value))
+    let sort_by = state.sort_by
+    let sort_asc = state.sort_asc
+    let out: Vec<bitblood_desktop.models.TorrentSummary> = []
+    for t in state.torrents {
+        if !bitblood_desktop.models.matches_status_filter(t, state.status_filter) {
+            continue
+        }
+        if !state.label_filter.is_empty() && !t.labels.contains(state.label_filter) {
+            continue
+        }
+        if !query.is_empty() {
+            let hay = "${t.name} ${t.hash_string} ${t.download_dir} "
+            for l in t.labels {
+                hay.push(l)
+                hay.push(" ")
+            }
+            let lower = std.text.ascii_lower_str(hay)
+            if !lower.contains(query) {
+                continue
+            }
+        }
+        out.push(t.clone())
+    }
+    out.sort_by { a, b => compare_torrents(a, b, sort_by, sort_asc) }
+    out
+}
+
+pub fn compute_status_counts(state: AppState) -> StatusCounts {
+    let counts = StatusCounts {}
+    counts.all = state.torrents.len()
+    for t in state.torrents {
+        if bitblood_desktop.models.matches_status_filter(t, .Downloading) {
+            counts.downloading += 1
+        }
+        if bitblood_desktop.models.matches_status_filter(t, .Seeding) {
+            counts.seeding += 1
+        }
+        if bitblood_desktop.models.matches_status_filter(t, .Queued) {
+            counts.queued += 1
+        }
+        if bitblood_desktop.models.matches_status_filter(t, .Stopped) {
+            counts.stopped += 1
+        }
+        if bitblood_desktop.models.matches_status_filter(t, .Error) {
+            counts.error += 1
+        }
+    }
+    counts
+}
+
+pub fn collect_sorted_labels(state: AppState) -> Vec<str> {
+    let labels: Vec<str> = []
+    for t in state.torrents {
+        for l in t.labels {
+            let trimmed = std.text.trim(l)
+            if !trimmed.is_empty() && !labels.contains(trimmed) {
+                labels.push(trimmed)
+            }
+        }
+    }
+    labels.sort()
+    labels
+}
+
+priv fn profile_json_str(root: std.json.Value, key: str) -> Option<str> {
+    if root.get_view(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+pub fn encode_profile_json(p: bitblood_desktop.models.ConnectionProfile) -> str {
+    "{\"url\":${std.json.encode(p.url)},\"rpc_path\":${std.json.encode(p.rpc_path)},\"username\":${std.json.encode(p.username)},\"password\":${std.json.encode(p.password)},\"api_key\":${std.json.encode(p.api_key)}}"
+}
+
+pub fn decode_profile_json(raw: str) -> Option<bitblood_desktop.models.ConnectionProfile> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed else {
+        return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let p = bitblood_desktop.models.ConnectionProfile {}
+    if profile_json_str(root, "url") is .Some(v) { p.url = v }
+    if profile_json_str(root, "rpc_path") is .Some(v) { p.rpc_path = v }
+    if profile_json_str(root, "username") is .Some(v) { p.username = v }
+    if profile_json_str(root, "password") is .Some(v) { p.password = v }
+    if profile_json_str(root, "api_key") is .Some(v) { p.api_key = v }
+    .Some(p)
+}
+
+// ============================================================================
+// Internal State Helpers
+// ============================================================================
+
+priv fn close_inspector(mut state: AppState) {
+    state.inspected_id = .None
+    state.inspected_detail = .None
+    state.inspector_draft = InspectorDraft {}
+}
+
+priv fn remove_ids_from_ui(mut state: AppState, ids: Vec<u64>) {
+    let kept: Vec<u64> = []
+    for i in 0..state.selected_ids.len() {
+        let id = state.selected_ids[i]
+        if !ids.contains(id) {
+            kept.push(id)
+        }
+    }
+    state.selected_ids = kept
+    if state.inspected_id is .Some(iid) && ids.contains(iid) {
+        close_inspector(mut state)
+    }
+}
+
+priv fn torrent_is_complete(t: bitblood_desktop.models.TorrentSummary) -> bool {
+    t.is_finished || (t.percent_done >= 1.0 && t.left_until_done == 0)
+}
+
+priv fn process_completion_notifications(mut state: AppState) {
+    let notify_names: Vec<str> = []
+    if state.initialized_finished_tracking {
+        for t in state.torrents {
+            if torrent_is_complete(t) && !state.known_finished_ids.contains(t.id) {
+                notify_names.push(t.name.clone())
+            }
+        }
+    }
+    let new_known: Vec<u64> = []
+    for t in state.torrents {
+        if torrent_is_complete(t) && !new_known.contains(t.id) {
+            new_known.push(t.id)
+        }
+    }
+    state.known_finished_ids = new_known
+    state.initialized_finished_tracking = true
+    for name in notify_names {
+        state.pending_effects.push(DesktopSideEffect.Notify {
+            title: "Torrent complete",
+            body: name.clone(),
+        })
+    }
+}
+
+priv fn update_dock_badge(mut state: AppState) {
+    let count = state.stats.active_torrent_count
+    if state.last_badge_count != .Some(count) {
+        state.last_badge_count = .Some(count)
+        let label: Option<str> = if count > 0 { .Some("${count}") } else { .None }
+        state.pending_effects.push(DesktopSideEffect.SetDockBadge { label: label })
+    }
+}
+
+priv fn apply_partial_session_update(mut session: bitblood_desktop.models.SessionSettings, u: bitblood_desktop.models.PartialSessionUpdate) {
+    if u.alt_speed_enabled is .Some(v) { session.alt_speed_enabled = v }
+    if u.alt_speed_down is .Some(v) { session.alt_speed_down = v }
+    if u.alt_speed_up is .Some(v) { session.alt_speed_up = v }
+    if u.speed_limit_down is .Some(v) { session.speed_limit_down = v }
+    if u.speed_limit_down_enabled is .Some(v) { session.speed_limit_down_enabled = v }
+    if u.speed_limit_up is .Some(v) { session.speed_limit_up = v }
+    if u.speed_limit_up_enabled is .Some(v) { session.speed_limit_up_enabled = v }
+    if u.download_dir is .Some(v) { session.download_dir = v.clone() }
+}
+
+priv fn prune_selected_ids(mut state: AppState) {
+    let kept: Vec<u64> = []
+    for id in state.selected_ids {
+        let exists = for t in state.torrents {
+            if t.id == id { break true }
+        } else {
+            false
+        }
+        if exists {
+            kept.push(id)
+        }
+    }
+    state.selected_ids = kept
+}
+
+priv fn handle_worker_event(mut state: AppState, move event: bitblood_desktop.models.WorkerEvent) {
+    if event.conn_epoch() != state.conn_epoch {
+        return
+    }
+    match move event {
+        .Snapshot { snap } => {
+            let used_sse = snap.used_sse
+            state.stats = snap.stats
+            state.torrents = snap.torrents
+            if snap.session is .Some(s) {
+                state.session = s
+            }
+            if snap.session_update is .Some(u) {
+                apply_partial_session_update(mut state.session, u)
+            }
+            state.connection = if used_sse { .Live } else { .Polling }
+            state.poll_in_flight = false
+            state.poll_backoff_ms = 2000
+            state.poll_backoff_wait_ms = 0
+            prune_selected_ids(mut state)
+            process_completion_notifications(mut state)
+            update_dock_badge(mut state)
+        },
+        .NotModified { used_sse } => {
+            state.connection = if used_sse { .Live } else { .Polling }
+            state.poll_in_flight = false
+            state.poll_backoff_ms = 2000
+            state.poll_backoff_wait_ms = 0
+        },
+        .ConnectionError { message } => {
+            let was_offline = match state.connection {
+                .Offline { error: _ } => true,
+                _ => false,
+            }
+            state.connection = .Offline { error: message.clone() }
+            state.poll_in_flight = false
+            if was_offline {
+                let next = state.poll_backoff_ms * 2
+                state.poll_backoff_ms = if next > 15000u64 { 15000u64 } else { next }
+            } else {
+                state.poll_backoff_ms = 2000
+            }
+            state.poll_backoff_wait_ms = state.poll_backoff_ms
+            if !was_offline {
+                push_toast(mut state, ui.kit.ToastTone.Error, message, "")
+            }
+        },
+        .InspectorLoaded { detail } => {
+            let detail_id = detail.summary.id
+            if state.inspected_id != .Some(detail_id) {
+                return
+            }
+            if !state.inspector_draft.dirty {
+                state.inspector_draft.populate_from_detail(detail)
+                state.inspected_detail = .Some(detail)
+            } else {
+                state.inspected_detail = .Some(detail)
+            }
+        },
+        .InspectorMissing { id } => {
+            if state.inspected_id == .Some(id) {
+                close_inspector(mut state)
+            }
+        },
+        .SessionLoaded { settings } => {
+            if !state.settings_draft.dirty {
+                state.settings_draft = SettingsDraft.from_settings(settings)
+            }
+            state.session = settings
+        },
+        .ActionOk { message, refresh } => {
+            push_toast(mut state, ui.kit.ToastTone.Success, message, "")
+            if refresh {
+                queue_refresh(mut state, true)
+            }
+        },
+        .ActionErr { message } => {
+            state.search_rss_draft.searching = false
+            state.search_rss_draft.polling_rss = false
+            push_toast(mut state, ui.kit.ToastTone.Error, message, "")
+        },
+        .TorrentCreated { resp } => {
+            if state.modal is .CreateTorrent {
+                state.create_draft = CreateTorrentDraft {}
+                state.modal = .Closed
+            }
+            let title = "Created .torrent: ${resp.output_path}"
+            let detail = if resp.info_hash.is_empty() { "" } else { resp.info_hash.clone() }
+            push_toast(mut state, ui.kit.ToastTone.Success, title, detail)
+            queue_refresh(mut state, true)
+        },
+        .SearchResults { items } => {
+            state.search_results = items
+            state.search_rss_draft.searching = false
+        },
+        .IndexersLoaded { items } => {
+            state.indexers = items
+        },
+        .RssLoaded { rss } => {
+            state.rss = rss
+            state.search_rss_draft.polling_rss = false
+        },
+    }
+}
+
+priv fn apply_field_change(mut state: AppState, id: FieldId, move change: ui.FieldChange) {
+    match id {
+        .Search => { let _ = state.search_field.apply_change(change) },
+        .ConnUrl => { let _ = state.conn_draft.url.apply_change(change) },
+        .ConnRpcPath => { let _ = state.conn_draft.rpc_path.apply_change(change) },
+        .ConnUser => { let _ = state.conn_draft.username.apply_change(change) },
+        .ConnPass => { let _ = state.conn_draft.password.apply_change(change) },
+        .ConnApiKey => { let _ = state.conn_draft.api_key.apply_change(change) },
+        .AddUri => { let _ = state.add_draft.uri.apply_change(change) },
+        .AddDir => { let _ = state.add_draft.download_dir.apply_change(change) },
+        .AddLabels => { let _ = state.add_draft.labels.apply_change(change) },
+        .InspNewTracker => {
+            let _ = state.inspector_draft.new_tracker.apply_change(change)
+        },
+        .InspLabels => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.labels.apply_change(change)
+        },
+        .InspLocation => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.location.apply_change(change)
+        },
+        .InspDlLimit => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.dl_limit.apply_change(change)
+        },
+        .InspUlLimit => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.ul_limit.apply_change(change)
+        },
+        .InspRatioLimit => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.ratio_limit.apply_change(change)
+        },
+        .InspIdleLimit => {
+            state.inspector_draft.dirty = true
+            let _ = state.inspector_draft.idle_limit.apply_change(change)
+        },
+        .SetDlDir => { let _ = state.settings_draft.download_dir.apply_change(change); state.settings_draft.dirty = true },
+        .SetIncDir => { let _ = state.settings_draft.incomplete_dir.apply_change(change); state.settings_draft.dirty = true },
+        .SetDlLim => { let _ = state.settings_draft.speed_limit_down.apply_change(change); state.settings_draft.dirty = true },
+        .SetUlLim => { let _ = state.settings_draft.speed_limit_up.apply_change(change); state.settings_draft.dirty = true },
+        .SetAltDl => { let _ = state.settings_draft.alt_speed_down.apply_change(change); state.settings_draft.dirty = true },
+        .SetAltUl => { let _ = state.settings_draft.alt_speed_up.apply_change(change); state.settings_draft.dirty = true },
+        .SetAltBegin => { let _ = state.settings_draft.alt_speed_time_begin.apply_change(change); state.settings_draft.dirty = true },
+        .SetAltEnd => { let _ = state.settings_draft.alt_speed_time_end.apply_change(change); state.settings_draft.dirty = true },
+        .SetQueueSize => { let _ = state.settings_draft.download_queue_size.apply_change(change); state.settings_draft.dirty = true },
+        .SetRatioLim => { let _ = state.settings_draft.seed_ratio_limit.apply_change(change); state.settings_draft.dirty = true },
+        .SetIdleLim => { let _ = state.settings_draft.idle_seeding_limit.apply_change(change); state.settings_draft.dirty = true },
+        .SetPeerPort => { let _ = state.settings_draft.peer_port.apply_change(change); state.settings_draft.dirty = true },
+        .SetPeerGlobal => { let _ = state.settings_draft.peer_limit_global.apply_change(change); state.settings_draft.dirty = true },
+        .SetPeerPer => { let _ = state.settings_draft.peer_limit_per_torrent.apply_change(change); state.settings_draft.dirty = true },
+        .SetBindInterface => { let _ = state.settings_draft.bind_interface.apply_change(change); state.settings_draft.dirty = true },
+        .SetSocks5Host => { let _ = state.settings_draft.socks5_host.apply_change(change); state.settings_draft.dirty = true },
+        .SetSocks5Port => { let _ = state.settings_draft.socks5_port.apply_change(change); state.settings_draft.dirty = true },
+        .SetSocks5User => { let _ = state.settings_draft.socks5_username.apply_change(change); state.settings_draft.dirty = true },
+        .SetSocks5Pass => { let _ = state.settings_draft.socks5_password.apply_change(change); state.settings_draft.dirty = true },
+        .SetBlocklistUrl => { let _ = state.settings_draft.blocklist_url.apply_change(change); state.settings_draft.dirty = true },
+        .SetScriptPath => { let _ = state.settings_draft.script_torrent_done_filename.apply_change(change); state.settings_draft.dirty = true },
+        .SetWebhookUrl => { let _ = state.settings_draft.webhook_url.apply_change(change); state.settings_draft.dirty = true },
+        .CreateSource => { let _ = state.create_draft.source_path.apply_change(change) },
+        .CreateOutput => { let _ = state.create_draft.output_path.apply_change(change) },
+        .CreatePieceSize => { let _ = state.create_draft.piece_size.apply_change(change) },
+        .CreateTrackers => { let _ = state.create_draft.trackers.apply_change(change) },
+        .CreateWebseeds => { let _ = state.create_draft.webseeds.apply_change(change) },
+        .CreateComment => { let _ = state.create_draft.comment.apply_change(change) },
+        .SearchQuery => { let _ = state.search_rss_draft.search_query.apply_change(change) },
+        .SearchCategory => { let _ = state.search_rss_draft.search_category.apply_change(change) },
+        .IdxName => { let _ = state.search_rss_draft.idx_name.apply_change(change) },
+        .IdxUrl => { let _ = state.search_rss_draft.idx_url.apply_change(change) },
+        .IdxApiKey => { let _ = state.search_rss_draft.idx_api_key.apply_change(change) },
+        .RssFeedName => { let _ = state.search_rss_draft.rss_feed_name.apply_change(change) },
+        .RssFeedUrl => { let _ = state.search_rss_draft.rss_feed_url.apply_change(change) },
+        .RssFeedInterval => { let _ = state.search_rss_draft.rss_feed_interval.apply_change(change) },
+        .RssRuleName => { let _ = state.search_rss_draft.rss_rule_name.apply_change(change) },
+        .RssRuleMust => { let _ = state.search_rss_draft.rss_rule_must.apply_change(change) },
+        .RssRuleMustNot => { let _ = state.search_rss_draft.rss_rule_must_not.apply_change(change) },
+        .RssRuleLabel => { let _ = state.search_rss_draft.rss_rule_label.apply_change(change) },
+        .RssRuleDir => { let _ = state.search_rss_draft.rss_rule_dir.apply_change(change) },
+    }
+}
+
+priv fn toggle_setting_flag(mut d: SettingsDraft, key: str) {
+    if key == "incomplete_dir_enabled" || key == "incomplete-dir-enabled" {
+        d.incomplete_dir_enabled = !d.incomplete_dir_enabled
+    } else if key == "rename_partial_files" || key == "rename-partial-files" {
+        d.rename_partial_files = !d.rename_partial_files
+    } else if key == "start_added_torrents" || key == "start-added-torrents" {
+        d.start_added_torrents = !d.start_added_torrents
+    } else if key == "speed_limit_down_enabled" || key == "speed-limit-down-enabled" {
+        d.speed_limit_down_enabled = !d.speed_limit_down_enabled
+    } else if key == "speed_limit_up_enabled" || key == "speed-limit-up-enabled" {
+        d.speed_limit_up_enabled = !d.speed_limit_up_enabled
+    } else if key == "alt_speed_enabled" || key == "alt-speed-enabled" {
+        d.alt_speed_enabled = !d.alt_speed_enabled
+    } else if key == "alt_speed_time_enabled" || key == "alt-speed-time-enabled" {
+        d.alt_speed_time_enabled = !d.alt_speed_time_enabled
+    } else if key == "download_queue_enabled" || key == "download-queue-enabled" {
+        d.download_queue_enabled = !d.download_queue_enabled
+    } else if key == "seed_ratio_limited" || key == "seedRatioLimited" {
+        d.seed_ratio_limited = !d.seed_ratio_limited
+    } else if key == "idle_seeding_limit_enabled" || key == "idle-seeding-limit-enabled" {
+        d.idle_seeding_limit_enabled = !d.idle_seeding_limit_enabled
+    } else if key == "dht_enabled" || key == "dht-enabled" {
+        d.dht_enabled = !d.dht_enabled
+    } else if key == "pex_enabled" || key == "pex-enabled" {
+        d.pex_enabled = !d.pex_enabled
+    } else if key == "lpd_enabled" || key == "lpd-enabled" {
+        d.lpd_enabled = !d.lpd_enabled
+    } else if key == "port_forwarding_enabled" || key == "port-forwarding-enabled" {
+        d.port_forwarding_enabled = !d.port_forwarding_enabled
+    } else if key == "socks5_enabled" || key == "socks5-enabled" {
+        d.socks5_enabled = !d.socks5_enabled
+    } else if key == "blocklist_enabled" || key == "blocklist-enabled" {
+        d.blocklist_enabled = !d.blocklist_enabled
+    } else if key == "streaming_enabled" || key == "streaming-enabled" {
+        d.streaming_enabled = !d.streaming_enabled
+    } else if key == "qbit_api_enabled" || key == "qbit-api-enabled" {
+        d.qbit_api_enabled = !d.qbit_api_enabled
+    } else if key == "script_torrent_done_enabled" || key == "script-torrent-done-enabled" {
+        d.script_torrent_done_enabled = !d.script_torrent_done_enabled
+    }
+}
+
+// ============================================================================
+// Update / Reducer
+// ============================================================================
+
+pub fn apply_msg(mut state: AppState, move msg: Msg) {
+    match move msg {
+        .Noop => (),
+        .FieldChanged { id, change } => {
+            apply_field_change(mut state, id, move change)
+        },
+        .PollTick => {
+            if state.poll_in_flight {
+                return
+            }
+            let offline = match state.connection {
+                .Offline { error: _ } => true,
+                _ => false,
+            }
+            if offline && state.poll_backoff_wait_ms > 0 {
+                if state.poll_backoff_wait_ms > 2000u64 {
+                    state.poll_backoff_wait_ms -= 2000u64
+                    return
+                }
+                state.poll_backoff_wait_ms = 0
+            }
+            queue_refresh(mut state, false)
+        },
+        .TickToasts { dt_ms } => {
+            let _ = state.toasts.tick(dt_ms)
+        },
+        .WorkerBatch { events } => {
+            for ev in move events {
+                handle_worker_event(mut state, move ev)
+            }
+        },
+        .WorkerEventMsg { event } => {
+            handle_worker_event(mut state, move event)
+        },
+        .ForceRefresh => {
+            queue_refresh(mut state, true)
+        },
+        .ToggleTheme => {
+            state.theme = match state.theme {
+                .Dark => .Light,
+                .Light => .Dark,
+            }
+        },
+        .ToggleAltSpeed => {
+            let next = !state.session.alt_speed_enabled
+            state.session.alt_speed_enabled = next
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.ToggleAltSpeed {
+                enabled: next,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SetStatusFilter { filter } => {
+            state.status_filter = filter
+        },
+        .SetStatusFilterIndex { index } => {
+            state.status_filter = match index {
+                1 => .Downloading,
+                2 => .Seeding,
+                3 => .Queued,
+                4 => .Stopped,
+                5 => .Error,
+                _ => .All,
+            }
+        },
+        .SetLabelFilter { label } => {
+            state.label_filter = label
+        },
+        .ToggleSortMenu => {
+            state.sort_menu_open = !state.sort_menu_open
+        },
+        .SetSortBy { sort_by } => {
+            state.sort_by = sort_by
+            state.sort_menu_open = false
+        },
+        .SetSortIndex { index } => {
+            state.sort_by = match index {
+                1 => .Name,
+                2 => .Progress,
+                3 => .Size,
+                4 => .Down,
+                5 => .Up,
+                6 => .Ratio,
+                _ => .Added,
+            }
+            state.sort_menu_open = false
+        },
+        .ToggleSortDir => {
+            state.sort_asc = !state.sort_asc
+        },
+        .ToggleSelectOne { id } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..state.selected_ids.len() {
+                if state.selected_ids[i] == id {
+                    found_idx = .Some(i)
+                }
+            }
+            if found_idx is .Some(idx) {
+                let _ = state.selected_ids.try_remove(idx)
+            } else {
+                state.selected_ids.push(id)
+            }
+        },
+        .ToggleSelectAllVisible => {
+            let visible = filtered_torrents(state)
+            if visible.is_empty() {
+                return
+            }
+            let ids: Vec<u64> = []
+            for t in visible {
+                ids.push(t.id)
+            }
+            let all_selected = true
+            for id in ids {
+                if !state.selected_ids.contains(id) {
+                    all_selected = false
+                }
+            }
+            if all_selected {
+                let kept: Vec<u64> = []
+                for i in 0..state.selected_ids.len() {
+                    let id = state.selected_ids[i]
+                    if !ids.contains(id) {
+                        kept.push(id)
+                    }
+                }
+                state.selected_ids = kept
+            } else {
+                let i: u64 = 0
+                while i < ids.len() {
+                    let id = ids[i]
+                    if !state.selected_ids.contains(id) {
+                        state.selected_ids.push(id)
+                    }
+                    i += 1
+                }
+            }
+        },
+        .TorrentAction { method, id } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.TorrentAction {
+                method: method,
+                ids: [id],
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .BulkAction { method } => {
+            if state.selected_ids.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Select one or more torrents first.", "")
+            } else {
+                let ids = state.selected_ids.clone()
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.TorrentAction {
+                    method: method,
+                    ids: ids,
+                    conn_epoch: state.conn_epoch,
+                })
+            }
+        },
+        .RequestRemove { ids, delete_local_data, label } => {
+            if ids.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Select one or more torrents first.", "")
+                return
+            }
+            if delete_local_data {
+                state.modal = .ConfirmDelete { ids: ids, label: label }
+            } else {
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.RemoveTorrents {
+                    ids: ids.clone(),
+                    delete_local_data: false,
+                    conn_epoch: state.conn_epoch,
+                })
+                remove_ids_from_ui(mut state, ids)
+            }
+        },
+        .ConfirmDeleteAction => {
+            let modal = state.modal.clone()
+            match modal {
+                .ConfirmDelete { ids, label: _ } => {
+                    state.pending_commands.push(bitblood_desktop.models.WorkerCommand.RemoveTorrents {
+                        ids: ids.clone(),
+                        delete_local_data: true,
+                        conn_epoch: state.conn_epoch,
+                    })
+                    remove_ids_from_ui(mut state, ids)
+                    state.modal = .Closed
+                },
+                _ => (),
+            }
+        },
+        .CloseModal => {
+            state.modal = .Closed
+        },
+        .OpenConnectionModal => {
+            state.conn_draft = ConnectionDraft.from_profile(state.profile)
+            state.modal = .Connection
+        },
+        .SubmitConnection => {
+            let profile = state.conn_draft.to_profile()
+            state.profile = profile.clone()
+            state.conn_epoch += 1u64
+            state.pending_commands.clear()
+            state.torrents.clear()
+            state.selected_ids.clear()
+            state.inspected_id = .None
+            state.inspected_detail = .None
+            state.inspector_draft = InspectorDraft {}
+            state.known_finished_ids.clear()
+            state.initialized_finished_tracking = false
+            state.indexers.clear()
+            state.rss = bitblood_desktop.models.RssStateSnapshot {}
+            state.search_results.clear()
+            state.search_rss_draft.searching = false
+            state.search_rss_draft.polling_rss = false
+            state.poll_in_flight = false
+            state.poll_backoff_ms = 2000
+            state.poll_backoff_wait_ms = 0
+            state.connection = .Connecting
+            state.modal = .Closed
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.Configure {
+                profile: profile.clone(),
+                conn_epoch: state.conn_epoch,
+            })
+            state.pending_effects.push(DesktopSideEffect.SaveProfile { profile: profile })
+        },
+        .OpenAddModal { prefill_uri } => {
+            state.add_draft = AddTorrentDraft {}
+            state.add_draft.uri.set(prefill_uri)
+            state.modal = .AddTorrent
+        },
+        .PickTorrentFiles => {
+            state.pending_effects.push(DesktopSideEffect.PickTorrentFiles)
+        },
+        .PickedTorrentFiles { paths } => {
+            for p in move paths {
+                if !p.is_empty() && !state.add_draft.torrent_paths.contains(p) {
+                    state.add_draft.torrent_paths.push(p)
+                }
+            }
+        },
+        .ClearPickedTorrentFiles => {
+            state.add_draft.torrent_paths.clear()
+        },
+        .ToggleAddPaused => {
+            state.add_draft.paused = !state.add_draft.paused
+        },
+        .SubmitAddTorrent => {
+            let uri = std.text.trim(state.add_draft.uri.value)
+            if uri.is_empty() && state.add_draft.torrent_paths.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a magnet/URL or choose a .torrent file.", "")
+                return
+            }
+            let req = bitblood_desktop.models.AddTorrentRequest {
+                uri: uri,
+                torrent_paths: state.add_draft.torrent_paths.clone(),
+                download_dir: std.text.trim(state.add_draft.download_dir.value),
+                labels: bitblood_desktop.models.parse_labels_csv(state.add_draft.labels.value),
+                paused: state.add_draft.paused,
+            }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddTorrent {
+                req: req,
+                conn_epoch: state.conn_epoch,
+            })
+            state.add_draft = AddTorrentDraft {}
+            state.modal = .Closed
+        },
+        .OpenInspector { id } => {
+            state.inspected_id = .Some(id)
+            state.inspected_detail = .None
+            state.inspector_tab = .Info
+            state.inspector_draft = InspectorDraft {}
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.FetchInspector {
+                id: id,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .CloseInspector => {
+            close_inspector(mut state)
+        },
+        .SetInspectorTab { index } => {
+            state.inspector_tab = match index {
+                1 => .Files,
+                2 => .Trackers,
+                3 => .Peers,
+                _ => .Info,
+            }
+        },
+        .CopyMagnet => {
+            let mag_opt: Option<str> = if state.inspected_detail is .Some(d) && !d.magnet_link.is_empty() {
+                .Some(d.magnet_link.clone())
+            } else {
+                .None
+            }
+            if mag_opt is .Some(mag) {
+                state.pending_effects.push(DesktopSideEffect.CopyText {
+                    text: mag,
+                    ok_message: "Magnet link copied to clipboard.",
+                })
+            } else {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Magnet link unavailable.", "")
+            }
+        },
+        .RevealDownloadDir { path } => {
+            if path.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "No download directory set.", "")
+            } else {
+                state.pending_effects.push(DesktopSideEffect.RevealFile { path: path })
+            }
+        },
+        .ToggleSequential { id, enabled } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SetSequential {
+                id: id,
+                enabled: enabled,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .QueueMove { method, id } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.TorrentAction {
+                method: method,
+                ids: [id],
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SaveInspectorLabels => {
+            if state.inspected_id is .Some(id) {
+                let labels = bitblood_desktop.models.parse_labels_csv(state.inspector_draft.labels.value)
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SetLabels {
+                    id: id,
+                    labels: labels,
+                    conn_epoch: state.conn_epoch,
+                })
+                state.inspector_draft.dirty = false
+            }
+        },
+        .ToggleInspMoveData => {
+            state.inspector_draft.move_data = !state.inspector_draft.move_data
+            state.inspector_draft.dirty = true
+        },
+        .MoveInspectorLocation => {
+            let location = std.text.trim(state.inspector_draft.location.value)
+            if location.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a destination directory.", "")
+                return
+            }
+            if state.inspected_id is .Some(id) {
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.MoveLocation {
+                    id: id,
+                    location: location,
+                    move_data: state.inspector_draft.move_data,
+                    conn_epoch: state.conn_epoch,
+                })
+                state.inspector_draft.dirty = false
+            }
+        },
+        .ToggleInspDlLimited => {
+            state.inspector_draft.dl_limited = !state.inspector_draft.dl_limited
+            state.inspector_draft.dirty = true
+        },
+        .ToggleInspUlLimited => {
+            state.inspector_draft.ul_limited = !state.inspector_draft.ul_limited
+            state.inspector_draft.dirty = true
+        },
+        .SetInspRatioMode { mode } => {
+            state.inspector_draft.ratio_mode = mode
+            state.inspector_draft.dirty = true
+        },
+        .SetInspIdleMode { mode } => {
+            state.inspector_draft.idle_mode = mode
+            state.inspector_draft.dirty = true
+        },
+        .ToggleInspHonorsLimits => {
+            state.inspector_draft.honors_session_limits = !state.inspector_draft.honors_session_limits
+            state.inspector_draft.dirty = true
+        },
+        .SaveInspectorLimits => {
+            if state.inspected_id is .Some(id) {
+                let idle_limit = max_u64(1, parse_positive_u64_or(state.inspector_draft.idle_limit.value, 30))
+                let ratio = parse_f64_or(state.inspector_draft.ratio_limit.value, 0.0)
+                if ratio < 0.0 { ratio = 0.0 }
+                let update = bitblood_desktop.models.TorrentLimitsUpdate {
+                    id: id,
+                    download_limited: state.inspector_draft.dl_limited,
+                    download_limit: parse_u64_or(state.inspector_draft.dl_limit.value, 0),
+                    upload_limited: state.inspector_draft.ul_limited,
+                    upload_limit: parse_u64_or(state.inspector_draft.ul_limit.value, 0),
+                    seed_ratio_mode: state.inspector_draft.ratio_mode,
+                    seed_ratio_limit: ratio,
+                    seed_idle_mode: state.inspector_draft.idle_mode,
+                    seed_idle_limit: idle_limit,
+                    honors_session_limits: state.inspector_draft.honors_session_limits,
+                }
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SaveTorrentLimits {
+                    update: update,
+                    conn_epoch: state.conn_epoch,
+                })
+                state.inspector_draft.dirty = false
+            }
+        },
+        .SetFileWanted { id, file_index, wanted } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SetFileWanted {
+                id: id,
+                file_indices: [file_index],
+                wanted: wanted,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SetAllFilesWanted { id, wanted } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SetFileWanted {
+                id: id,
+                file_indices: [],
+                wanted: wanted,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SetFilePriority { id, file_index, priority } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SetFilePriority {
+                id: id,
+                file_index: file_index,
+                priority: priority,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .StreamFile { id, file_index } => {
+            let url = bitblood_desktop.models.build_stream_url(state.profile.clone(), id, file_index)
+            state.pending_effects.push(DesktopSideEffect.OpenUrl { url: url })
+        },
+        .CopyStreamUrl { id, file_index } => {
+            let url = bitblood_desktop.models.build_stream_url(state.profile.clone(), id, file_index)
+            state.pending_effects.push(DesktopSideEffect.CopyText {
+                text: url,
+                ok_message: "Direct stream URL copied for VLC/mpv.",
+            })
+        },
+        .AddTracker => {
+            let url = std.text.trim(state.inspector_draft.new_tracker.value)
+            if url.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a tracker URL first.", "")
+                return
+            }
+            if state.inspected_id is .Some(id) {
+                state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddTracker {
+                    id: id,
+                    url: url,
+                    conn_epoch: state.conn_epoch,
+                })
+                state.inspector_draft.new_tracker.set("")
+            }
+        },
+        .RemoveTracker { id, tracker_id } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.RemoveTracker {
+                id: id,
+                tracker_id: tracker_id,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .OpenSettingsModal => {
+            state.settings_draft = SettingsDraft.from_settings(state.session)
+            state.modal = .Settings
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.FetchSession {
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .ToggleSettingFlag { key } => {
+            toggle_setting_flag(mut state.settings_draft, key)
+            state.settings_draft.dirty = true
+        },
+        .ToggleSettingDayBit { bit } => {
+            if bit < 7 {
+                let bitmask = 1u64 << bit
+                state.settings_draft.alt_speed_time_day = state.settings_draft.alt_speed_time_day ^ bitmask
+                state.settings_draft.dirty = true
+            }
+        },
+        .SetSettingEncryption { index } => {
+            state.settings_draft.encryption_index = if index <= 2 { index } else { 1 }
+            state.settings_draft.dirty = true
+        },
+        .SubmitSettings => {
+            let settings = state.settings_draft.to_settings()
+            state.session = settings.clone()
+            state.settings_draft.dirty = false
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SaveSession {
+                settings: settings,
+                conn_epoch: state.conn_epoch,
+            })
+            state.modal = .Closed
+        },
+        .OpenCreateModal => {
+            state.create_draft = CreateTorrentDraft {}
+            state.modal = .CreateTorrent
+        },
+        .PickCreateSource { directory } => {
+            state.pending_effects.push(DesktopSideEffect.PickCreateSource { directory: directory })
+        },
+        .PickedCreateSource { path } => {
+            state.create_draft.source_path.set(path)
+        },
+        .PickCreateOutput => {
+            state.pending_effects.push(DesktopSideEffect.PickCreateOutput)
+        },
+        .PickedCreateOutput { path } => {
+            state.create_draft.output_path.set(path)
+        },
+        .SetCreateFormat { index } => {
+            state.create_draft.format_index = if index <= 2 { index } else { 0 }
+        },
+        .ToggleCreatePrivate => {
+            state.create_draft.is_private = !state.create_draft.is_private
+        },
+        .SubmitCreateTorrent => {
+            let source = std.text.trim(state.create_draft.source_path.value)
+            if source.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a source file or directory path.", "")
+                return
+            }
+            let output = std.text.trim(state.create_draft.output_path.value)
+            if output.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter an output .torrent file path.", "")
+                return
+            }
+            let format = if state.create_draft.format_index == 1 {
+                "v2"
+            } else if state.create_draft.format_index == 2 {
+                "hybrid"
+            } else {
+                "v1"
+            }
+            let req = bitblood_desktop.models.CreateTorrentRequest {
+                source_path: source,
+                output_path: output,
+                format: format,
+                piece_size: parse_u64_or(state.create_draft.piece_size.value, 0),
+                trackers: parse_list_values(state.create_draft.trackers.value),
+                webseeds: parse_list_values(state.create_draft.webseeds.value),
+                comment: std.text.trim(state.create_draft.comment.value),
+                is_private: state.create_draft.is_private,
+            }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.CreateTorrent {
+                req: req,
+                conn_epoch: state.conn_epoch,
+            })
+            state.create_draft = CreateTorrentDraft {}
+            state.modal = .Closed
+        },
+        .OpenSearchRssModal { tab } => {
+            state.search_rss_tab = tab
+            state.search_rss_draft.searching = false
+            state.search_rss_draft.polling_rss = false
+            state.modal = .SearchRss
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.LoadIndexers {
+                conn_epoch: state.conn_epoch,
+            })
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.LoadRss {
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SetSearchRssTab { index } => {
+            state.search_rss_tab = match index {
+                1 => .Indexers,
+                2 => .Rss,
+                _ => .Search,
+            }
+        },
+        .RunSearch => {
+            let query = std.text.trim(state.search_rss_draft.search_query.value)
+            if query.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a search query first.", "")
+                return
+            }
+            state.search_results = []
+            state.search_rss_draft.searching = true
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.SearchIndexers {
+                query: query,
+                category: std.text.trim(state.search_rss_draft.search_category.value),
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .DownloadSearchResult { index } => {
+            let item_opt = state.search_results.get_cloned(index)
+            let .Some(item) = item_opt else {
+                return
+            }
+            let uri_opt = bitblood_desktop.models.search_result_download_uri(item)
+            let .Some(uri) = uri_opt else {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Result has no magnet or download URL.", "")
+                return
+            }
+            let req = bitblood_desktop.models.AddTorrentRequest { uri: uri }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddTorrent {
+                req: req,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SetIndexerKind { index } => {
+            state.search_rss_draft.idx_kind_index = if index <= 1 { index } else { 0 }
+        },
+        .SubmitAddIndexer => {
+            let name = std.text.trim(state.search_rss_draft.idx_name.value)
+            let url = std.text.trim(state.search_rss_draft.idx_url.value)
+            if name.is_empty() || url.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter indexer name and URL.", "")
+                return
+            }
+            let api_key = std.text.trim(state.search_rss_draft.idx_api_key.value)
+            let kind = if state.search_rss_draft.idx_kind_index == 1 { "newznab" } else { "torznab" }
+            let entry = bitblood_desktop.models.IndexerEntry {
+                id: "",
+                name: name.clone(),
+                url: url,
+                api_key: api_key,
+                kind: kind,
+                enabled: true,
+            }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddIndexer {
+                entry: entry,
+                conn_epoch: state.conn_epoch,
+            })
+            state.search_rss_draft.idx_name.set("")
+            state.search_rss_draft.idx_url.set("")
+            state.search_rss_draft.idx_api_key.set("")
+        },
+        .DeleteIndexer { id } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.DeleteIndexer {
+                id: id,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .SubmitAddRssFeed => {
+            let name = std.text.trim(state.search_rss_draft.rss_feed_name.value)
+            let url = std.text.trim(state.search_rss_draft.rss_feed_url.value)
+            if name.is_empty() || url.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter RSS feed name and URL.", "")
+                return
+            }
+            let interval = parse_positive_u64_or(state.search_rss_draft.rss_feed_interval.value, 900)
+            if interval < 60 {
+                interval = 60
+            }
+            let feed = bitblood_desktop.models.RssFeedEntry {
+                id: "",
+                name: name.clone(),
+                url: url,
+                interval_secs: interval,
+                enabled: true,
+                last_error: "",
+            }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddRssFeed {
+                feed: feed,
+                conn_epoch: state.conn_epoch,
+            })
+            state.search_rss_draft.rss_feed_name.set("")
+            state.search_rss_draft.rss_feed_url.set("")
+        },
+        .ToggleRssRuleGlob => {
+            state.search_rss_draft.rss_rule_glob = !state.search_rss_draft.rss_rule_glob
+        },
+        .ToggleRssRulePaused => {
+            state.search_rss_draft.rss_rule_paused = !state.search_rss_draft.rss_rule_paused
+        },
+        .SubmitAddRssRule => {
+            let name = std.text.trim(state.search_rss_draft.rss_rule_name.value)
+            if name.is_empty() {
+                push_toast(mut state, ui.kit.ToastTone.Warning, "Enter a rule name.", "")
+                return
+            }
+            let rule = bitblood_desktop.models.RssRuleEntry {
+                id: "",
+                name: name.clone(),
+                enabled: true,
+                must_contain: std.text.trim(state.search_rss_draft.rss_rule_must.value),
+                must_not_contain: std.text.trim(state.search_rss_draft.rss_rule_must_not.value),
+                use_glob: state.search_rss_draft.rss_rule_glob,
+                download_dir: std.text.trim(state.search_rss_draft.rss_rule_dir.value),
+                label: std.text.trim(state.search_rss_draft.rss_rule_label.value),
+                paused: state.search_rss_draft.rss_rule_paused,
+            }
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.AddRssRule {
+                rule: rule,
+                conn_epoch: state.conn_epoch,
+            })
+            state.search_rss_draft.rss_rule_name.set("")
+            state.search_rss_draft.rss_rule_must.set("")
+            state.search_rss_draft.rss_rule_must_not.set("")
+            state.search_rss_draft.rss_rule_label.set("")
+            state.search_rss_draft.rss_rule_dir.set("")
+            state.search_rss_draft.rss_rule_glob = false
+            state.search_rss_draft.rss_rule_paused = false
+        },
+        .DeleteRss { kind, id } => {
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.DeleteRss {
+                kind: kind,
+                id: id,
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .PollRssNow => {
+            state.search_rss_draft.polling_rss = true
+            state.pending_commands.push(bitblood_desktop.models.WorkerCommand.PollRss {
+                conn_epoch: state.conn_epoch,
+            })
+        },
+        .DismissToast { id } => {
+            let _ = state.toasts.dismiss(id)
+        },
+        .DesktopEffectError { message } => {
+            push_toast(mut state, ui.kit.ToastTone.Error, message, "")
+        },
+    }
+}

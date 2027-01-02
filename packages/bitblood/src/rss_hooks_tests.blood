@@ -638,3 +638,90 @@ test "run_torrent_done_script passes TR_* env vars without shell interpolation, 
         assert disp_none.webhook_result.is_none()
     }
 }
+
+test "RSS & Hooks security/correctness regressions: 0o600 rss.json, blank must_contain, description skip, deferred seen, secret env scrub, bounded stdout, ancestor symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_rss_hook_sec_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. rss.json saved with 0o600 permissions
+        let rcfg = bitblood.rss.RssConfig {
+            feeds: [bitblood.rss.RssFeed { id: "f1", name: "F", url: "https://feed.example/rss?passkey=XYZ" }],
+            rules: [],
+        }
+        bitblood.rss.save_rss_config(tmp.path(), rcfg)?
+        let rst = std.sys.Fs.stat(tmp.join("rss.json")?)?
+        assert (rst.mode & 0o777u16) == 0o600u16
+
+        // 2. Blank / separator-only non-empty must_contain must NOT match everything!
+        let sample_item = bitblood.rss.RssItem {
+            guid: "g-1",
+            title: "Random.Show.1080p",
+            torrent_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+        }
+        let blank_rule = bitblood.rss.RssRule { id: "rb", enabled: true, must_contain: "   " }
+        let pipe_rule = bitblood.rss.RssRule { id: "rp", enabled: true, must_contain: "|||" }
+        assert !bitblood.rss.matches_rule("f1", sample_item, blank_rule)
+        assert !bitblood.rss.matches_rule("f1", sample_item, pipe_rule)
+
+        // 3. <description> subtree skipped & generic HTML <link> not copied into torrent_url
+        let desc_xml = """
+<rss version="2.0"><channel>
+  <item>
+    <title>Real Title</title>
+    <description><title>Fake Description Title</title><link>https://evil.example/fake.torrent</link></description>
+    <link>https://tracker.example/details/123</link>
+  </item>
+</channel></rss>
+"""
+        let parsed_desc = bitblood.rss.parse_feed_xml(desc_xml)
+        assert parsed_desc.len() == 1
+        assert parsed_desc[0].title == "Real Title"
+        assert parsed_desc[0].link == "https://tracker.example/details/123"
+        assert parsed_desc[0].torrent_url == ""
+
+        // 4. Hooks: build_script_env scrubs BITBLOOD_*, BLOOD_*, TRANSMISSION_*, *_PASSWORD/*_TOKEN/*_KEY/*_SECRET
+        let ev = bitblood.hooks.CompletedTorrentEvent {
+            id: 1,
+            name: "Test.iso",
+            download_dir: "/tmp",
+            info_hash_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            labels: [],
+            total_size: 1024,
+            completed_at_unix: 1767096000,
+        }
+        let env_pairs = bitblood.hooks.build_script_env(ev)
+        for i in 0..env_pairs.len() {
+            let entry = env_pairs[i]
+            let eq = entry.find("=") ?? entry.len()
+            let k = entry[0..eq]
+            assert !k.starts_with("BITBLOOD_")
+            assert !k.starts_with("BLOOD_")
+            assert !k.starts_with("TRANSMISSION_")
+            assert !k.ends_with("_PASSWORD")
+            assert !k.ends_with("_TOKEN")
+            assert !k.ends_with("_KEY")
+            assert !k.ends_with("_SECRET")
+        }
+
+        // 5. Hooks: ancestor symlink directory rejected (M12)
+        let real_dir = tmp.join("real_scripts")?
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_script = std.path.join(real_dir, "ok.sh")
+        write_executable_script(real_script, "#!/bin/sh\necho ok\n")?
+        let sym_dir = tmp.join("sym_scripts")?
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        let via_sym = std.path.join(sym_dir, "ok.sh")
+        let sym_dir_res = bitblood.hooks.run_torrent_done_script(via_sym, ev, 5000)
+        assert !sym_dir_res.ok
+        assert sym_dir_res.error.contains("symlink")
+
+        // 6. Hooks: oversized stdout is bounded cleanly by run_bytes (M11)
+        let noisy_script = tmp.join("noisy.sh")?
+        write_executable_script(noisy_script, "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'A'\n")?
+        let noisy_res = bitblood.hooks.run_torrent_done_script(noisy_script, ev, 5000)
+        assert !noisy_res.ok
+        assert noisy_res.error.contains("byte limit")
+        assert noisy_res.stdout_summary.len() <= bitblood.hooks.MAX_HOOK_OUTPUT_BYTES + 32
+    }
+}

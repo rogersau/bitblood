@@ -71,14 +71,23 @@ pub fn IpBlocklist.empty() -> IpBlocklist {
     }
 }
 
-/// Build an `IpBlocklist` from raw `IpRange4` intervals, sorting and merging all
-/// overlapping and directly adjacent intervals.
+/// Build an `IpBlocklist` from raw `IpRange4` intervals, discarding inverted ranges
+/// (`start > end`) and sorting/merging all overlapping and directly adjacent intervals.
 pub fn IpBlocklist.from_ranges(raw_ranges: Vec<IpRange4>) -> IpBlocklist {
-    let parsed_count = raw_ranges.len()
     if raw_ranges.len() == 0 {
         return IpBlocklist.empty()
     }
-    let sorted = raw_ranges.clone()
+    let sorted: Vec<IpRange4> = Vec.with_capacity(raw_ranges.len())
+    for i in 0..raw_ranges.len() {
+        let r = raw_ranges[i]
+        if r.start <= r.end {
+            sorted.push(r)
+        }
+    }
+    let parsed_count = sorted.len()
+    if parsed_count == 0 {
+        return IpBlocklist.empty()
+    }
     sorted.sort()
 
     let merged: Vec<IpRange4> = Vec.with_capacity(sorted.len())
@@ -175,16 +184,68 @@ pub fn IpBlocklist.is_blocked_v4(bl: IpBlocklist, ip: [u8; 4]) -> bool {
     bl.is_blocked_u32(ipv4_to_u32(ip))
 }
 
-/// Parse an IPv4 string and check if it is blocked. Non-IPv4 / malformed strings return `false`.
+/// Parse an IPv4 string (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) and check if it is blocked.
+/// Non-IPv4 / malformed strings return `false`.
 pub fn IpBlocklist.is_blocked_ip_str(bl: IpBlocklist, ip: str) -> bool {
     let trimmed = std.text.trim(ip)
-    let .Some(octets) = bitblood_proto.tracker.parse_ipv4(trimmed) else {
+    let inner = if trimmed.len() >= 2 && trimmed.byte(0) == '[' && trimmed.byte(trimmed.len() - 1) == ']' {
+        let bs = std.bytes.of_str(trimmed)
+        std.text.from_utf8_lossy(bs[1..(bs.len() - 1)])
+    } else {
+        trimmed
+    }
+    let lower = std.text.ascii_lower_str(inner)
+    let v4_cand = if lower.starts_with("::ffff:") {
+        let bs = std.bytes.of_str(inner)
+        std.text.from_utf8_lossy(bs[7..bs.len()])
+    } else {
+        inner
+    }
+    let .Some(octets) = bitblood_proto.tracker.parse_ipv4(v4_cand) else {
         return false
     }
     bl.is_blocked_v4(octets)
 }
 
-/// Load and parse a blocklist from a local file, enforcing the 16 MiB size cap.
+/// Parse raw blocklist bytes (plain text or gzip-compressed with `0x1f 0x8b` magic),
+/// enforcing a strict `max_bytes` decompressed output cap to prevent gzip bombs.
+pub fn parse_blocklist_bytes(raw_bytes: [u8], max_bytes: u64) -> IpBlocklist fails { BlocklistError } {
+    let eff_max = if max_bytes == 0 || max_bytes > MAX_BLOCKLIST_BYTES {
+        MAX_BLOCKLIST_BYTES
+    } else {
+        max_bytes
+    }
+    if raw_bytes.len() > eff_max {
+        fail BlocklistError.ResponseTooLarge {
+            limit: eff_max,
+            actual: raw_bytes.len(),
+        }
+    }
+    if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1Fu8 && raw_bytes[1] == 0x8Bu8 {
+        let decoded = try {
+            std.compress.gzip.decompress(raw_bytes, eff_max)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => {
+                fail BlocklistError.ResponseTooLarge {
+                    limit: eff_max,
+                    actual: eff_max + 1,
+                }
+            }
+            err => {
+                fail BlocklistError.Http {
+                    status: 0u16,
+                    reason: "invalid gzip blocklist: ${err}",
+                }
+            }
+        }
+        let text = std.text.from_utf8_lossy(decoded)
+        return IpBlocklist.parse(text)
+    }
+    let text = std.text.from_utf8_lossy(raw_bytes)
+    IpBlocklist.parse(text)
+}
+
+/// Load and parse a blocklist from a local file (plain text or gzip), enforcing the 16 MiB size cap.
 pub fn load_blocklist_file(path: str) -> IpBlocklist needs { std.sys.Fs } fails { BlocklistError } {
     let st = try {
         std.sys.Fs.stat(path)?
@@ -202,14 +263,7 @@ pub fn load_blocklist_file(path: str) -> IpBlocklist needs { std.sys.Fs } fails 
     } catch {
         err => fail BlocklistError.Io { err: err },
     }
-    if raw_bytes.len() > MAX_BLOCKLIST_BYTES {
-        fail BlocklistError.ResponseTooLarge {
-            limit: MAX_BLOCKLIST_BYTES,
-            actual: raw_bytes.len(),
-        }
-    }
-    let text = std.text.from_utf8_lossy(raw_bytes)
-    IpBlocklist.parse(text)
+    parse_blocklist_bytes(raw_bytes, MAX_BLOCKLIST_BYTES)?
 }
 
 /// Load a blocklist file if present and valid, or return an empty blocklist on missing/error.
@@ -224,8 +278,8 @@ pub fn load_blocklist_file_or_empty(path: str) -> IpBlocklist needs { std.sys.Fs
 }
 
 /// Fetch a blocklist subscription over HTTP/HTTPS with a bounded timeout and size cap
-/// (default/maximum 16 MiB), atomically persist the downloaded payload to `cache_path`
-/// via `std.sys.Fs.write_atomic` (when `cache_path` is non-empty), and return the parsed `IpBlocklist`.
+/// (default/maximum 16 MiB), parse and validate the payload (including bounded gzip
+/// decompression) BEFORE atomically persisting to `cache_path`.
 pub fn fetch_blocklist_url(
     url: str,
     cache_path: str,
@@ -234,7 +288,20 @@ pub fn fetch_blocklist_url(
 ) -> IpBlocklist
 needs { http.Client, std.sys.Fs }
 fails { BlocklistError } {
-    validate_blocklist_url(url)?
+    fetch_blocklist_url_with_policy(url, cache_path, timeout_ms, max_bytes, true)?
+}
+
+/// Fetch a blocklist subscription enforcing SSRF private-host policy when `allow_private_http == false`.
+pub fn fetch_blocklist_url_with_policy(
+    url: str,
+    cache_path: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    allow_private_http: bool,
+) -> IpBlocklist
+needs { http.Client, std.sys.Fs }
+fails { BlocklistError } {
+    validate_blocklist_url_with_policy(url, allow_private_http)?
 
     let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_BLOCKLIST_TIMEOUT_MS }
     let eff_max = if max_bytes == 0 || max_bytes > MAX_BLOCKLIST_BYTES {
@@ -245,8 +312,8 @@ fails { BlocklistError } {
 
     let opts = http.RequestOptions {
         headers: [
-            ("User-Agent", "BitBlood/0.1.1"),
-            ("Accept", "text/plain, */*"),
+            ("User-Agent", "BitBlood/0.1.2"),
+            ("Accept", "text/plain, application/gzip, */*"),
         ],
         timeout: .Some(http.ClientTimeout {
             connect_ms: eff_timeout,
@@ -279,19 +346,14 @@ fails { BlocklistError } {
     }
 
     let raw_bytes = resp.bytes()
-    if raw_bytes.len() > eff_max {
-        fail BlocklistError.ResponseTooLarge {
-            limit: eff_max,
-            actual: raw_bytes.len(),
-        }
-    }
+    // Parse and validate (including gzip decompression & cap check) BEFORE updating cache_path!
+    let parsed = parse_blocklist_bytes(raw_bytes, eff_max)?
 
     if !cache_path.is_empty() {
         write_cache_atomic(cache_path, raw_bytes)?
     }
 
-    let text = std.text.from_utf8_lossy(raw_bytes)
-    IpBlocklist.parse(text)
+    parsed
 }
 
 // ============================================================================
@@ -306,24 +368,40 @@ priv fn parse_blocklist_line(raw_line: str) -> Option<IpRange4> {
         return .None
     }
 
-    // 1. P2P / PeerGuardian format: `Description:start_ip-end_ip`
-    // Split on the LAST `:` because descriptions frequently contain colons.
-    let bytes = std.bytes.of_str(trimmed)
-    let last_colon: Option<u64> = .None
-    for i in 0..bytes.len() {
-        if bytes[i] == ':' {
-            last_colon = .Some(i)
+    // Strip any trailing inline `# comment` before parsing P2P, bare range, CIDR, or single IP.
+    let effective = strip_inline_comment(trimmed)
+    if !effective.is_empty() {
+        // 1a. P2P / PeerGuardian format on comment-stripped line: `Description:start_ip-end_ip`
+        let eff_bytes = std.bytes.of_str(effective)
+        let last_colon: Option<u64> = .None
+        for i in 0..eff_bytes.len() {
+            if eff_bytes[i] == ':' {
+                last_colon = .Some(i)
+            }
+        }
+        if last_colon is .Some(colon_idx) {
+            let rhs = std.text.trim(std.text.from_utf8_lossy(eff_bytes[(colon_idx + 1)..eff_bytes.len()]))
+            if parse_ip_dash_range(rhs) is .Some(r) {
+                return .Some(r)
+            }
         }
     }
-    if last_colon is .Some(colon_idx) {
-        let rhs = std.text.trim(std.text.from_utf8_lossy(bytes[(colon_idx + 1)..bytes.len()]))
-        if parse_ip_dash_range(rhs) is .Some(r) {
+
+    // 1b. P2P line whose description itself contained `#` before `:start-end` (e.g. `Org #1:1.2.3.4-1.2.3.5 # note`).
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let raw_colon: Option<u64> = .None
+    for i in 0..raw_bytes.len() {
+        if raw_bytes[i] == ':' {
+            raw_colon = .Some(i)
+        }
+    }
+    if raw_colon is .Some(colon_idx) {
+        let rhs_clean = strip_inline_comment(std.text.trim(std.text.from_utf8_lossy(raw_bytes[(colon_idx + 1)..raw_bytes.len()])))
+        if parse_ip_dash_range(rhs_clean) is .Some(r) {
             return .Some(r)
         }
     }
 
-    // Strip any trailing inline `# comment` for CIDR / single-IP / bare-range lines.
-    let effective = strip_inline_comment(trimmed)
     if effective.is_empty() {
         return .None
     }
@@ -435,7 +513,7 @@ priv fn strip_inline_comment(s: str) -> str {
     s.clone()
 }
 
-priv fn validate_blocklist_url(url: str) fails { BlocklistError } {
+pub fn validate_blocklist_url_with_policy(url: str, allow_private_http: bool) fails { BlocklistError } {
     if url.is_empty() {
         fail BlocklistError.InvalidUrl { url: url.clone(), reason: "URL is empty" }
     }
@@ -448,9 +526,10 @@ priv fn validate_blocklist_url(url: str) fails { BlocklistError } {
             }
         }
     }
-    let rest_start: u64 = if url.starts_with("http://") {
+    let lower = std.text.ascii_lower_str(url)
+    let rest_start: u64 = if lower.starts_with("http://") {
         7
-    } else if url.starts_with("https://") {
+    } else if lower.starts_with("https://") {
         8
     } else {
         fail BlocklistError.InvalidUrl {
@@ -471,6 +550,17 @@ priv fn validate_blocklist_url(url: str) fails { BlocklistError } {
     }
     if host_end <= rest_start {
         fail BlocklistError.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+    let raw_bytes = std.bytes.of_str(url)
+    let authority = std.text.from_utf8_lossy(raw_bytes[rest_start..host_end])
+    if authority.contains("@") {
+        fail BlocklistError.InvalidUrl { url: url.clone(), reason: "URL must not contain userinfo" }
+    }
+    if !allow_private_http && bitblood.rpc.is_private_or_local_authority(authority) {
+        fail BlocklistError.InvalidUrl {
+            url: url.clone(),
+            reason: "private or loopback host is forbidden (set allow-private-http to allow)",
+        }
     }
 }
 

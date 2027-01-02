@@ -441,3 +441,150 @@ test "compact seeding picker and compacted metainfo preserve invariants" {
     assert norm.wanted.len() == 5
     assert norm.verified_bytes() == 75536
 }
+
+test "H5 bitfield has_any_needed masks mismatched piece_count correctly" {
+    // Peer has 12 pieces (only piece 10 set), mine has 10 pieces (empty).
+    // Piece 10 is outside mine's range [0..10), so has_any_needed MUST be false!
+    let peer12 = bitblood_proto.bitfield.Bitfield.new(12)
+    let _ = peer12.set(10)
+    let mine10 = bitblood_proto.bitfield.Bitfield.new(10)
+    assert !bitblood_proto.bitfield.Bitfield.has_any_needed(peer12, mine10)
+
+    // Once peer also has bit 9 (inside [0..10)), has_any_needed becomes true.
+    let _ = peer12.set(9)
+    assert bitblood_proto.bitfield.Bitfield.has_any_needed(peer12, mine10)
+
+    // Compact full peer with 5 pieces vs mine with 10 pieces that ALREADY has 0..5 -> false!
+    let peer5_full = bitblood_proto.bitfield.Bitfield.compact_full(5)
+    let mine10_first5 = bitblood_proto.bitfield.Bitfield.new(10)
+    for i in 0..5 {
+        let _ = mine10_first5.set(i)
+    }
+    assert !bitblood_proto.bitfield.Bitfield.has_any_needed(peer5_full, mine10_first5)
+    // Clear bit 4 -> now peer5_full has piece 4 which mine needs -> true!
+    let _ = mine10_first5.clear(4)
+    assert bitblood_proto.bitfield.Bitfield.has_any_needed(peer5_full, mine10_first5)
+}
+
+test "H5 picker unsolicited block DoS, verifying dedup, padding file skip, V2 compaction, and compact expansion" {
+    // 1. Unsolicited invalid blocks MUST NOT populate in_progress.
+    let p = bitblood_proto.picker.PiecePicker.new(65536, 32768, bitblood_proto.bitfield.Bitfield.new(2))
+    p.set_piece_wanted(1, false)
+    assert !p.on_block_received(99u32, 0u32, 16384u32)       // OOB piece
+    assert !p.on_block_received(1u32, 0u32, 16384u32)        // unwanted piece
+    assert !p.on_block_received(0u32, 100u32, 16384u32)      // unaligned offset
+    assert !p.on_block_received(0u32, 65536u32, 16384u32)    // OOB block_idx
+    assert !p.on_block_received(0u32, 0u32, 1234u32)         // wrong block length
+    assert p.in_progress.len() == 0
+
+    // 2. Verifying state prevents duplicate-block re-triggering until mark_verified / mark_hash_failed.
+    assert !p.on_block_received(0u32, 0u32, 16384u32)
+    assert p.on_block_received(0u32, 16384u32, 16384u32)     // triggers ready ONCE
+    assert p.verifying.contains(0u32)
+    // Duplicate block while verifying MUST return false!
+    assert !p.on_block_received(0u32, 16384u32, 16384u32)
+    assert !p.on_block_received(0u32, 0u32, 16384u32)
+    // Hash failure clears verifying so piece can be re-downloaded and trigger ready again.
+    p.mark_hash_failed(0u32)
+    assert !p.verifying.contains(0u32)
+    assert !p.on_block_received(0u32, 0u32, 16384u32)
+    assert p.on_block_received(0u32, 16384u32, 16384u32)
+    p.mark_verified(0u32)
+    assert !p.verifying.contains(0u32)
+    assert !p.on_block_received(0u32, 0u32, 16384u32)
+
+    // 3. Guard piece_length == 0 and u64-widened block_len.
+    let p_zero = bitblood_proto.picker.PiecePicker.new(0, 0, bitblood_proto.bitfield.Bitfield.new(0))
+    assert p_zero.piece_len_at(0) == 0u32
+    let prog = bitblood_proto.picker.PieceProgress.new(32768u32)
+    assert prog.block_len(0x100000u32) == 0u32
+
+    // 4. BEP 47 padding files skipped in apply_file_selection.
+    let padded_meta = bitblood_proto.metainfo.Metainfo {
+        info_hash: [0u8; 20],
+        info_hash_hex: "0000000000000000000000000000000000000000",
+        raw_info: [],
+        name: "padded",
+        piece_length: 16384,
+        pieces: Vec.filled(2, [0u8; 20]),
+        total_length: 24384,
+        files: [
+            bitblood_proto.metainfo.FileEntry { path: ["a.bin"], length: 10000, offset: 0, is_padding: false },
+            bitblood_proto.metainfo.FileEntry { path: [".pad", "6384"], length: 6384, offset: 10000, is_padding: true },
+            bitblood_proto.metainfo.FileEntry { path: ["b.bin"], length: 8000, offset: 16384, is_padding: false },
+        ],
+        is_multi_file: true,
+        announce: .None,
+        announce_list: [],
+        is_private: false,
+    }
+    let p_pad = bitblood_proto.picker.PiecePicker.new(24384, 16384, bitblood_proto.bitfield.Bitfield.new(2))
+    // File 0 unwanted, padding file 1 defaulted to wanted, file 2 wanted -> piece 0 MUST stay unwanted!
+    p_pad.apply_file_selection(padded_meta, [false, true, true], [0i8, 1i8, 0i8])
+    assert !p_pad.is_piece_wanted(0)
+    assert p_pad.is_piece_wanted(1)
+
+    // 5. Non-uniform V2 multi-file piece_lengths preserved across enter_seeding_mode()!
+    let v2_picker = bitblood_proto.picker.PiecePicker.new(25000, 16384, bitblood_proto.bitfield.Bitfield.full(3))
+    v2_picker.piece_lengths[0] = 5000u32
+    v2_picker.piece_lengths[1] = 16384u32
+    v2_picker.piece_lengths[2] = 3616u32
+    v2_picker.recompute_caches()
+    v2_picker.enter_seeding_mode()
+    assert v2_picker.compact_seeding
+    assert v2_picker.is_v2_aligned
+    assert v2_picker.piece_len_at(0) == 5000u32
+    assert v2_picker.piece_len_at(1) == 16384u32
+    assert v2_picker.piece_len_at(2) == 3616u32
+
+    // 6. mark_hash_failed / set_piece_wanted / set_piece_priority on compact picker expand cleanly!
+    v2_picker.mark_hash_failed(0u32)
+    assert !v2_picker.compact_seeding
+    assert v2_picker.availability.len() == 3
+    assert v2_picker.wanted.len() == 3
+    assert v2_picker.piece_len_at(0) == 5000u32
+    assert v2_picker.verified_bytes() == 20000
+}
+
+test "M6 choker BEP 3 anti-snubbing, max_slots == 1 rotation, and all-zero-rate rotation" {
+    // 1. Anti-snubbing: when leeching, snubbed peer with highest download rate is excluded from
+    // regular slots, remaining eligible only for the optimistic unchoke slot.
+    let peers: Vec<bitblood_proto.choker.PeerStats> = [
+        bitblood_proto.choker.PeerStats { peer_id: 10, peer_interested: true, download_rate_bps: 900, upload_rate_bps: 0, is_snubbed: true },
+        bitblood_proto.choker.PeerStats { peer_id: 20, peer_interested: true, download_rate_bps: 300, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 30, peer_interested: true, download_rate_bps: 200, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 40, peer_interested: true, download_rate_bps: 50, upload_rate_bps: 0, is_snubbed: false },
+    ]
+    let r0 = bitblood_proto.choker.select_unchoked(peers, 3, false, 0)
+    assert r0 == [20, 30, 40] // regular=[20, 30], opt_pool=[40, 10] -> round 0 picks 40
+    let r1 = bitblood_proto.choker.select_unchoked(peers, 3, false, 1)
+    assert r1 == [20, 30, 10] // round 1 optimistically unchokes snubbed peer 10
+
+    // When seeding, is_snubbed does not exclude peers from regular upload-rate slots.
+    let seed_peers: Vec<bitblood_proto.choker.PeerStats> = [
+        bitblood_proto.choker.PeerStats { peer_id: 10, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 900, is_snubbed: true },
+        bitblood_proto.choker.PeerStats { peer_id: 20, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 300, is_snubbed: false },
+    ]
+    let sr = bitblood_proto.choker.select_unchoked(seed_peers, 2, true, 0)
+    assert sr == [10, 20]
+
+    // 2. max_slots == 1 MUST rotate optimistic unchoke across interested peers!
+    let one0 = bitblood_proto.choker.select_unchoked(peers, 1, false, 0)
+    let one1 = bitblood_proto.choker.select_unchoked(peers, 1, false, 1)
+    let one2 = bitblood_proto.choker.select_unchoked(peers, 1, false, 2)
+    let one3 = bitblood_proto.choker.select_unchoked(peers, 1, false, 3)
+    assert one0.len() == 1 && one1.len() == 1 && one2.len() == 1 && one3.len() == 1
+    assert one0[0] != one1[0] && one1[0] != one2[0] && one2[0] != one3[0]
+
+    // 3. All rates == 0 rotates across all interested peers across rounds.
+    let zero_peers: Vec<bitblood_proto.choker.PeerStats> = [
+        bitblood_proto.choker.PeerStats { peer_id: 1, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 2, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 3, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 0, is_snubbed: false },
+        bitblood_proto.choker.PeerStats { peer_id: 4, peer_interested: true, download_rate_bps: 0, upload_rate_bps: 0, is_snubbed: false },
+    ]
+    let z0 = bitblood_proto.choker.select_unchoked(zero_peers, 2, false, 0)
+    let z2 = bitblood_proto.choker.select_unchoked(zero_peers, 2, false, 2)
+    assert z0.len() == 2 && z2.len() == 2
+    assert z0[0] != z2[0]
+}

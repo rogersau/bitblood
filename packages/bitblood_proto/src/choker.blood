@@ -10,9 +10,13 @@ pub struct PeerStats {
     pub is_snubbed: bool,
 }
 
-/// Selects up to `max_slots` peers to unchoke.
-/// Reserves 1 slot for an optimistic unchoke (rotated by `optimistic_round`)
-/// and fills remaining slots by highest rate (download rate when leeching, upload rate when seeding).
+/// Selects up to `max_slots` peers to unchoke using BEP 3 tit-for-tat, anti-snubbing,
+/// and optimistic unchoke rotation.
+/// - When `!is_seeding`, snubbed peers (`is_snubbed == true`) are excluded from regular
+///   tit-for-tat slots and remain eligible only for the optimistic unchoke slot.
+/// - Reserves 1 slot for optimistic unchoke rotation whenever `interested.len() > max_slots`
+///   (including `max_slots == 1`) or snubbed peers are present, and rotates across peers when
+///   all eligible rates are zero so no peer is permanently starved.
 pub fn select_unchoked(
     peers: [PeerStats],
     max_slots: u64,
@@ -22,50 +26,91 @@ pub fn select_unchoked(
     if max_slots == 0 || peers.len() == 0 {
         return []
     }
-    let interested: Vec<PeerStats> = []
+    let regular: Vec<PeerStats> = []
+    let snubbed: Vec<PeerStats> = []
     for i in 0..peers.len() {
-        if peers[i].peer_interested {
-            interested.push(peers[i])
+        let p = peers[i]
+        if !p.peer_interested {
+            continue
+        }
+        if !is_seeding && p.is_snubbed {
+            snubbed.push(p)
+        } else {
+            regular.push(p)
         }
     }
-    if interested.len() == 0 {
+    let total_interested = regular.len() + snubbed.len()
+    if total_interested == 0 {
         return []
     }
 
     // Sort descending by relevant rate, tie-breaking by peer_id for determinism.
-    interested.sort_by { a, b =>
-        let ra = if is_seeding { a.upload_rate_bps } else { a.download_rate_bps }
-        let rb = if is_seeding { b.upload_rate_bps } else { b.download_rate_bps }
-        if ra > rb {
-            Ordering.Less
-        } else if ra < rb {
-            Ordering.Greater
-        } else if a.peer_id < b.peer_id {
-            Ordering.Less
-        } else if a.peer_id > b.peer_id {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
+    regular.sort_by { a, b => cmp_peer_rate(a, b, is_seeding) }
+    snubbed.sort_by { a, b => cmp_peer_rate(a, b, is_seeding) }
+
+    // Reserve 1 optimistic slot whenever there are more interested peers than slots
+    // (including max_slots == 1!) or when snubbed peers are present during leeching.
+    let reserve_opt = total_interested > max_slots || snubbed.len() > 0
+    let max_regular = if reserve_opt { max_slots - 1 } else { max_slots }
+
+    let chosen: Vec<u64> = Vec.with_capacity(std.num.min(max_slots, total_interested))
+    let opt_pool: Vec<PeerStats> = []
+
+    let all_regular_zero = for i in 0..regular.len() {
+        let r = if is_seeding { regular[i].upload_rate_bps } else { regular[i].download_rate_bps }
+        if r > 0 {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let n_reg = std.num.min(max_regular, regular.len())
+    if all_regular_zero && regular.len() > max_regular && n_reg > 0 {
+        // When all regular candidates have rate 0, rotate the regular window too so peers aren't starved.
+        let start = optimistic_round % regular.len()
+        for k in 0..regular.len() {
+            let idx = (start + k) % regular.len()
+            if k < n_reg {
+                chosen.push(regular[idx].peer_id)
+            } else {
+                opt_pool.push(regular[idx])
+            }
+        }
+    } else {
+        for i in 0..n_reg {
+            chosen.push(regular[i].peer_id)
+        }
+        for i in n_reg..regular.len() {
+            opt_pool.push(regular[i])
         }
     }
 
-    let regular_slots = if max_slots > 1 && interested.len() > max_slots {
-        max_slots - 1
-    } else {
-        std.num.min(max_slots, interested.len())
+    for i in 0..snubbed.len() {
+        opt_pool.push(snubbed[i])
     }
 
-    let chosen: Vec<u64> = Vec.with_capacity(std.num.min(max_slots, interested.len()))
-    for i in 0..regular_slots {
-        chosen.push(interested[i].peer_id)
-    }
-
-    // Optimistic unchoke from remaining interested peers.
-    if chosen.len() < max_slots && interested.len() > regular_slots {
-        let rem = interested.len() - regular_slots
-        let pick_idx = regular_slots + (optimistic_round % rem)
-        chosen.push(interested[pick_idx].peer_id)
+    // Optimistic unchoke from remaining interested peers (including snubbed peers).
+    if chosen.len() < max_slots && opt_pool.len() > 0 {
+        let pick_idx = optimistic_round % opt_pool.len()
+        chosen.push(opt_pool[pick_idx].peer_id)
     }
 
     chosen
+}
+
+priv fn cmp_peer_rate(a: PeerStats, b: PeerStats, is_seeding: bool) -> Ordering {
+    let ra = if is_seeding { a.upload_rate_bps } else { a.download_rate_bps }
+    let rb = if is_seeding { b.upload_rate_bps } else { b.download_rate_bps }
+    if ra > rb {
+        Ordering.Less
+    } else if ra < rb {
+        Ordering.Greater
+    } else if a.peer_id < b.peer_id {
+        Ordering.Less
+    } else if a.peer_id > b.peer_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
 }

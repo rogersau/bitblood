@@ -4,14 +4,15 @@ namespace bloodvpn.portfwd
 // port status file persistence, and BitBlood / Transmission / qBittorrent RPC port sync.
 
 /// Request a TCP + UDP NAT-PMP port mapping from `gateway_ip` (e.g., `10.2.0.1` for Proton VPN).
-/// Returns the granted external port (`u16`) or an error message.
+/// Implements RFC 6886 exponential retransmission (250ms, 500ms, 1000ms, 2000ms) and validates
+/// source address, protocol opcode, and non-zero lifetime.
 pub fn request_natpmp_mapping(
     gateway_ip: str,
     gateway_port: u16,
     lifetime_secs: u32,
     timeout_ms: u64,
 ) -> Result<u16, str>
-needs { std.sys.Net, std.sys.Clock } {
+needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let .Some(octs) = bloodvpn_proto.wg_conf.parse_ipv4_literal(gateway_ip) else {
         return .Err("invalid NAT-PMP gateway IPv4 '${gateway_ip}'")
     }
@@ -25,16 +26,21 @@ needs { std.sys.Net, std.sys.Clock } {
         .Err(err) => return .Err("NAT-PMP UDP bind failed: ${err}"),
     }
     defer std.sys.Net.close_quiet(move fd)
-    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+        return .Err("NAT-PMP set_nonblocking failed: ${err}")
+    }
 
     // 1. Request UDP mapping (protocol 1)
     let udp_req = bloodvpn_proto.natpmp.encode_map_req(false, 0u16, 0u16, lifetime_secs)
-    let udp_port = exchange_natpmp(fd, gw_addr, udp_req, timeout_ms)?
+    let udp_port = exchange_natpmp(fd, gw_addr, udp_req, false, timeout_ms)?
 
     // 2. Request TCP mapping (protocol 2), requesting the same external port when possible.
     let tcp_req = bloodvpn_proto.natpmp.encode_map_req(true, udp_port, udp_port, lifetime_secs)
-    let tcp_port = exchange_natpmp(fd, gw_addr, tcp_req, timeout_ms)?
+    let tcp_port = exchange_natpmp(fd, gw_addr, tcp_req, true, timeout_ms)?
 
+    if udp_port != tcp_port {
+        std.sys.Stdio.eprintln("bloodvpn: NAT-PMP warning: granted UDP port (${udp_port}) differs from TCP port (${tcp_port}); using TCP port ${tcp_port}")
+    }
     if tcp_port > 0u16 {
         .Ok(tcp_port)
     } else if udp_port > 0u16 {
@@ -48,28 +54,58 @@ priv fn exchange_natpmp(
     fd: std.os.Fd,
     gw_addr: std.sys.SocketAddr,
     req_bytes: [u8; 12],
+    expected_is_tcp: bool,
     timeout_ms: u64,
 ) -> Result<u16, str>
 needs { std.sys.Net, std.sys.Clock } {
-    if (try std.sys.Net.send_to(fd, gw_addr, req_bytes)) is .Err(err) {
-        return .Err("NAT-PMP send_to failed: ${err}")
-    }
-    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000
+    let overall_deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    let backoff_ms: [u64; 4] = [250, 500, 1000, 2000]
     let buf = std.bytes.Bytes.with_capacity(64)
-    while std.sys.Clock.now() < deadline_ns {
-        buf.clear()
-        match try std.sys.Net.recv_from(fd, mut buf, 64) {
-            .Ok(info) => {
-                if info.len >= 16 {
-                    match try bloodvpn_proto.natpmp.decode_map_resp(buf.view_of()) {
-                        .Ok(m) => return .Ok(m.external_port),
-                        .Err(_) => return .Err("NAT-PMP gateway returned error response"),
+
+    for attempt in 0..4 {
+        let now = std.sys.Clock.now()
+        if now >= overall_deadline {
+            break
+        }
+        if (try std.sys.Net.send_to(fd, gw_addr, req_bytes)) is .Err(err) {
+            return .Err("NAT-PMP send_to failed: ${err}")
+        }
+        let step_deadline = now + backoff_ms[attempt] * 1000000
+        let wait_until = if step_deadline < overall_deadline { step_deadline } else { overall_deadline }
+
+        while std.sys.Clock.now() < wait_until {
+            buf.clear()
+            match try std.sys.Net.recv_from(fd, mut buf, 64) {
+                .Ok(info) => {
+                    if info.addr != gw_addr {
+                        continue
                     }
-                }
-            },
-            .Err(_) => {
-                std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
-            },
+                    if info.len < 16 {
+                        continue
+                    }
+                    match try bloodvpn_proto.natpmp.decode_map_resp(buf.view_of()) {
+                        .Ok(m) => {
+                            if m.is_tcp != expected_is_tcp {
+                                continue
+                            }
+                            if m.lifetime_secs == 0u32 {
+                                return .Err("NAT-PMP gateway returned 0s lifetime")
+                            }
+                            if m.external_port == 0u16 {
+                                return .Err("NAT-PMP gateway returned external port 0")
+                            }
+                            return .Ok(m.external_port)
+                        },
+                        .Err(bloodvpn_proto.natpmp.NatPmpProtoError.ResultError { code }) => {
+                            return .Err("NAT-PMP gateway returned result error code ${code}")
+                        },
+                        .Err(_) => continue,
+                    }
+                },
+                .Err(_) => {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+                },
+            }
         }
     }
     .Err("NAT-PMP timed out waiting for gateway reply")
@@ -78,22 +114,23 @@ needs { std.sys.Net, std.sys.Clock } {
 /// Write the active forwarded port to `path` (Gluetun-compatible status file).
 pub fn write_port_status_file(path: str, port: u16) needs { std.sys.Fs } {
     if path.is_empty() { return }
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(path)?)
-    } catch {
-        _ => .None,
-    }
-    if parent_opt is .Some(parent) {
+    if (try std.path.parent(path)).ok() is .Some(parent) {
         if !parent.is_empty() {
-            let _ = try std.sys.Fs.make_dir_all(parent)
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
         }
     }
     let txt = std.bytes.of_str("${port}\n")
-    let _ = try std.sys.Fs.write(path, txt)
+    match try std.sys.Fs.write(path, txt) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 /// Push a newly forwarded port directly to BitBlood / Transmission via `/transmission/rpc`
-/// (handles the standard `409 Conflict` + `X-Transmission-Session-Id` handshake and Basic Auth).
+/// (handles `409 Conflict` + `X-Transmission-Session-Id` handshake, Basic Auth, and verifies `"result":"success"`).
 pub fn sync_port_transmission(
     rpc_url: str,
     user: str,
@@ -130,7 +167,20 @@ needs { http.Client } {
         match resp_res {
             .Ok(resp) => {
                 if resp.status == 200u16 {
-                    return .Ok(())
+                    let resp_text = std.text.from_utf8_lossy(resp.bytes())
+                    let root = match try std.json.decode<std.json.Value>(resp_text) {
+                        .Ok(v) => v,
+                        .Err(_) => return .Err("Transmission RPC returned invalid JSON response"),
+                    }
+                    let res_str = if root.get_view("result") is .Some(rv) {
+                        if rv.as_str() is .Some(s) { s.clone() } else { "" }
+                    } else {
+                        ""
+                    }
+                    if res_str == "success" {
+                        return .Ok(())
+                    }
+                    return .Err("Transmission RPC returned result '${res_str}'")
                 }
                 if resp.status == 409u16 && attempt == 0 {
                     if resp.header("x-transmission-session-id") is .Some(new_sid) {
@@ -148,6 +198,7 @@ needs { http.Client } {
 }
 
 /// Push a newly forwarded port directly to qBittorrent / BitBlood qBit API v2 (`/api/v2/app/setPreferences`).
+/// URL-encodes login credentials, sends `Origin`/`Referer`, and verifies HTTP 200 + `"Ok."` + `SID` cookie.
 pub fn sync_port_qbit(
     base_url: str,
     user: str,
@@ -164,11 +215,15 @@ needs { http.Client } {
     let cookie = ""
     if !user.is_empty() || !pass.is_empty() {
         let login_url = "${base}/api/v2/auth/login"
-        let login_body = "username=${user}&password=${pass}"
+        let enc_user = bloodvpn_proto.pia_proto.url_encode_query(user)
+        let enc_pass = bloodvpn_proto.pia_proto.url_encode_query(pass)
+        let login_body = "username=${enc_user}&password=${enc_pass}"
         let lopts = http.RequestOptions {
             headers: [
                 ("Content-Type", "application/x-www-form-urlencoded"),
                 ("User-Agent", "BloodVPN/0.1"),
+                ("Origin", base.clone()),
+                ("Referer", "${base}/"),
             ],
             timeout: .Some(http.ClientTimeout {
                 connect_ms: timeout_ms,
@@ -181,11 +236,24 @@ needs { http.Client } {
         let lres = try http.Client.post(login_url, http.ClientBody.Bytes { data: std.bytes.of_str(login_body) }, lopts)
         match lres {
             .Ok(resp) => {
+                if resp.status != 200u16 {
+                    return .Err("qBit login rejected with HTTP ${resp.status}")
+                }
+                let ltxt = std.text.from_utf8_lossy(resp.bytes()).trim()
+                if ltxt != "Ok." {
+                    return .Err("qBit login failed: '${ltxt}'")
+                }
                 if resp.header("set-cookie") is .Some(sc) {
                     let parts = sc.split(";")
                     if parts.len() > 0 {
-                        cookie = parts[0].trim().clone()
+                        let pair = parts[0].trim()
+                        if pair.starts_with("SID=") && pair.len() > 4 {
+                            cookie = pair
+                        }
                     }
+                }
+                if cookie.is_empty() {
+                    return .Err("qBit login succeeded without SID cookie")
                 }
             },
             .Err(err) => return .Err("qBit login failed: ${err}"),
@@ -197,6 +265,8 @@ needs { http.Client } {
     let hdrs: Vec<(str, str)> = [
         ("Content-Type", "application/x-www-form-urlencoded"),
         ("User-Agent", "BloodVPN/0.1"),
+        ("Origin", base.clone()),
+        ("Referer", "${base}/"),
     ]
     if !cookie.is_empty() {
         hdrs.push(("Cookie", cookie))
@@ -225,20 +295,20 @@ needs { http.Client } {
 
 /// Sync the active forwarded port to the configured torrent daemon (`Transmission`/`BitBlood` or `qBittorrent`).
 pub fn sync_port_to_torrent_client(
-    cfg: bloodvpn.config.VpnConfig,
+    config: bloodvpn.config.VpnConfig,
     port: u16,
 ) -> Result<(), str>
 needs { http.Client } {
-    if cfg.torrent_sync_url.is_empty() || port == 0u16 {
+    if config.torrent_sync_url.is_empty() || port == 0u16 {
         return .Ok(())
     }
-    match cfg.torrent_sync_kind {
+    match config.torrent_sync_kind {
         bloodvpn.config.TorrentSyncKind.None => .Ok(()),
         bloodvpn.config.TorrentSyncKind.Transmission => {
-            sync_port_transmission(cfg.torrent_sync_url, cfg.torrent_sync_user, cfg.torrent_sync_pass, port, 5000)
+            sync_port_transmission(config.torrent_sync_url, config.torrent_sync_user, config.torrent_sync_pass.expose(), port, 5000)
         },
         bloodvpn.config.TorrentSyncKind.Qbit => {
-            sync_port_qbit(cfg.torrent_sync_url, cfg.torrent_sync_user, cfg.torrent_sync_pass, port, 5000)
+            sync_port_qbit(config.torrent_sync_url, config.torrent_sync_user, config.torrent_sync_pass.expose(), port, 5000)
         },
     }
 }

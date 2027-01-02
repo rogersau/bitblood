@@ -24,6 +24,7 @@ pub struct JsonRpcError {
     pub message: str,
     pub data: Option<str>,
     pub id: std.json.Value,
+    pub is_notification: bool = false,
 }
 
 /// Returns `true` when `v` is a JSON-RPC 2.0 single request (`"jsonrpc": "2.0"`)
@@ -45,7 +46,7 @@ pub fn is_jsonrpc2_body(body: str) -> bool {
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(body)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = parsed_opt else {
         return false
@@ -204,6 +205,7 @@ pub fn translate_jsonrpc2_to_v17(
                 message: "Invalid params",
                 data: .Some("params must be a JSON object"),
                 id: move id_val,
+                is_notification: !has_id,
             })
         }
     } else {
@@ -224,7 +226,7 @@ pub fn translate_v17_to_jsonrpc2(v17_resp_json: str, id_val: std.json.Value) -> 
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(v17_resp_json)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = parsed_opt else {
         return format_jsonrpc2_error(ERR_INTERNAL_ERROR, "Internal error", .Some("malformed backend response"), id_val)
@@ -263,11 +265,21 @@ pub fn translate_v17_to_jsonrpc2(v17_resp_json: str, id_val: std.json.Value) -> 
 pub fn dispatch_rpc_body(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     body_str: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
+    dispatch_rpc_body_with_auth(engine, body_str, .None)
+}
+
+/// Same as `dispatch_rpc_body`, passing an optional authenticated `AuthContext` for
+/// per-user `allowed_root` confinement and role-based secret redaction.
+pub fn dispatch_rpc_body_with_auth(
+    engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
+    body_str: str,
+    auth_ctx_opt: Option<bitblood.rpc.AuthContext>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(body_str)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = parsed_opt else {
         return format_jsonrpc2_error(ERR_PARSE_ERROR, "Parse error", .Some("invalid JSON"), std.json.Value.Null)
@@ -275,7 +287,7 @@ pub fn dispatch_rpc_body(
 
     // Batch JSON-RPC 2.0 request
     if root.is_array() {
-        return dispatch_jsonrpc2_batch(engine, root)
+        return dispatch_jsonrpc2_batch(engine, root, auth_ctx_opt)
     }
 
     // Non-object top-level JSON value is invalid under both JSON-RPC 2.0 and legacy v17.
@@ -290,7 +302,7 @@ pub fn dispatch_rpc_body(
 
     // Explicit `jsonrpc` key present -> handle strictly as JSON-RPC 2.0.
     if root.get_view("jsonrpc").is_some() {
-        return dispatch_single_jsonrpc2(engine, root) ?? ""
+        return dispatch_single_jsonrpc2(engine, root, auth_ctx_opt) ?? ""
     }
 
     // Legacy Transmission v17 passthrough.
@@ -301,13 +313,14 @@ pub fn dispatch_rpc_body(
     } else {
         empty_json_object()
     }
-    dispatch_v17_call(engine, method, args_val, tag_opt)
+    dispatch_v17_call(engine, method, args_val, tag_opt, auth_ctx_opt)
 }
 
 priv fn dispatch_jsonrpc2_batch(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     batch: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    auth_ctx_opt: Option<bitblood.rpc.AuthContext>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     let n = batch.len()
     if n == 0 {
         return format_jsonrpc2_error(
@@ -330,7 +343,7 @@ priv fn dispatch_jsonrpc2_batch(
     let emitted: u64 = 0
     for i in 0..n {
         let item_val = if batch.at_view(i) is .Some(v) { v.to_owned() } else { std.json.Value.Null }
-        if dispatch_single_jsonrpc2(engine, item_val) is .Some(resp_str) {
+        if dispatch_single_jsonrpc2(engine, item_val, auth_ctx_opt) is .Some(resp_str) {
             if emitted > 0 {
                 out.push_byte(',')
             }
@@ -348,11 +361,17 @@ priv fn dispatch_jsonrpc2_batch(
 priv fn dispatch_single_jsonrpc2(
     engine: std.sync.Shared<std.sync.Mutex<bitblood.engine.EngineState>>,
     req_val: std.json.Value,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    auth_ctx_opt: Option<bitblood.rpc.AuthContext>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     match translate_jsonrpc2_to_v17(req_val) {
-        .Err(err) => .Some(format_jsonrpc2_error(err.code, err.message, err.data, err.id)),
+        .Err(err) => {
+            if err.is_notification {
+                return .None
+            }
+            .Some(format_jsonrpc2_error(err.code, err.message, err.data, err.id))
+        }
         .Ok(tr) => {
-            let v17_resp = dispatch_v17_call(engine, tr.method, tr.arguments, .None)
+            let v17_resp = dispatch_v17_call(engine, tr.method, tr.arguments, .None, auth_ctx_opt)
             if tr.is_notification {
                 return .None
             }
@@ -366,11 +385,12 @@ priv fn dispatch_v17_call(
     method: str,
     args: std.json.Value,
     tag_opt: Option<i64>,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.ClientFetchCtrl, http.HostLookup, tls.Tls } {
+    auth_ctx_opt: Option<bitblood.rpc.AuthContext>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, tls.Tls } {
     if method == "torrent-reannounce" {
         return handle_torrent_reannounce_v17(engine, args, tag_opt)
     }
-    bitblood.rpc.dispatch_rpc(engine, method, args, tag_opt)
+    bitblood.rpc.dispatch_rpc_with_auth(engine, method, args, tag_opt, auth_ctx_opt)
 }
 
 priv fn handle_torrent_reannounce_v17(
@@ -590,6 +610,27 @@ priv fn map_torrent_field_to_v17(field: str) -> str {
     if field == "magnet_link" { return "magnetLink" }
     if field == "file_stats" { return "fileStats" }
     if field == "tracker_stats" { return "trackerStats" }
+    // Extended TG2_* Transmission 4.1 snake_case fields
+    if field == "date_created" { return "dateCreated" }
+    if field == "recheck_progress" { return "recheckProgress" }
+    if field == "corrupt_ever" { return "corruptEver" }
+    if field == "desired_available" { return "desiredAvailable" }
+    if field == "bandwidth_priority" { return "bandwidthPriority" }
+    if field == "eta_idle" { return "etaIdle" }
+    if field == "file_count" { return "file-count" }
+    if field == "max_connected_peers" { return "maxConnectedPeers" }
+    if field == "peer_limit" { return "peer-limit" }
+    if field == "percent_complete" { return "percentComplete" }
+    if field == "peers_from" { return "peersFrom" }
+    if field == "primary_mime_type" { return "primary-mime-type" }
+    if field == "seconds_downloading" { return "secondsDownloading" }
+    if field == "seconds_seeding" { return "secondsSeeding" }
+    if field == "start_date" { return "startDate" }
+    if field == "edit_date" { return "editDate" }
+    if field == "torrent_file" { return "torrentFile" }
+    if field == "tracker_list" { return "trackerList" }
+    if field == "webseeds_sending_to_us" { return "webseedsSendingToUs" }
+    if field == "manual_announce_time" { return "manualAnnounceTime" }
     field.clone()
 }
 

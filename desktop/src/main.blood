@@ -1,0 +1,676 @@
+namespace bitblood_desktop
+
+// ============================================================================
+// CLI Arguments
+// ============================================================================
+
+@derive(Eq)
+pub struct DesktopCliArgs {
+    pub url: Option<str> = .None,
+    pub rpc_path: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub api_key: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+}
+
+impl std.Show for DesktopCliArgs {
+    fn show(cli: Self, mut s: str) {
+        s.push("DesktopCliArgs { url: ")
+        s.push(std.text.show(cli.url))
+        s.push(", rpc_path: ")
+        s.push(std.text.show(cli.rpc_path))
+        s.push(", username: ")
+        s.push(std.text.show(cli.username))
+        s.push(", password: ")
+        if cli.password is .Some(_) { s.push("Some(\"<redacted>\")") } else { s.push("None") }
+        s.push(", api_key: ")
+        if cli.api_key is .Some(_) { s.push("Some(\"<redacted>\")") } else { s.push("None") }
+        s.push(", config_path: ")
+        s.push(std.text.show(cli.config_path))
+        s.push(", show_help: ")
+        s.push(std.text.show(cli.show_help))
+        s.push(", show_version: ")
+        s.push(std.text.show(cli.show_version))
+        s.push(" }")
+    }
+}
+
+priv const VERSION_TEXT: str = "0.1.2"
+
+/// Read the value for a flag at `args[idx]`, accepting both `--flag value` and
+/// `--flag=value`. Returns the parsed value (if present) and how many argv tokens to skip.
+priv fn take_cli_value(args: [str], idx: u64, flag: str) -> (Option<str>, u64) {
+    let arg = args[idx]
+    let n = flag.len()
+    if arg.len() > n && arg.starts_with(flag) && arg.byte(n) == '=' {
+        let bs = std.bytes.of_str(arg)
+        let value = std.text.from_utf8_lossy(bs[(n + 1u64)..bs.len()])
+        return (.Some(value), 1u64)
+    }
+    if idx + 1u64 < args.len() {
+        return (.Some(args[idx + 1u64].clone()), 2u64)
+    }
+    (.None, 1u64)
+}
+
+/// Parse command-line arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> DesktopCliArgs {
+    let out = DesktopCliArgs {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            out.show_help = true
+            i += 1u64
+            continue
+        }
+        if arg == "-V" || arg == "--version" {
+            out.show_version = true
+            i += 1u64
+            continue
+        }
+        if arg == "--url" || arg.starts_with("--url=") {
+            let (value, step) = take_cli_value(args, i, "--url")
+            if value is .Some(v) { out.url = .Some(std.text.trim(v)) }
+            i += step
+            continue
+        }
+        if arg == "--rpc-path" || arg.starts_with("--rpc-path=") {
+            let (value, step) = take_cli_value(args, i, "--rpc-path")
+            if value is .Some(v) { out.rpc_path = .Some(std.text.trim(v)) }
+            i += step
+            continue
+        }
+        if arg == "--user" || arg == "--username"
+            || arg.starts_with("--user=") || arg.starts_with("--username=")
+        {
+            let flag = if arg.starts_with("--username") { "--username" } else { "--user" }
+            let (value, step) = take_cli_value(args, i, flag)
+            if value is .Some(v) { out.username = .Some(std.text.trim(v)) }
+            i += step
+            continue
+        }
+        if arg == "--pass" || arg == "--password"
+            || arg.starts_with("--pass=") || arg.starts_with("--password=")
+        {
+            let flag = if arg.starts_with("--password") { "--password" } else { "--pass" }
+            let (value, step) = take_cli_value(args, i, flag)
+            if value is .Some(v) { out.password = .Some(v) }
+            i += step
+            continue
+        }
+        if arg == "--api-key" || arg.starts_with("--api-key=") {
+            let (value, step) = take_cli_value(args, i, "--api-key")
+            if value is .Some(v) { out.api_key = .Some(std.text.trim(v)) }
+            i += step
+            continue
+        }
+        if arg == "--config" || arg.starts_with("--config=") {
+            let (value, step) = take_cli_value(args, i, "--config")
+            if value is .Some(v) { out.config_path = .Some(std.text.trim(v)) }
+            i += step
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Apply `BITBLOOD_PASSWORD` / `BITBLOOD_API_KEY` environment credentials when present.
+pub fn apply_env_credentials(
+    mut profile: bitblood_desktop.models.ConnectionProfile,
+) needs { std.sys.Env } {
+    if std.sys.Env.var("BITBLOOD_PASSWORD") is .Some(raw) {
+        if !raw.is_empty() {
+            profile.password = raw
+        }
+    }
+    if std.sys.Env.var("BITBLOOD_API_KEY") is .Some(raw) {
+        let trimmed = std.text.trim(raw)
+        if !trimmed.is_empty() {
+            profile.api_key = trimmed
+        }
+    }
+}
+
+/// Apply parsed CLI overrides on top of a saved/loaded `ConnectionProfile`.
+pub fn apply_cli_overrides(
+    mut profile: bitblood_desktop.models.ConnectionProfile,
+    cli: DesktopCliArgs,
+) {
+    if cli.url is .Some(v) {
+        profile.url = bitblood_desktop.models.normalize_daemon_url(v)
+    }
+    if cli.rpc_path is .Some(v) {
+        profile.rpc_path = bitblood_desktop.models.normalize_base_url(v)
+    }
+    if cli.username is .Some(v) {
+        profile.username = std.text.trim(v)
+    }
+    if cli.password is .Some(v) {
+        profile.password = v.clone()
+    }
+    if cli.api_key is .Some(v) {
+        profile.api_key = std.text.trim(v)
+    }
+}
+
+// ============================================================================
+// Profile Persistence
+// ============================================================================
+
+/// Default config path: `$XDG_CONFIG_HOME/bitblood/desktop.json`, else
+/// `$HOME/.config/bitblood/desktop.json`, else `./bitblood-desktop.json`.
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(raw) {
+        let xdg = std.text.trim(raw)
+        if !xdg.is_empty() {
+            return "${xdg}/bitblood/desktop.json"
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(raw) {
+        let home = std.text.trim(raw)
+        if !home.is_empty() {
+            return "${home}/.config/bitblood/desktop.json"
+        }
+    }
+    "./bitblood-desktop.json"
+}
+
+/// Load a saved connection profile from JSON, falling back to defaults when the
+/// file is missing, unreadable, or malformed.
+pub fn load_saved_profile(path: str) -> bitblood_desktop.models.ConnectionProfile needs { std.sys.Fs } {
+    let raw: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if raw is .Some(text) {
+        if bitblood_desktop.state.decode_profile_json(text) is .Some(profile) {
+            return profile
+        }
+    }
+    bitblood_desktop.models.ConnectionProfile {}
+}
+
+/// Persist a connection profile as JSON with owner-only permissions, creating parent
+/// directories as needed. Returns `false` when any I/O step fails.
+pub fn save_profile(path: str, profile: bitblood_desktop.models.ConnectionProfile) -> bool needs { std.sys.Fs } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound => .None,
+    }
+    if parent is .Some(dir) {
+        if !dir.is_empty() {
+            let mk = try std.sys.Fs.make_dir_all(dir)
+            if mk is .Err(std.sys.IoError { .. }) {
+                return false
+            }
+        }
+    }
+    let text = bitblood_desktop.state.encode_profile_json(profile)
+    let bytes: [u8] = text
+    let tmp_opt: Option<std.sys.AtomicFile> = try {
+        .Some(std.sys.AtomicFile.create(path, 0o600u32)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(tmp) = tmp_opt else { return false }
+    let write_res = try tmp.write_all(bytes)
+    if write_res is .Err(std.sys.IoError { .. }) {
+        std.sys.AtomicFile.abort(move tmp)
+        return false
+    }
+    let commit_res = try std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)
+    match commit_res {
+        .Ok(()) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+}
+
+// ============================================================================
+// Composite Draw & Shell Declaration
+// ============================================================================
+
+pub fn draw_app(
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    v.stack("bitblood_app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        bitblood_desktop.views_main.draw_main(state, mut v)
+        bitblood_desktop.views_inspector.draw_inspector(state, mut v)
+        bitblood_desktop.views_modals.draw_modals(state, mut v)
+        if !state.toasts.is_empty() {
+            ui.kit.toast_stack(
+                mut v,
+                "toasts",
+                state.toasts.items(),
+                state.theme,
+                { id => bitblood_desktop.state.Msg.DismissToast { id: id } },
+            )
+        }
+    }
+}
+
+pub fn describe_shell(
+    state: bitblood_desktop.state.AppState,
+    mut sh: ui.app.Shell<ui.app.Main, bitblood_desktop.state.Msg>,
+) {
+    sh.window_with(
+        ui.app.MAIN,
+        "BitBlood Desktop — ${state.profile.url}",
+        ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(1280.0, 820.0),
+                min: .Some(ui.Size.new(860.0, 560.0)),
+            },
+            theme: state.theme,
+            capacity: 4096u64,
+        },
+    )
+    sh.every("poll", std.time.millis(2000), bitblood_desktop.state.Msg.PollTick)
+    if !state.toasts.is_empty() {
+        sh.every(
+            "toasts",
+            std.time.millis(250),
+            bitblood_desktop.state.Msg.TickToasts { dt_ms: 250u32 },
+        )
+    }
+}
+
+// ============================================================================
+// Desktop Side-Effect Executor
+// ============================================================================
+
+priv fn desktop_error_text(err: ui.desktop.Error) -> str {
+    match err {
+        .Unsupported => "not supported on this platform",
+        .InvalidUrl { message } => message.clone(),
+        .InvalidInput { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+pub fn execute_side_effect(
+    move effect: bitblood_desktop.state.DesktopSideEffect,
+    config_path: str,
+) -> Option<bitblood_desktop.state.Msg> needs { ui.desktop.Host, std.sys.Fs } {
+    match move effect {
+        .PickTorrentFiles => {
+            let result: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(
+                ui.desktop.OpenFileOptions {
+                    title: .Some("Select .torrent file(s)"),
+                    can_choose_files: true,
+                    can_choose_directories: false,
+                    allows_multiple: true,
+                    allowed_extensions: ["torrent"],
+                },
+            )
+            match result {
+                .Ok(.Some(paths)) => {
+                    if paths.is_empty() {
+                        .None
+                    } else {
+                        .Some(bitblood_desktop.state.Msg.PickedTorrentFiles { paths: paths })
+                    }
+                }
+                .Ok(.None) => .None,
+                .Err(err) => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not open file picker: ${desktop_error_text(err)}. You can enter a .torrent path or magnet link directly.",
+                }),
+            }
+        }
+        .PickCreateSource { directory } => {
+            let title = if directory { "Select source folder" } else { "Select source file" }
+            let result: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(
+                ui.desktop.OpenFileOptions {
+                    title: .Some(title.clone()),
+                    can_choose_files: !directory,
+                    can_choose_directories: directory,
+                    allows_multiple: false,
+                    allowed_extensions: [],
+                },
+            )
+            match result {
+                .Ok(.Some(paths)) => {
+                    if paths.is_empty() {
+                        .None
+                    } else {
+                        .Some(bitblood_desktop.state.Msg.PickedCreateSource {
+                            path: paths[0u64].clone(),
+                        })
+                    }
+                }
+                .Ok(.None) => .None,
+                .Err(err) => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not open source picker: ${desktop_error_text(err)}. You can enter the source path directly.",
+                }),
+            }
+        }
+        .PickCreateOutput => {
+            let result: Result<Option<str>, ui.desktop.Error> = try ui.desktop.save_file(
+                ui.desktop.SaveFileOptions {
+                    title: .Some("Save .torrent file"),
+                    default_name: .Some("archive.torrent"),
+                    allowed_extensions: ["torrent"],
+                },
+            )
+            match result {
+                .Ok(.Some(path)) => {
+                    if path.is_empty() {
+                        .None
+                    } else {
+                        .Some(bitblood_desktop.state.Msg.PickedCreateOutput { path: path })
+                    }
+                }
+                .Ok(.None) => .None,
+                .Err(err) => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not open save dialog: ${desktop_error_text(err)}. You can enter the output .torrent path directly.",
+                }),
+            }
+        }
+        .OpenUrl { url } => {
+            let result: Result<(), ui.desktop.Error> = try ui.desktop.open_url(url)
+            match result {
+                .Ok(()) => .None,
+                .Err(err) => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not open URL (${url}): ${desktop_error_text(err)}",
+                }),
+            }
+        }
+        .RevealFile { path } => {
+            let result: Result<(), ui.desktop.Error> = try ui.desktop.reveal_file(path)
+            match result {
+                .Ok(()) => .None,
+                .Err(err) => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not reveal file (${path}): ${desktop_error_text(err)}",
+                }),
+            }
+        }
+        .Notify { title, body } => {
+            let result: Result<(), ui.desktop.Error> = try ui.desktop.notify(
+                ui.desktop.Notification {
+                    title: title.clone(),
+                    body: body.clone(),
+                },
+            )
+            match result {
+                .Ok(()) => .None,
+                .Err(err) => match err {
+                    .Unsupported => .None,
+                    _ => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                        message: "Could not show notification: ${desktop_error_text(err)}",
+                    }),
+                },
+            }
+        }
+        .SetDockBadge { label } => {
+            let result: Result<(), ui.desktop.Error> = try ui.desktop.set_dock_badge(label)
+            match result {
+                .Ok(()) => .None,
+                .Err(err) => match err {
+                    .Unsupported => .None,
+                    _ => .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                        message: "Could not update dock badge: ${desktop_error_text(err)}",
+                    }),
+                },
+            }
+        }
+        .CopyText { text: _, ok_message: _ } => {
+            .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                message: "Could not copy to clipboard.",
+            })
+        }
+        .SaveProfile { profile } => {
+            if save_profile(config_path, profile) {
+                .None
+            } else {
+                .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not save connection profile.",
+                })
+            }
+        }
+    }
+}
+
+pub fn execute_side_effect_with_clipboard(
+    move effect: bitblood_desktop.state.DesktopSideEffect,
+    config_path: str,
+    copy_text: str -> bool,
+) -> Option<bitblood_desktop.state.Msg> needs { ui.desktop.Host, std.sys.Fs } {
+    match move effect {
+        .CopyText { text, ok_message } => {
+            if copy_text(text) {
+                .Some(bitblood_desktop.state.Msg.WorkerEventMsg {
+                    event: bitblood_desktop.models.WorkerEvent.ActionOk {
+                        message: ok_message,
+                        refresh: false,
+                    },
+                })
+            } else {
+                .Some(bitblood_desktop.state.Msg.DesktopEffectError {
+                    message: "Could not copy to clipboard.",
+                })
+            }
+        },
+        other => execute_side_effect(move other, config_path),
+    }
+}
+
+// ============================================================================
+// Runner Adapters
+// ============================================================================
+
+priv fn draw_main_window(
+    _id: ui.app.Main,
+    state: bitblood_desktop.state.AppState,
+    mut v: ui.View<bitblood_desktop.state.Msg>,
+) {
+    draw_app(state, mut v)
+}
+
+priv fn handle_ui_msg(
+    mut state: bitblood_desktop.state.AppState,
+    move msg: bitblood_desktop.state.Msg,
+    mut _cmds: ui.Cmds<bitblood_desktop.state.Msg>,
+) {
+    bitblood_desktop.state.apply_msg(mut state, move msg)
+}
+
+// ============================================================================
+// Desktop Entry Point
+// ============================================================================
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let help = """
+BitBlood Desktop — Transmission-compatible BitTorrent desktop client
+
+Usage:
+  bitblood-desktop [OPTIONS]
+
+Options:
+  --url URL             Daemon base URL (default: http://127.0.0.1:9091)
+  --rpc-path PATH       Daemon RPC path (default: /transmission/)
+  --user NAME           Basic auth username (alias: --username)
+  --pass PASS           Basic auth password (alias: --password)
+  --api-key KEY         API key sent as X-Api-Key
+  --config PATH         Profile JSON path
+  -V, --version         Print version
+  -h, --help            Show this help
+
+The native window requires a graphical session (Wayland or X11 on Linux with
+wgpu-native installed). See pkg/ui/README.md for build requirements.
+"""
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(help)) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("bitblood-desktop: could not write help to stdout")
+    }
+}
+
+priv fn print_version() needs { std.sys.Stdio } {
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("bitblood-desktop ${VERSION_TEXT}\n")) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("bitblood-desktop: could not write version to stdout")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cli = parse_cli_args(args.view_of())
+        if cli.show_help {
+            print_help()
+            return 0u8
+        }
+        if cli.show_version {
+            print_version()
+            return 0u8
+        }
+        let config_path = match cli.config_path {
+            .Some(path) => path.clone(),
+            .None => default_config_path(),
+        }
+        let profile = load_saved_profile(config_path)
+        apply_env_credentials(mut profile)
+        apply_cli_overrides(mut profile, cli)
+
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            ui.WindowHost,
+            ui.desktop.DesktopSys,
+            ui.desktop.Host.Live,
+        } {
+            run_desktop_app(profile, config_path)
+        }
+    }
+}
+
+priv fn run_desktop_app(
+    profile: bitblood_desktop.models.ConnectionProfile,
+    config_path: str,
+) -> u8
+needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    http.Client,
+    ui.WindowHost,
+    ui.desktop.Host,
+} {
+    let cmd_ch: std.sync.Channel<bitblood_desktop.models.WorkerCommand> =
+        std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move cmd_ch)
+    let evt_ch: std.sync.Channel<bitblood_desktop.models.WorkerEvent> =
+        std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move evt_ch)
+
+    let cmd_tx = cmd_ch.sink()
+    defer std.sync.Sink.release(move cmd_tx)
+
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop_flag)
+
+    let state = bitblood_desktop.state.AppState.new(profile)
+
+    let exit_code = 0u8
+    scope {
+        let worker_task = fork {
+            let evt_tx = evt_ch.sink()
+            defer std.sync.Sink.release(move evt_tx)
+            let worker_stop = stop_flag.share()
+            cmd_ch.with_receiver { cmd_rx =>
+                bitblood_desktop.worker.run_worker_loop(profile.clone(), cmd_rx, evt_tx, move worker_stop)
+            }
+        }
+
+        let r = ui.app.Runner.open<ui.app.Main, bitblood_desktop.state.Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(100u64)
+
+        let checked_open = false
+        let open_failed = false
+        while r.next(
+            mut state,
+            bitblood_desktop.describe_shell,
+            draw_main_window,
+            handle_ui_msg,
+        ) {
+            if !checked_open {
+                checked_open = true
+                if r.open_error_count() > 0u64 || !r.is_open(ui.app.MAIN) {
+                    open_failed = true
+                    break
+                }
+            }
+
+            let events = evt_ch.with_receiver { evt_rx =>
+                bitblood_desktop.worker.drain_events(evt_rx)
+            }
+            if !events.is_empty() {
+                let _ = r.send(
+                    mut state,
+                    ui.app.MAIN,
+                    bitblood_desktop.state.Msg.WorkerBatch { events: events },
+                    handle_ui_msg,
+                )
+            }
+
+            let rounds: u64 = 0u64
+            while rounds < 16u64 {
+                let commands = bitblood_desktop.state.take_commands(mut state)
+                let effects = bitblood_desktop.state.take_effects(mut state)
+                let has_work = !commands.is_empty() || !effects.is_empty()
+                for cmd in move commands {
+                    let _ = cmd_tx.send(move cmd)
+                }
+                for effect in move effects {
+                    let follow = execute_side_effect_with_clipboard(move effect, config_path, { text =>
+                        let copied = false
+                        let opened = r.with_window(ui.app.MAIN, |mut sh| {
+                            copied = sh.clipboard_write(text)
+                        })
+                        opened && copied
+                    })
+                    if follow is .Some(follow_up) {
+                        let _ = r.send(
+                            mut state,
+                            ui.app.MAIN,
+                            follow_up,
+                            handle_ui_msg,
+                        )
+                    }
+                }
+                if !has_work {
+                    break
+                }
+                rounds += 1u64
+            }
+        }
+
+        std.sync.Shared.with(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }
+        let _ = cmd_tx.send(bitblood_desktop.models.WorkerCommand.Shutdown)
+        let _ = std.tasks.Task.join(move worker_task)
+
+        if open_failed {
+            std.sys.Stdio.eprintln(
+                "bitblood-desktop: failed to open the native window. A graphical Wayland or X11 session and a wgpu-native-enabled pkg/ui build are required on Linux (see pkg/ui/README.md). Run with --help for CLI options or use --url/--rpc-path for headless configuration.",
+            )
+            exit_code = 2u8
+        }
+    }
+    exit_code
+}

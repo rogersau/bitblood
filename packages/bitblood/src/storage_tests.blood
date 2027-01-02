@@ -127,7 +127,7 @@ test "storage multi-file write, verify, finalize, move, and delete with empty-di
             [
                 (["cd1", "track1.bin"], f0.clone()),
                 (["cd1", "track2.bin"], f1.clone()),
-                (["notes", "empty.txt"], f2.clone()),
+                (["notes", "empty.txt"], f2),
                 (["cd2", "deep", "track3.bin"], f3.clone()),
             ],
             16384,
@@ -741,5 +741,115 @@ test "zero-copy plaintext sendfile and vectored2 upload round-trip" {
         let got_v2 = receiver.read_exact(hdr2.len() + pay2.len(), 3000)?
         assert got_v2[0..hdr2.len()] == hdr2[0..hdr2.len()]
         assert got_v2[hdr2.len()..(hdr2.len() + pay2.len())] == pay2[0..pay2.len()]
+    }
+}
+
+test "storage rejects oversized and cross-piece reads/writes without corrupting verified pieces (C1/H1)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_c1_bounds_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+
+        let p0: Vec<u8> = Vec.filled(16384, 0x11u8)
+        let p1: Vec<u8> = Vec.filled(16384, 0x22u8)
+        let payload = std.bytes.Bytes.with_capacity(32768)
+        payload.push_bytes(p0)
+        payload.push_bytes(p1)
+        let full = payload.into_vec()
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("bounds.bin", full, 16384, .None)
+        let meta = bitblood_proto.metainfo.parse_torrent(raw_t)?
+
+        let cache = bitblood.storage.FdCache.new(4)
+        defer bitblood.storage.FdCache.close(move cache)
+
+        // Write verified piece 1 first.
+        bitblood.storage.write_block_cached(mut cache, meta, base, false, 1u32, 0u32, p1)?
+        assert bitblood.storage.verify_piece_cached(mut cache, meta, base, false, 1u32)
+
+        // Attempt oversized cross-piece write targeting piece 0 overflowing into piece 1!
+        let evil: Vec<u8> = Vec.filled(20000, 0xEEu8)
+        assert (try bitblood.storage.write_block_cached(mut cache, meta, base, false, 0u32, 0u32, evil)).is_err()
+        assert (try bitblood.storage.write_block(meta, base, false, 0u32, 8192u32, Vec.filled(16384, 0xEEu8))).is_err()
+        assert (try bitblood.storage.write_block_cached(mut cache, meta, base, false, 99u32, 0u32, p0)).is_err()
+
+        // Verified piece 1 on disk MUST remain completely untouched!
+        assert bitblood.storage.verify_piece_cached(mut cache, meta, base, false, 1u32)
+
+        // Cross-piece read_block_cached_into, read_block, and resolve_single_file_for_sendfile MUST fail!
+        let out_buf = std.bytes.Bytes.new()
+        assert (try bitblood.storage.read_block_cached_into(mut cache, meta, base, false, 0u32, 8192u32, 16384u32, mut out_buf)).is_err()
+        assert (try bitblood.storage.read_block(meta, base, false, 0u32, 8192u32, 16384u32)).is_err()
+        assert (try bitblood.storage.resolve_single_file_for_sendfile(mut cache, meta, base, false, 0u32, 8192u32, 16384u32)).is_err()
+        assert (try bitblood.storage.read_block_cached_into(mut cache, meta, base, false, 0u32, 0xFFFFF000u32, 65536u32, mut out_buf)).is_err()
+    }
+}
+
+test "FdCache isolates single-file vs multi-file torrents sharing meta.name (H3)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_h3_fdcache_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+
+        let single_data: Vec<u8> = Vec.filled(16384, 0xAAu8)
+        let multi_data: Vec<u8> = Vec.filled(16384, 0xBBu8)
+
+        let raw_single = bitblood_proto.metainfo.build_single_file_torrent("shared", single_data, 16384, .None)
+        let meta_single = bitblood_proto.metainfo.parse_torrent(raw_single)?
+
+        let raw_multi = build_multi_file_torrent(
+            "shared",
+            [(["a.bin"], multi_data.clone())],
+            16384,
+        )
+        let meta_multi = bitblood_proto.metainfo.parse_torrent(raw_multi)?
+
+        let cache = bitblood.storage.FdCache.new(8)
+        defer bitblood.storage.FdCache.close(move cache)
+
+        // With use_part_suffix = true: single-file is `<base>/shared.part` and multi-file is `<base>/shared/a.bin.part`,
+        // sharing the EXACT same (base_dir, file_index=0, use_part_suffix=true, meta.name="shared")!
+        bitblood.storage.write_block_cached(mut cache, meta_single, base, true, 0u32, 0u32, single_data)?
+        bitblood.storage.write_block_cached(mut cache, meta_multi, base, true, 0u32, 0u32, multi_data)?
+
+        let rd_single = std.bytes.Bytes.new()
+        let rd_multi = std.bytes.Bytes.new()
+        bitblood.storage.read_block_cached_into(mut cache, meta_single, base, true, 0u32, 0u32, 16384u32, mut rd_single)?
+        bitblood.storage.read_block_cached_into(mut cache, meta_multi, base, true, 0u32, 0u32, 16384u32, mut rd_multi)?
+
+        assert rd_single.view_of() == single_data.view_of()
+        assert rd_multi.view_of() == multi_data.view_of()
+    }
+}
+
+test "cleanup_empty_parent_dirs refuses ancestor symlink escape (H2)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_h2_cleanup_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let outside = tmp.join("outside")?
+        let victim = std.path.join(outside, "victim_dir")
+        let root_real = tmp.join("root_real")?
+        let root_link = tmp.join("root_link")?
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.Fs.make_dir_all(root_real)?
+
+        // 1. Symlinked root_dir MUST fail closed and refuse cleanup!
+        std.sys.Fs.symlink(outside, root_link)?
+        let r1 = try bitblood.storage.cleanup_empty_parent_dirs(root_link, std.path.join(root_link, "victim_dir"))
+        assert r1.is_err()
+        assert std.sys.Fs.exists(victim)?
+
+        // 2. Symlinked intermediate directory inside real root_dir pointing outside MUST NOT delete outside target!
+        let escape_link = std.path.join(root_real, "escape")
+        std.sys.Fs.symlink(outside, escape_link)?
+        let _ = try bitblood.storage.cleanup_empty_parent_dirs(root_real, std.path.join(escape_link, "victim_dir"))
+        assert std.sys.Fs.exists(victim)?
+
+        // 3. Legitimate empty child directory strictly inside real root_dir IS pruned, while root_real stays!
+        let legit_child = std.path.join(root_real, "legit_empty")
+        std.sys.Fs.make_dir_all(legit_child)?
+        bitblood.storage.cleanup_empty_parent_dirs(root_real, legit_child)?
+        assert !std.sys.Fs.exists(legit_child)?
+        assert std.sys.Fs.exists(root_real)?
     }
 }

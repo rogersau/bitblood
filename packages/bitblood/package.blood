@@ -1,12 +1,15 @@
 Package {
     name: "bitblood"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "bitblood.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "bitblood_proto" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
     ]
 }

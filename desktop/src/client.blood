@@ -1,0 +1,1474 @@
+namespace bitblood_desktop.client
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum Error {
+    Http { pub status: u16, pub message: str },
+    Network { pub message: str },
+    Protocol { pub message: str },
+}
+
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        Error.Http { status, message } => {
+            if status > 0u16 {
+                if message.is_empty() {
+                    "HTTP ${status}"
+                } else {
+                    "HTTP ${status}: ${message}"
+                }
+            } else {
+                message.clone()
+            }
+        }
+        Error.Network { message } => message.clone(),
+        Error.Protocol { message } => "protocol error: ${message}",
+    }
+}
+
+@derive(Eq, Show)
+pub enum PollResult {
+    Snapshot { pub snap: bitblood_desktop.models.DaemonSnapshot },
+    NotModified { pub used_sse: bool },
+}
+
+@derive(Eq, Show)
+pub struct DaemonClient {
+    pub profile: bitblood_desktop.models.ConnectionProfile,
+    pub session_id: str = "",
+    pub last_events_etag: str = "",
+}
+
+pub fn DaemonClient.new(profile: bitblood_desktop.models.ConnectionProfile) -> DaemonClient {
+    DaemonClient {
+        profile: profile.clone(),
+        session_id: "",
+        last_events_etag: "",
+    }
+}
+
+pub fn DaemonClient.reconfigure(mut c: DaemonClient, profile: bitblood_desktop.models.ConnectionProfile) {
+    c.profile = profile.clone()
+    c.session_id = ""
+    c.last_events_etag = ""
+}
+
+// ============================================================================
+// URL Helpers
+// ============================================================================
+
+pub fn DaemonClient.api_base_url(c: DaemonClient) -> str {
+    "${bitblood_desktop.models.normalize_daemon_url(c.profile.url)}${bitblood_desktop.models.normalize_base_url(c.profile.rpc_path)}"
+}
+
+pub fn DaemonClient.rpc_url(c: DaemonClient) -> str {
+    "${c.api_base_url()}rpc"
+}
+
+pub fn DaemonClient.events_url(c: DaemonClient) -> str {
+    "${c.api_base_url()}events"
+}
+
+// ============================================================================
+// Pure Parsing / Encoding Helpers
+// ============================================================================
+
+priv fn bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn json_u64_array(ids: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 8 + 2)
+    out.push_byte('[')
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(ids[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 16 + 2)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(items[i]))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        x.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn j_str_any(v: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if j_str(v, k1) is .Some(s) { return .Some(s) }
+    if k2 != k1 {
+        if j_str(v, k2) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) {
+        x.as_bool()
+    } else {
+        .None
+    }
+}
+
+priv fn j_bool_any(v: std.json.Value, k1: str, k2: str) -> Option<bool> {
+    if j_bool(v, k1) is .Some(b) { return .Some(b) }
+    if k2 != k1 {
+        if j_bool(v, k2) is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return .Some(n) }
+        if x.as_i64() is .Some(i) {
+            if i >= 0i64 { return .Some(i.to_u64()) }
+        }
+        if x.as_f64() is .Some(f) {
+            if f >= 0.0 { return .Some(f.to_u64()) }
+        }
+    }
+    .None
+}
+
+priv fn j_u64_any(v: std.json.Value, k1: str, k2: str) -> Option<u64> {
+    if j_u64(v, k1) is .Some(n) { return .Some(n) }
+    if k2 != k1 {
+        if j_u64(v, k2) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn j_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return .Some(n) }
+        if x.as_u64() is .Some(u) {
+            if u <= 0x7fff_ffff_ffff_ffffu64 { return .Some(u.to_i64()) }
+        }
+        if x.as_f64() is .Some(f) { return .Some(f.to_i64()) }
+    }
+    .None
+}
+
+priv fn j_i64_any(v: std.json.Value, k1: str, k2: str) -> Option<i64> {
+    if j_i64(v, k1) is .Some(n) { return .Some(n) }
+    if k2 != k1 {
+        if j_i64(v, k2) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn j_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return .Some(f) }
+        if x.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+        if x.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    }
+    .None
+}
+
+priv fn j_f64_any(v: std.json.Value, k1: str, k2: str) -> Option<f64> {
+    if j_f64(v, k1) is .Some(f) { return .Some(f) }
+    if k2 != k1 {
+        if j_f64(v, k2) is .Some(f) { return .Some(f) }
+    }
+    .None
+}
+
+priv fn j_boolish(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return .Some(b) }
+        if x.as_u64() is .Some(n) { return .Some(n != 0) }
+        if x.as_i64() is .Some(n) { return .Some(n != 0) }
+    }
+    .None
+}
+
+priv fn j_u16(v: std.json.Value, key: str, fallback: u16) -> u16 {
+    if j_u64(v, key) is .Some(n) {
+        if n <= 65535 { n.to_u16() } else { 65535u16 }
+    } else {
+        fallback
+    }
+}
+
+priv fn j_u16_any(v: std.json.Value, k1: str, k2: str, fallback: u16) -> u16 {
+    if j_u64(v, k1) is .Some(n) {
+        if n <= 65535 { n.to_u16() } else { 65535u16 }
+    } else if k2 != k1 {
+        j_u16_any(v, k2, k2, fallback)
+    } else {
+        fallback
+    }
+}
+
+priv fn j_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
+    if j_str(v, key) is .Some(s) {
+        if !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+priv fn parse_string_array(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(elem) {
+                    if elem.as_str() is .Some(s) {
+                        out.push(s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_session_settings(v: std.json.Value) -> bitblood_desktop.models.SessionSettings {
+    let s = bitblood_desktop.models.SessionSettings {}
+    if !v.is_object() {
+        return s
+    }
+
+    s.download_dir = j_str_any(v, "download-dir", "download_dir") ?? s.download_dir
+    s.incomplete_dir = j_str_any(v, "incomplete-dir", "incomplete_dir") ?? s.incomplete_dir
+    s.incomplete_dir_enabled = j_bool_any(v, "incomplete-dir-enabled", "incomplete_dir_enabled") ?? s.incomplete_dir_enabled
+    s.rename_partial_files = j_bool_any(v, "rename-partial-files", "rename_partial_files") ?? s.rename_partial_files
+    s.start_added_torrents = j_bool_any(v, "start-added-torrents", "start_added_torrents") ?? s.start_added_torrents
+    s.speed_limit_down_enabled = j_bool_any(v, "speed-limit-down-enabled", "speed_limit_down_enabled") ?? s.speed_limit_down_enabled
+    s.speed_limit_down = j_u64_any(v, "speed-limit-down", "speed_limit_down") ?? s.speed_limit_down
+    s.speed_limit_up_enabled = j_bool_any(v, "speed-limit-up-enabled", "speed_limit_up_enabled") ?? s.speed_limit_up_enabled
+    s.speed_limit_up = j_u64_any(v, "speed-limit-up", "speed_limit_up") ?? s.speed_limit_up
+    s.alt_speed_enabled = j_bool_any(v, "alt-speed-enabled", "alt_speed_enabled") ?? s.alt_speed_enabled
+    s.alt_speed_down = j_u64_any(v, "alt-speed-down", "alt_speed_down") ?? s.alt_speed_down
+    s.alt_speed_up = j_u64_any(v, "alt-speed-up", "alt_speed_up") ?? s.alt_speed_up
+    s.alt_speed_time_enabled = j_bool_any(v, "alt-speed-time-enabled", "alt_speed_time_enabled") ?? s.alt_speed_time_enabled
+    s.alt_speed_time_begin = j_u64_any(v, "alt-speed-time-begin", "alt_speed_time_begin") ?? s.alt_speed_time_begin
+    s.alt_speed_time_end = j_u64_any(v, "alt-speed-time-end", "alt_speed_time_end") ?? s.alt_speed_time_end
+    s.alt_speed_time_day = j_u64_any(v, "alt-speed-time-day", "alt_speed_time_day") ?? s.alt_speed_time_day
+    s.download_queue_enabled = j_bool_any(v, "download-queue-enabled", "download_queue_enabled") ?? s.download_queue_enabled
+    s.download_queue_size = j_u64_any(v, "download-queue-size", "download_queue_size") ?? s.download_queue_size
+    s.seed_ratio_limited = j_bool_any(v, "seedRatioLimited", "seed_ratio_limited") ?? s.seed_ratio_limited
+    s.seed_ratio_limit = j_f64_any(v, "seedRatioLimit", "seed_ratio_limit") ?? s.seed_ratio_limit
+    s.idle_seeding_limit_enabled = j_bool_any(v, "idle-seeding-limit-enabled", "idle_seeding_limit_enabled") ?? s.idle_seeding_limit_enabled
+    s.idle_seeding_limit = j_u64_any(v, "idle-seeding-limit", "idle_seeding_limit") ?? s.idle_seeding_limit
+    s.peer_port = j_u16_any(v, "peer-port", "peer_port", s.peer_port)
+    s.peer_limit_global = j_u64_any(v, "peer-limit-global", "peer_limit_global") ?? s.peer_limit_global
+    s.peer_limit_per_torrent = j_u64_any(v, "peer-limit-per-torrent", "peer_limit_per_torrent") ?? s.peer_limit_per_torrent
+    s.encryption = j_str_any(v, "encryption", "encryption") ?? s.encryption
+    s.dht_enabled = j_bool_any(v, "dht-enabled", "dht_enabled") ?? s.dht_enabled
+    s.pex_enabled = j_bool_any(v, "pex-enabled", "pex_enabled") ?? s.pex_enabled
+    s.lpd_enabled = j_bool_any(v, "lpd-enabled", "lpd_enabled") ?? s.lpd_enabled
+    s.port_forwarding_enabled = j_bool_any(v, "port-forwarding-enabled", "port_forwarding_enabled") ?? s.port_forwarding_enabled
+    s.bind_interface = j_str_any(v, "bind-interface", "bind_interface") ?? s.bind_interface
+    s.socks5_enabled = j_bool_any(v, "socks5-enabled", "socks5_enabled") ?? s.socks5_enabled
+    s.socks5_host = j_str_any(v, "socks5-host", "socks5_host") ?? s.socks5_host
+    s.socks5_port = j_u16_any(v, "socks5-port", "socks5_port", s.socks5_port)
+    s.socks5_username = j_str_any(v, "socks5-username", "socks5_username") ?? s.socks5_username
+    s.socks5_password = j_str_any(v, "socks5-password", "socks5_password") ?? s.socks5_password
+    s.blocklist_enabled = j_bool_any(v, "blocklist-enabled", "blocklist_enabled") ?? s.blocklist_enabled
+    s.blocklist_url = j_str_any(v, "blocklist-url", "blocklist_url") ?? s.blocklist_url
+    s.streaming_enabled = j_bool_any(v, "streaming-enabled", "streaming_enabled") ?? s.streaming_enabled
+    s.qbit_api_enabled = j_bool_any(v, "qbit-api-enabled", "qbit_api_enabled") ?? s.qbit_api_enabled
+    s.script_torrent_done_enabled = j_bool_any(v, "script-torrent-done-enabled", "script_torrent_done_enabled") ?? s.script_torrent_done_enabled
+    s.script_torrent_done_filename = j_str_any(v, "script-torrent-done-filename", "script_torrent_done_filename") ?? s.script_torrent_done_filename
+    s.webhook_url = j_str_any(v, "webhook-url", "webhook_url") ?? s.webhook_url
+    s
+}
+
+pub fn encode_session_settings_json(s: bitblood_desktop.models.SessionSettings) -> str {
+    let out = std.bytes.Bytes.with_capacity(1792)
+    out.push_str("{")
+    out.push_str("\"download-dir\":${std.json.encode(s.download_dir)},")
+    if !s.incomplete_dir.is_empty() {
+        out.push_str("\"incomplete-dir\":${std.json.encode(s.incomplete_dir)},")
+    }
+    out.push_str("\"incomplete-dir-enabled\":${bool_json(s.incomplete_dir_enabled)},")
+    out.push_str("\"rename-partial-files\":${bool_json(s.rename_partial_files)},")
+    out.push_str("\"start-added-torrents\":${bool_json(s.start_added_torrents)},")
+    out.push_str("\"speed-limit-down-enabled\":${bool_json(s.speed_limit_down_enabled)},")
+    out.push_str("\"speed-limit-down\":${s.speed_limit_down},")
+    out.push_str("\"speed-limit-up-enabled\":${bool_json(s.speed_limit_up_enabled)},")
+    out.push_str("\"speed-limit-up\":${s.speed_limit_up},")
+    out.push_str("\"alt-speed-enabled\":${bool_json(s.alt_speed_enabled)},")
+    out.push_str("\"alt-speed-down\":${s.alt_speed_down},")
+    out.push_str("\"alt-speed-up\":${s.alt_speed_up},")
+    out.push_str("\"alt-speed-time-enabled\":${bool_json(s.alt_speed_time_enabled)},")
+    out.push_str("\"alt-speed-time-begin\":${s.alt_speed_time_begin},")
+    out.push_str("\"alt-speed-time-end\":${s.alt_speed_time_end},")
+    out.push_str("\"alt-speed-time-day\":${s.alt_speed_time_day},")
+    out.push_str("\"download-queue-enabled\":${bool_json(s.download_queue_enabled)},")
+    out.push_str("\"download-queue-size\":${s.download_queue_size},")
+    out.push_str("\"seedRatioLimited\":${bool_json(s.seed_ratio_limited)},")
+    out.push_str("\"seedRatioLimit\":${std.json.encode(s.seed_ratio_limit)},")
+    out.push_str("\"idle-seeding-limit-enabled\":${bool_json(s.idle_seeding_limit_enabled)},")
+    out.push_str("\"idle-seeding-limit\":${s.idle_seeding_limit},")
+    out.push_str("\"peer-port\":${s.peer_port},")
+    out.push_str("\"peer-limit-global\":${s.peer_limit_global},")
+    out.push_str("\"peer-limit-per-torrent\":${s.peer_limit_per_torrent},")
+    out.push_str("\"encryption\":${std.json.encode(s.encryption)},")
+    out.push_str("\"dht-enabled\":${bool_json(s.dht_enabled)},")
+    out.push_str("\"pex-enabled\":${bool_json(s.pex_enabled)},")
+    out.push_str("\"lpd-enabled\":${bool_json(s.lpd_enabled)},")
+    out.push_str("\"port-forwarding-enabled\":${bool_json(s.port_forwarding_enabled)},")
+    out.push_str("\"bind-interface\":${std.json.encode(s.bind_interface)},")
+    out.push_str("\"socks5-enabled\":${bool_json(s.socks5_enabled)},")
+    out.push_str("\"socks5-host\":${std.json.encode(s.socks5_host)},")
+    out.push_str("\"socks5-port\":${s.socks5_port},")
+    out.push_str("\"socks5-username\":${std.json.encode(s.socks5_username)},")
+    out.push_str("\"socks5-password\":${std.json.encode(s.socks5_password)},")
+    out.push_str("\"blocklist-enabled\":${bool_json(s.blocklist_enabled)},")
+    out.push_str("\"blocklist-url\":${std.json.encode(s.blocklist_url)},")
+    out.push_str("\"streaming-enabled\":${bool_json(s.streaming_enabled)},")
+    out.push_str("\"qbit-api-enabled\":${bool_json(s.qbit_api_enabled)},")
+    out.push_str("\"script-torrent-done-enabled\":${bool_json(s.script_torrent_done_enabled)},")
+    out.push_str("\"script-torrent-done-filename\":${std.json.encode(s.script_torrent_done_filename)},")
+    out.push_str("\"webhook-url\":${std.json.encode(s.webhook_url)}")
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_torrent_summary(v: std.json.Value) -> bitblood_desktop.models.TorrentSummary {
+    let s = bitblood_desktop.models.TorrentSummary {}
+    if !v.is_object() {
+        return s
+    }
+
+    s.id = j_u64_any(v, "id", "id") ?? s.id
+    s.hash_string = j_str_any(v, "hashString", "hash_string") ?? s.hash_string
+    s.name = j_str_any(v, "name", "name") ?? s.name
+    let status_u = j_u64_any(v, "status", "status") ?? 0
+    s.status = if status_u > 255 { 255u8 } else { status_u.to_u8() }
+    s.total_size = j_u64_any(v, "totalSize", "total_size") ?? s.total_size
+    s.left_until_done = j_u64_any(v, "leftUntilDone", "left_until_done") ?? s.left_until_done
+    s.percent_done = j_f64_any(v, "percentDone", "percent_done") ?? s.percent_done
+    s.metadata_percent_complete = j_f64_any(v, "metadataPercentComplete", "metadata_percent_complete") ?? s.metadata_percent_complete
+    s.rate_download = j_u64_any(v, "rateDownload", "rate_download") ?? s.rate_download
+    s.rate_upload = j_u64_any(v, "rateUpload", "rate_upload") ?? s.rate_upload
+    s.eta = j_i64_any(v, "eta", "eta") ?? s.eta
+    s.uploaded_ever = j_u64_any(v, "uploadedEver", "uploaded_ever") ?? s.uploaded_ever
+    s.downloaded_ever = j_u64_any(v, "downloadedEver", "downloaded_ever") ?? s.downloaded_ever
+    s.upload_ratio = j_f64_any(v, "uploadRatio", "upload_ratio") ?? s.upload_ratio
+    s.added_date = j_u64_any(v, "addedDate", "added_date") ?? s.added_date
+    s.done_date = j_u64_any(v, "doneDate", "done_date") ?? s.done_date
+    s.peers_connected = j_u64_any(v, "peersConnected", "peers_connected") ?? s.peers_connected
+    s.queue_position = j_u64_any(v, "queuePosition", "queue_position") ?? s.queue_position
+    s.download_dir = j_str_any(v, "downloadDir", "download_dir") ?? s.download_dir
+    s.labels = parse_string_array(v, "labels")
+    s.error = j_u64_any(v, "error", "error") ?? s.error
+    s.error_string = j_str_any(v, "errorString", "error_string") ?? s.error_string
+    s.is_finished = j_bool_any(v, "isFinished", "is_finished") ?? s.is_finished
+    s.is_private = j_bool_any(v, "isPrivate", "is_private") ?? s.is_private
+    s.sequential_download = j_boolish(v, "sequentialDownload")
+        ?? (j_boolish(v, "sequential-download")
+        ?? (j_boolish(v, "sequential_download") ?? s.sequential_download))
+    s
+}
+
+priv fn parse_tracker_entry(v: std.json.Value, fallback_index: u64) -> bitblood_desktop.models.TorrentTrackerInfo {
+    let t = bitblood_desktop.models.TorrentTrackerInfo {}
+    t.id = j_u64_any(v, "id", "id") ?? fallback_index
+    t.tier = j_u64_any(v, "tier", "tier") ?? t.tier
+    t.announce = j_str_any(v, "announce", "announce") ?? t.announce
+    t.has_announced = j_bool_any(v, "hasAnnounced", "has_announced") ?? t.has_announced
+    t.last_announce_succeeded = j_bool_any(v, "lastAnnounceSucceeded", "last_announce_succeeded") ?? t.last_announce_succeeded
+    t.last_announce_result = j_str_any(v, "lastAnnounceResult", "last_announce_result") ?? t.last_announce_result
+    t.last_announce_peer_count = j_u64_any(v, "lastAnnouncePeerCount", "last_announce_peer_count") ?? t.last_announce_peer_count
+    t.seeder_count = j_i64_any(v, "seederCount", "seeder_count") ?? t.seeder_count
+    t.leecher_count = j_i64_any(v, "leecherCount", "leecher_count") ?? t.leecher_count
+    t
+}
+
+priv fn parse_peer_entry(v: std.json.Value) -> bitblood_desktop.models.TorrentPeerInfo {
+    let p = bitblood_desktop.models.TorrentPeerInfo {}
+    p.address = j_str_any(v, "address", "address") ?? p.address
+    p.port = j_u16(v, "port", p.port)
+    p.client_name = j_str_any(v, "clientName", "client_name") ?? p.client_name
+    p.flag_str = j_str_any(v, "flagStr", "flag_str") ?? p.flag_str
+    p.is_incoming = j_bool_any(v, "isIncoming", "is_incoming") ?? p.is_incoming
+    p.progress = j_f64_any(v, "progress", "progress") ?? p.progress
+    p.rate_to_client = j_u64_any(v, "rateToClient", "rate_to_client") ?? p.rate_to_client
+    p.rate_to_peer = j_u64_any(v, "rateToPeer", "rate_to_peer") ?? p.rate_to_peer
+    p
+}
+
+pub fn parse_torrent_detail(v: std.json.Value) -> bitblood_desktop.models.TorrentDetail {
+    let d = bitblood_desktop.models.TorrentDetail {
+        summary: parse_torrent_summary(v),
+    }
+    if !v.is_object() {
+        return d
+    }
+
+    d.magnet_link = j_str_any(v, "magnetLink", "magnet_link") ?? d.magnet_link
+    d.piece_count = j_u64_any(v, "pieceCount", "piece_count") ?? d.piece_count
+    d.piece_size = j_u64_any(v, "pieceSize", "piece_size") ?? d.piece_size
+    d.download_limited = j_bool_any(v, "downloadLimited", "download_limited") ?? d.download_limited
+    d.download_limit = j_u64_any(v, "downloadLimit", "download_limit") ?? d.download_limit
+    d.upload_limited = j_bool_any(v, "uploadLimited", "upload_limited") ?? d.upload_limited
+    d.upload_limit = j_u64_any(v, "uploadLimit", "upload_limit") ?? d.upload_limit
+    d.seed_ratio_mode = j_u64_any(v, "seedRatioMode", "seed_ratio_mode") ?? d.seed_ratio_mode
+    d.seed_ratio_limit = j_f64_any(v, "seedRatioLimit", "seed_ratio_limit") ?? d.seed_ratio_limit
+    d.seed_idle_mode = j_u64_any(v, "seedIdleMode", "seed_idle_mode") ?? d.seed_idle_mode
+    d.seed_idle_limit = j_u64_any(v, "seedIdleLimit", "seed_idle_limit") ?? d.seed_idle_limit
+    d.honors_session_limits = j_bool_any(v, "honorsSessionLimits", "honors_session_limits") ?? d.honors_session_limits
+
+    let stats_opt: Option<std.json.Value> = if v.get_view("fileStats") is .Some(sv) {
+        if sv.is_array() { .Some(sv.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+    let wanted_opt: Option<std.json.Value> = if v.get_view("wanted") is .Some(wv) {
+        if wv.is_array() { .Some(wv.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+    let prios_opt: Option<std.json.Value> = if v.get_view("priorities") is .Some(pv) {
+        if pv.is_array() { .Some(pv.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+
+    if v.get_view("files") is .Some(files_v) {
+        if files_v.is_array() {
+            for i in 0..files_v.len() {
+                if files_v.at_view(i) is .Some(fv) {
+                    let fv_owned = fv.to_owned()
+                    let file_name = j_str_any(fv_owned, "name", "name") ?? ""
+                    let file_length = j_u64_any(fv_owned, "length", "length") ?? 0
+                    let bytes_completed = j_u64_any(fv_owned, "bytesCompleted", "bytes_completed") ?? 0
+                    let wanted = true
+                    let priority = 0i64
+
+                    if stats_opt is .Some(stats_arr) {
+                        if i < stats_arr.len() {
+                            if stats_arr.at_view(i) is .Some(sv) {
+                                let si = sv.to_owned()
+                                if j_u64_any(si, "bytesCompleted", "bytes_completed") is .Some(b) {
+                                    bytes_completed = b
+                                }
+                                if j_bool_any(si, "wanted", "wanted") is .Some(w) {
+                                    wanted = w
+                                }
+                                if j_i64_any(si, "priority", "priority") is .Some(p) {
+                                    priority = p
+                                }
+                            }
+                        }
+                    }
+                    if wanted_opt is .Some(wanted_arr) {
+                        if i < wanted_arr.len() {
+                            if wanted_arr.at_view(i) is .Some(elem) {
+                                if elem.as_bool() is .Some(b) {
+                                    wanted = b
+                                } else if elem.as_u64() is .Some(n) {
+                                    wanted = n != 0
+                                } else if elem.as_i64() is .Some(n) {
+                                    wanted = n != 0
+                                }
+                            }
+                        }
+                    }
+                    if prios_opt is .Some(prios_arr) {
+                        if i < prios_arr.len() {
+                            if prios_arr.at_view(i) is .Some(elem) {
+                                if elem.as_i64() is .Some(n) {
+                                    priority = n
+                                } else if elem.as_u64() is .Some(u) {
+                                    priority = u.to_i64()
+                                }
+                            }
+                        }
+                    }
+                    d.files.push(bitblood_desktop.models.TorrentFileInfo {
+                        index: i,
+                        name: file_name,
+                        length: file_length,
+                        bytes_completed: bytes_completed,
+                        wanted: wanted,
+                        priority: priority,
+                    })
+                }
+            }
+        }
+    }
+
+    let used_tracker_stats = false
+    if v.get_view("trackerStats") is .Some(ts_v) {
+        if ts_v.is_array() && ts_v.len() > 0 {
+            used_tracker_stats = true
+            for i in 0..ts_v.len() {
+                if ts_v.at_view(i) is .Some(tv) {
+                    d.trackers.push(parse_tracker_entry(tv.to_owned(), i))
+                }
+            }
+        }
+    }
+    if !used_tracker_stats {
+        if v.get_view("trackers") is .Some(tr_v) {
+            if tr_v.is_array() {
+                for i in 0..tr_v.len() {
+                    if tr_v.at_view(i) is .Some(tv) {
+                        d.trackers.push(parse_tracker_entry(tv.to_owned(), i))
+                    }
+                }
+            }
+        }
+    }
+
+    if v.get_view("peers") is .Some(peers_v) {
+        if peers_v.is_array() {
+            for i in 0..peers_v.len() {
+                if peers_v.at_view(i) is .Some(pv) {
+                    d.peers.push(parse_peer_entry(pv.to_owned()))
+                }
+            }
+        }
+    }
+    d
+}
+
+pub fn parse_partial_session_update(v: std.json.Value) -> bitblood_desktop.models.PartialSessionUpdate {
+    let u = bitblood_desktop.models.PartialSessionUpdate {}
+    if !v.is_object() {
+        return u
+    }
+    u.alt_speed_enabled = j_bool_any(v, "alt-speed-enabled", "alt_speed_enabled")
+    u.alt_speed_down = j_u64_any(v, "alt-speed-down", "alt_speed_down")
+    u.alt_speed_up = j_u64_any(v, "alt-speed-up", "alt_speed_up")
+    u.speed_limit_down = j_u64_any(v, "speed-limit-down", "speed_limit_down")
+    u.speed_limit_down_enabled = j_bool_any(v, "speed-limit-down-enabled", "speed_limit_down_enabled")
+    u.speed_limit_up = j_u64_any(v, "speed-limit-up", "speed_limit_up")
+    u.speed_limit_up_enabled = j_bool_any(v, "speed-limit-up-enabled", "speed_limit_up_enabled")
+    u.download_dir = j_str_any(v, "download-dir", "download_dir")
+    u
+}
+
+pub fn parse_sse_snapshot_text(body: str) -> Option<bitblood_desktop.models.DaemonSnapshot> {
+    let data = std.bytes.Bytes.with_capacity(256)
+    let count: u64 = 0
+    for line in body.lines() {
+        if line.starts_with("data:") {
+            let rest = std.text.strip_prefix(line, "data:") ?? ""
+            let trimmed_start = std.text.trim_start(rest)
+            let trimmed = std.text.trim_end(trimmed_start)
+            if count > 0 {
+                data.push_byte('\n')
+            }
+            data.push_str(trimmed)
+            count += 1
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+
+    let json_text = data.to_str() ?? ""
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = root_opt else {
+        return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+
+    let snap = bitblood_desktop.models.DaemonSnapshot { used_sse: true }
+
+    if root.get_view("stats") is .Some(stats_v) {
+        if stats_v.is_object() {
+            let sv = stats_v.to_owned()
+            let st = bitblood_desktop.models.SessionStats {}
+            st.download_speed = j_u64_any(sv, "downloadSpeed", "download_speed") ?? st.download_speed
+            st.upload_speed = j_u64_any(sv, "uploadSpeed", "upload_speed") ?? st.upload_speed
+            st.active_torrent_count = j_u64_any(sv, "activeTorrentCount", "active_torrent_count") ?? st.active_torrent_count
+            st.paused_torrent_count = j_u64_any(sv, "pausedTorrentCount", "paused_torrent_count") ?? st.paused_torrent_count
+            st.torrent_count = j_u64_any(sv, "torrentCount", "torrent_count") ?? st.torrent_count
+            snap.stats = st
+        }
+    }
+
+    if root.get_view("session") is .Some(sess_v) {
+        if sess_v.is_object() {
+            snap.session_update = .Some(parse_partial_session_update(sess_v.to_owned()))
+        }
+    }
+
+    if root.get_view("torrents") is .Some(torrents_v) {
+        if torrents_v.is_array() {
+            for i in 0..torrents_v.len() {
+                if torrents_v.at_view(i) is .Some(tv) {
+                    snap.torrents.push(parse_torrent_summary(tv.to_owned()))
+                }
+            }
+        }
+    }
+    .Some(snap)
+}
+
+pub fn url_encode_query_component(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 16)
+    for b in bs {
+        let is_alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let is_digit = b >= '0' && b <= '9'
+        let is_safe = is_alpha || is_digit || b == '-' || b == '_' || b == '.' || b == '~'
+        if is_safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Upper)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// HTTP Transport
+// ============================================================================
+
+priv const TIMEOUT_DEFAULT_MS: u64 = 15000u64
+priv const TIMEOUT_SEARCH_RSS_MS: u64 = 60000u64
+priv const TIMEOUT_CREATE_MS: u64 = 300000u64
+
+priv fn client_timeout(total_ms: u64) -> http.ClientTimeout {
+    let connect_ms = if total_ms < 5000u64 { total_ms } else { 5000u64 }
+    http.ClientTimeout {
+        connect_ms: connect_ms,
+        headers_ms: total_ms,
+        total_ms: total_ms,
+        idle_ms: total_ms,
+    }
+}
+
+priv fn auth_headers(c: DaemonClient) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !c.profile.api_key.is_empty() {
+        out.push(("X-Api-Key", c.profile.api_key.clone()))
+    } else if !c.profile.username.is_empty() || !c.profile.password.is_empty() {
+        let joined = "${c.profile.username}:${c.profile.password}"
+        let encoded = std.enc.base64_str(std.bytes.of_str(joined), std.enc.Base64.Standard)
+        out.push(("Authorization", "Basic ${encoded}"))
+    }
+    if !c.session_id.is_empty() {
+        out.push(("X-Transmission-Session-Id", c.session_id.clone()))
+    }
+    out
+}
+
+priv fn send_http_request(
+    c: DaemonClient,
+    method: http.Method,
+    url: str,
+    body_json: Option<str>,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let headers = auth_headers(c)
+    for i in 0..extra_headers.len() {
+        headers.push((extra_headers[i].0.clone(), extra_headers[i].1.clone()))
+    }
+    if body_json is .Some(_) {
+        headers.push(("Content-Type", "application/json"))
+    }
+
+    let req = http.ClientRequest.new(method, url)
+    for i in 0..headers.len() {
+        req = try {
+            req.with_header(headers[i].0, headers[i].1)?
+        } catch {
+            _ => fail Error.Protocol {
+                message: "invalid HTTP request header '${headers[i].0}'",
+            },
+        }
+    }
+    req = req.with_timeout(client_timeout(timeout_ms))
+    if body_json is .Some(b) {
+        req = req.with_json_body(b)
+    }
+    try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail Error.Network { message: err.describe() },
+    }
+}
+
+priv fn execute_with_csrf(
+    mut c: DaemonClient,
+    method: http.Method,
+    url: str,
+    body_json: Option<str>,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let first = send_http_request(c, method, url, body_json, extra_headers, timeout_ms)?
+    if first.status != 409u16 {
+        return first
+    }
+    let sid = first.header("X-Transmission-Session-Id") ?? ""
+    if sid.is_empty() || sid == c.session_id {
+        return first
+    }
+    c.session_id = sid
+    send_http_request(c, method, url, body_json, extra_headers, timeout_ms)?
+}
+
+priv fn truncate_text(raw: str, max: u64) -> str {
+    if raw.len() <= max {
+        return raw.clone()
+    }
+    raw[0..raw.floor_char_boundary(max)].clone()
+}
+
+priv fn error_detail_from_body(body: str) -> str {
+    let trimmed = std.text.trim(body)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if root_opt is .Some(root) {
+        if j_str(root, "error") is .Some(e) {
+            if !e.is_empty() { return e }
+        }
+        if j_str(root, "result") is .Some(e) {
+            if !e.is_empty() { return e }
+        }
+        if j_str(root, "message") is .Some(e) {
+            if !e.is_empty() { return e }
+        }
+    }
+    truncate_text(trimmed, 200)
+}
+
+// ============================================================================
+// Core RPC & REST
+// ============================================================================
+
+pub fn DaemonClient.rpc(
+    mut c: DaemonClient,
+    method: str,
+    args_json: str,
+) -> std.json.Value needs { http.Client } fails { Error } {
+    let trimmed_args = std.text.trim(args_json)
+    let args_body = if trimmed_args.is_empty() { "{}" } else { trimmed_args }
+    let body = "{\"method\":${std.json.encode(method)},\"arguments\":${args_body}}"
+    let url = c.rpc_url()
+    let resp = execute_with_csrf(mut c, .Post, url, .Some(body), [], TIMEOUT_DEFAULT_MS)?
+    let status = resp.status
+    let text = resp.text() catch {
+        err => fail Error.Network { message: err.describe() },
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail Error.Http {
+            status: status,
+            message: error_detail_from_body(text),
+        }
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(text)?)
+    } catch {
+        err => fail Error.Protocol { message: "invalid RPC JSON response: ${err}" },
+    }
+    let .Some(root) = root_opt else {
+        fail Error.Protocol { message: "empty RPC response" }
+    }
+    if !root.is_object() {
+        fail Error.Protocol { message: "RPC response is not a JSON object" }
+    }
+    let result = j_str(root, "result") ?? ""
+    if result != "success" {
+        let detail = if result.is_empty() { error_detail_from_body(text) } else { result }
+        fail Error.Protocol { message: "RPC ${method} failed: ${detail}" }
+    }
+    if root.get_view("arguments") is .Some(args_v) {
+        args_v.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn strip_leading_slashes(raw: str) -> str {
+    let out = std.text.trim(raw)
+    while out.starts_with("/") {
+        let stripped = std.text.strip_prefix(out, "/") ?? out.clone()
+        if stripped.len() == out.len() {
+            break
+        }
+        out = stripped
+    }
+    out
+}
+
+pub fn DaemonClient.api_request(
+    mut c: DaemonClient,
+    method: http.Method,
+    rel_path: str,
+    body_json: Option<str>,
+) -> std.json.Value needs { http.Client } fails { Error } {
+    api_request_with_timeout(mut c, method, rel_path, body_json, TIMEOUT_DEFAULT_MS)?
+}
+
+pub fn DaemonClient.api_request_with_timeout(
+    mut c: DaemonClient,
+    method: http.Method,
+    rel_path: str,
+    body_json: Option<str>,
+    timeout_ms: u64,
+) -> std.json.Value needs { http.Client } fails { Error } {
+    let path = strip_leading_slashes(rel_path)
+    let url = "${c.api_base_url()}${path}"
+    let resp = execute_with_csrf(mut c, method, url, body_json, [], timeout_ms)?
+    let status = resp.status
+    let text = resp.text() catch {
+        err => fail Error.Network { message: err.describe() },
+    }
+    let trimmed = std.text.trim(text)
+    if status < 200u16 || status >= 300u16 {
+        fail Error.Http {
+            status: status,
+            message: error_detail_from_body(text),
+        }
+    }
+    if trimmed.is_empty() {
+        return std.json.Value.Null
+    }
+    let decoded: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = decoded else {
+        fail Error.Protocol { message: "invalid API JSON response" }
+    }
+    v
+}
+
+// ============================================================================
+// Polling (SSE + Transmission RPC Fallback)
+// ============================================================================
+
+priv fn poll_sse_attempt(
+    mut c: DaemonClient,
+    force_full: bool,
+) -> Option<PollResult> needs { http.Client } fails { Error } {
+    let extra: Vec<(str, str)> = [("Accept", "text/event-stream")]
+    if !force_full && !c.last_events_etag.is_empty() {
+        extra.push(("If-None-Match", c.last_events_etag.clone()))
+    }
+    let resp = execute_with_csrf(mut c, .Get, c.events_url(), .None, extra, TIMEOUT_DEFAULT_MS)?
+    let status = resp.status
+    if status == 304u16 {
+        return .Some(PollResult.NotModified { used_sse: true })
+    }
+    if status == 401u16 || status == 403u16 {
+        let body_txt = resp.text() catch {
+            err => fail Error.Network { message: err.describe() },
+        }
+        fail Error.Http {
+            status: status,
+            message: error_detail_from_body(body_txt),
+        }
+    }
+    if status == 404u16 || status == 405u16 || status == 501u16 {
+        return .None
+    }
+    if status != 200u16 {
+        let body_txt = resp.text() catch {
+            err => fail Error.Network { message: err.describe() },
+        }
+        fail Error.Http {
+            status: status,
+            message: error_detail_from_body(body_txt),
+        }
+    }
+    let etag = resp.header("ETag") ?? ""
+    let body = resp.text() catch {
+        err => fail Error.Network { message: err.describe() },
+    }
+    if parse_sse_snapshot_text(body) is .Some(snap) {
+        if !etag.is_empty() {
+            c.last_events_etag = etag
+        }
+        .Some(PollResult.Snapshot { snap: snap })
+    } else {
+        .None
+    }
+}
+
+priv const SUMMARY_FIELDS_JSON: str = "{\"fields\":[\"id\",\"hashString\",\"name\",\"status\",\"totalSize\",\"leftUntilDone\",\"percentDone\",\"metadataPercentComplete\",\"rateDownload\",\"rateUpload\",\"eta\",\"uploadedEver\",\"downloadedEver\",\"uploadRatio\",\"addedDate\",\"doneDate\",\"peersConnected\",\"queuePosition\",\"downloadDir\",\"labels\",\"error\",\"errorString\",\"isFinished\",\"isPrivate\",\"sequentialDownload\"]}"
+
+priv fn parse_stats_value(v: std.json.Value) -> bitblood_desktop.models.SessionStats {
+    let st = bitblood_desktop.models.SessionStats {}
+    if !v.is_object() {
+        return st
+    }
+    st.download_speed = j_u64_any(v, "downloadSpeed", "download_speed") ?? st.download_speed
+    st.upload_speed = j_u64_any(v, "uploadSpeed", "upload_speed") ?? st.upload_speed
+    st.active_torrent_count = j_u64_any(v, "activeTorrentCount", "active_torrent_count") ?? st.active_torrent_count
+    st.paused_torrent_count = j_u64_any(v, "pausedTorrentCount", "paused_torrent_count") ?? st.paused_torrent_count
+    st.torrent_count = j_u64_any(v, "torrentCount", "torrent_count") ?? st.torrent_count
+    st
+}
+
+priv fn poll_via_rpc(mut c: DaemonClient) -> PollResult needs { http.Client } fails { Error } {
+    let stats_v = c.rpc("session-stats", "{}")?
+    let torrents_v = c.rpc("torrent-get", SUMMARY_FIELDS_JSON)?
+
+    let session_opt: Option<bitblood_desktop.models.SessionSettings> = try {
+        .Some(parse_session_settings(c.rpc("session-get", "{}")?))
+    } catch {
+        Error.Http { .. } | Error.Network { .. } | Error.Protocol { .. } => .None,
+    }
+
+    let torrents: Vec<bitblood_desktop.models.TorrentSummary> = []
+    if torrents_v.get_view("torrents") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(tv) {
+                    torrents.push(parse_torrent_summary(tv.to_owned()))
+                }
+            }
+        }
+    }
+
+    let snap = bitblood_desktop.models.DaemonSnapshot {
+        stats: parse_stats_value(stats_v),
+        session: session_opt,
+        torrents: torrents,
+        used_sse: false,
+    }
+    PollResult.Snapshot { snap: snap }
+}
+
+pub fn DaemonClient.poll_snapshot(
+    mut c: DaemonClient,
+    force_full: bool,
+) -> PollResult needs { http.Client } fails { Error } {
+    if poll_sse_attempt(mut c, force_full)? is .Some(res) {
+        return res
+    }
+    poll_via_rpc(mut c)?
+}
+
+// ============================================================================
+// Torrent & Session Endpoints
+// ============================================================================
+
+priv const INSPECTOR_FIELDS_JSON: str = "{\"fields\":[\"id\",\"hashString\",\"name\",\"status\",\"totalSize\",\"leftUntilDone\",\"percentDone\",\"metadataPercentComplete\",\"rateDownload\",\"rateUpload\",\"eta\",\"uploadedEver\",\"downloadedEver\",\"uploadRatio\",\"addedDate\",\"doneDate\",\"peersConnected\",\"queuePosition\",\"downloadDir\",\"labels\",\"error\",\"errorString\",\"isFinished\",\"isPrivate\",\"sequentialDownload\",\"magnetLink\",\"pieceCount\",\"pieceSize\",\"downloadLimited\",\"downloadLimit\",\"uploadLimited\",\"uploadLimit\",\"seedRatioMode\",\"seedRatioLimit\",\"seedIdleMode\",\"seedIdleLimit\",\"honorsSessionLimits\",\"files\",\"fileStats\",\"wanted\",\"priorities\",\"trackers\",\"trackerStats\",\"peers\"]}"
+
+pub fn DaemonClient.fetch_inspector(
+    mut c: DaemonClient,
+    id: u64,
+) -> Option<bitblood_desktop.models.TorrentDetail> needs { http.Client } fails { Error } {
+    let fields = std.text.strip_prefix(INSPECTOR_FIELDS_JSON, "{") ?? INSPECTOR_FIELDS_JSON
+    let args = "{\"ids\":[${id}],${fields}"
+    let v = c.rpc("torrent-get", args)?
+    if v.get_view("torrents") is .Some(arr) {
+        if arr.is_array() && arr.len() > 0 {
+            if arr.at_view(0) is .Some(tv) {
+                return .Some(parse_torrent_detail(tv.to_owned()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn DaemonClient.fetch_session(
+    mut c: DaemonClient,
+) -> bitblood_desktop.models.SessionSettings needs { http.Client } fails { Error } {
+    let v = c.rpc("session-get", "{}")?
+    parse_session_settings(v)
+}
+
+pub fn DaemonClient.save_session(
+    mut c: DaemonClient,
+    s: bitblood_desktop.models.SessionSettings,
+) needs { http.Client } fails { Error } {
+    let payload = encode_session_settings_json(s)
+    let _ = c.rpc("session-set", payload)?
+}
+
+pub fn DaemonClient.set_alt_speed(
+    mut c: DaemonClient,
+    enabled: bool,
+) needs { http.Client } fails { Error } {
+    let args = "{\"alt-speed-enabled\":${bool_json(enabled)}}"
+    let _ = c.rpc("session-set", args)?
+}
+
+pub fn DaemonClient.torrent_action(
+    mut c: DaemonClient,
+    method: str,
+    ids: [u64],
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":${json_u64_array(ids)}}"
+    let _ = c.rpc(method, args)?
+}
+
+pub fn DaemonClient.remove_torrents(
+    mut c: DaemonClient,
+    ids: [u64],
+    delete_local_data: bool,
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":${json_u64_array(ids)},\"delete-local-data\":${bool_json(delete_local_data)}}"
+    let _ = c.rpc("torrent-remove", args)?
+}
+
+pub fn DaemonClient.add_torrent_uri(
+    mut c: DaemonClient,
+    uri: str,
+    download_dir: str,
+    labels: [str],
+    paused: bool,
+) -> bitblood_desktop.models.AddTorrentOutcome needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(uri.len() * 2 + download_dir.len() * 2 + labels.len() * 16 + 128)
+    out.push_str("{\"filename\":${std.json.encode(uri)},\"paused\":${bool_json(paused)}")
+    if !download_dir.is_empty() {
+        out.push_str(",\"download-dir\":${std.json.encode(download_dir)}")
+    }
+    if labels.len() > 0 {
+        out.push_str(",\"labels\":${json_str_array(labels)}")
+    }
+    out.push_byte('}')
+    let args = out.to_str() ?? "{}"
+    let resp_v = c.rpc("torrent-add", args)?
+    extract_added_name(resp_v, uri)
+}
+
+pub fn DaemonClient.add_torrent_metainfo(
+    mut c: DaemonClient,
+    metainfo_b64: str,
+    fallback_name: str,
+    download_dir: str,
+    labels: [str],
+    paused: bool,
+) -> bitblood_desktop.models.AddTorrentOutcome needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(metainfo_b64.len() + download_dir.len() * 2 + labels.len() * 16 + 160)
+    out.push_str("{\"metainfo\":${std.json.encode(metainfo_b64)},\"paused\":${bool_json(paused)}")
+    if !download_dir.is_empty() {
+        out.push_str(",\"download-dir\":${std.json.encode(download_dir)}")
+    }
+    if labels.len() > 0 {
+        out.push_str(",\"labels\":${json_str_array(labels)}")
+    }
+    out.push_byte('}')
+    let args = out.to_str() ?? "{}"
+    let resp_v = c.rpc("torrent-add", args)?
+    extract_added_name(resp_v, fallback_name)
+}
+
+priv fn extract_added_name(args_v: std.json.Value, fallback: str) -> bitblood_desktop.models.AddTorrentOutcome {
+    if args_v.is_object() {
+        if args_v.get_view("torrent-added") is .Some(added) {
+            if j_str(added, "name") is .Some(n) {
+                if !n.is_empty() {
+                    return bitblood_desktop.models.AddTorrentOutcome { name: n, duplicate: false }
+                }
+            }
+        }
+        if args_v.get_view("torrent-duplicate") is .Some(dup) {
+            if j_str(dup, "name") is .Some(n) {
+                if !n.is_empty() {
+                    return bitblood_desktop.models.AddTorrentOutcome { name: n, duplicate: true }
+                }
+            }
+            return bitblood_desktop.models.AddTorrentOutcome { name: fallback.clone(), duplicate: true }
+        }
+    }
+    bitblood_desktop.models.AddTorrentOutcome { name: fallback.clone(), duplicate: false }
+}
+
+pub fn DaemonClient.set_file_wanted(
+    mut c: DaemonClient,
+    id: u64,
+    file_indices: [u64],
+    wanted: bool,
+) needs { http.Client } fails { Error } {
+    let key = if wanted { "files-wanted" } else { "files-unwanted" }
+    let args = "{\"ids\":[${id}],\"${key}\":${json_u64_array(file_indices)}}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.set_file_priority(
+    mut c: DaemonClient,
+    id: u64,
+    file_index: u64,
+    priority: i64,
+) needs { http.Client } fails { Error } {
+    let key = if priority > 0i64 {
+        "priority-high"
+    } else if priority < 0i64 {
+        "priority-low"
+    } else {
+        "priority-normal"
+    }
+    let args = "{\"ids\":[${id}],\"${key}\":[${file_index}]}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.add_tracker(
+    mut c: DaemonClient,
+    id: u64,
+    url: str,
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":[${id}],\"trackerAdd\":[${std.json.encode(url)}]}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.remove_tracker(
+    mut c: DaemonClient,
+    id: u64,
+    tracker_id: u64,
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":[${id}],\"trackerRemove\":[${tracker_id}]}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.set_sequential(
+    mut c: DaemonClient,
+    id: u64,
+    enabled: bool,
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":[${id}],\"sequential-download\":${bool_json(enabled)}}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.set_labels(
+    mut c: DaemonClient,
+    id: u64,
+    labels: [str],
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":[${id}],\"labels\":${json_str_array(labels)}}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+pub fn DaemonClient.move_location(
+    mut c: DaemonClient,
+    id: u64,
+    location: str,
+    move_data: bool,
+) needs { http.Client } fails { Error } {
+    let args = "{\"ids\":[${id}],\"location\":${std.json.encode(location)},\"move\":${bool_json(move_data)}}"
+    let _ = c.rpc("torrent-set-location", args)?
+}
+
+pub fn DaemonClient.save_torrent_limits(
+    mut c: DaemonClient,
+    u: bitblood_desktop.models.TorrentLimitsUpdate,
+) needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"ids\":[${u.id}],")
+    out.push_str("\"downloadLimited\":${bool_json(u.download_limited)},")
+    out.push_str("\"downloadLimit\":${u.download_limit},")
+    out.push_str("\"uploadLimited\":${bool_json(u.upload_limited)},")
+    out.push_str("\"uploadLimit\":${u.upload_limit},")
+    out.push_str("\"seedRatioMode\":${u.seed_ratio_mode},")
+    out.push_str("\"seedRatioLimit\":${std.json.encode(u.seed_ratio_limit)},")
+    out.push_str("\"seedIdleMode\":${u.seed_idle_mode},")
+    out.push_str("\"seedIdleLimit\":${u.seed_idle_limit},")
+    out.push_str("\"honorsSessionLimits\":${bool_json(u.honors_session_limits)}}")
+    let args = out.to_str() ?? "{}"
+    let _ = c.rpc("torrent-set", args)?
+}
+
+// ============================================================================
+// Create Torrent / Search / Indexers / RSS REST Endpoints
+// ============================================================================
+
+pub fn DaemonClient.create_torrent(
+    mut c: DaemonClient,
+    req: bitblood_desktop.models.CreateTorrentRequest,
+) -> bitblood_desktop.models.CreateTorrentResponse needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"source_path\":${std.json.encode(req.source_path)},")
+    out.push_str("\"output_path\":${std.json.encode(req.output_path)},")
+    out.push_str("\"format\":${std.json.encode(req.format)},")
+    out.push_str("\"piece_size\":${req.piece_size},")
+    out.push_str("\"trackers\":${json_str_array(req.trackers)},")
+    out.push_str("\"webseeds\":${json_str_array(req.webseeds)},")
+    out.push_str("\"comment\":${std.json.encode(req.comment)},")
+    out.push_str("\"is_private\":${bool_json(req.is_private)},")
+    out.push_str("\"private\":${bool_json(req.is_private)}}")
+    let body = out.to_str() ?? "{}"
+    let v = c.api_request_with_timeout(.Post, "api/torrent/create", .Some(body), TIMEOUT_CREATE_MS)?
+    let resp = bitblood_desktop.models.CreateTorrentResponse {}
+    if v.is_object() {
+        resp.output_path = j_str_any(v, "output_path", "outputPath") ?? req.output_path.clone()
+        let hash = (j_nonempty_str(v, "info_hash_v1")
+            ?? (j_nonempty_str(v, "info_hash_v2")
+            ?? (j_nonempty_str(v, "hash")
+            ?? (j_nonempty_str(v, "info_hash") ?? ""))))
+        resp.info_hash = hash
+    }
+    resp
+}
+
+priv fn parse_search_result_item(v: std.json.Value) -> bitblood_desktop.models.SearchResultItem {
+    let item = bitblood_desktop.models.SearchResultItem {}
+    if !v.is_object() {
+        return item
+    }
+    item.title = (j_str_any(v, "title", "name") ?? item.title)
+    item.size_bytes = (j_u64_any(v, "size_bytes", "size") ?? item.size_bytes)
+    item.seeders = (j_i64_any(v, "seeders", "seeds") ?? item.seeders)
+    item.peers = (j_i64_any(v, "peers", "leechers") ?? item.peers)
+    item.indexer_name = (j_str_any(v, "indexer_name", "indexer")
+        ?? (j_str(v, "source") ?? item.indexer_name))
+    item.magnet_uri = (j_str_any(v, "magnet_uri", "magnet") ?? item.magnet_uri)
+    item.download_url = (j_str_any(v, "download_url", "downloadUrl") ?? item.download_url)
+    item.link = (j_str_any(v, "link", "link") ?? item.link)
+    item.category = (j_str_any(v, "category", "category") ?? item.category)
+    item
+}
+
+pub fn DaemonClient.search_indexers(
+    mut c: DaemonClient,
+    query: str,
+    category: str,
+) -> Vec<bitblood_desktop.models.SearchResultItem> needs { http.Client } fails { Error } {
+    let q_part = url_encode_query_component(query)
+    let path = if category.is_empty() {
+        "api/search?q=${q_part}"
+    } else {
+        "api/search?q=${q_part}&cat=${url_encode_query_component(category)}"
+    }
+    let v = c.api_request_with_timeout(.Get, path, .None, TIMEOUT_SEARCH_RSS_MS)?
+    let out: Vec<bitblood_desktop.models.SearchResultItem> = []
+
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item_v) {
+                out.push(parse_search_result_item(item_v.to_owned()))
+            }
+        }
+        return out
+    }
+    if v.is_object() {
+        let arr_opt: Option<std.json.Value> = if v.get_view("results") is .Some(rv) {
+            .Some(rv.to_owned())
+        } else if v.get_view("items") is .Some(iv) {
+            .Some(iv.to_owned())
+        } else {
+            .None
+        }
+        if arr_opt is .Some(arr) {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(item_v) {
+                        out.push(parse_search_result_item(item_v.to_owned()))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_indexer_entry(v: std.json.Value) -> bitblood_desktop.models.IndexerEntry {
+    let e = bitblood_desktop.models.IndexerEntry {}
+    if !v.is_object() {
+        return e
+    }
+    e.id = (j_str_any(v, "id", "id") ?? e.id)
+    e.name = (j_str_any(v, "name", "name") ?? e.name)
+    e.url = (j_str_any(v, "url", "url") ?? e.url)
+    e.api_key = (j_str_any(v, "api_key", "apiKey") ?? e.api_key)
+    e.kind = (j_str_any(v, "kind", "type") ?? e.kind)
+    e.enabled = (j_bool_any(v, "enabled", "enabled") ?? e.enabled)
+    e
+}
+
+pub fn DaemonClient.load_indexers(
+    mut c: DaemonClient,
+) -> Vec<bitblood_desktop.models.IndexerEntry> needs { http.Client } fails { Error } {
+    let v = c.api_request(.Get, "api/indexers", .None)?
+    let out: Vec<bitblood_desktop.models.IndexerEntry> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item_v) {
+                out.push(parse_indexer_entry(item_v.to_owned()))
+            }
+        }
+        return out
+    }
+    if v.is_object() {
+        if v.get_view("indexers") is .Some(arr) {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(item_v) {
+                        out.push(parse_indexer_entry(item_v.to_owned()))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn DaemonClient.add_indexer(
+    mut c: DaemonClient,
+    entry: bitblood_desktop.models.IndexerEntry,
+) needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(entry.id.len() + entry.name.len() + entry.url.len() + entry.api_key.len() + 160)
+    out.push_str("{")
+    if !entry.id.is_empty() {
+        out.push_str("\"id\":${std.json.encode(entry.id)},")
+    }
+    out.push_str("\"name\":${std.json.encode(entry.name)},")
+    out.push_str("\"url\":${std.json.encode(entry.url)},")
+    out.push_str("\"api_key\":${std.json.encode(entry.api_key)},")
+    out.push_str("\"kind\":${std.json.encode(entry.kind)},")
+    out.push_str("\"categories\":[],")
+    out.push_str("\"enabled\":${bool_json(entry.enabled)}}")
+    let body = out.to_str() ?? "{}"
+    let _ = c.api_request(.Post, "api/indexers", .Some(body))?
+}
+
+pub fn DaemonClient.delete_indexer(
+    mut c: DaemonClient,
+    id: str,
+) needs { http.Client } fails { Error } {
+    let path = "api/indexers?id=${url_encode_query_component(id)}"
+    let _ = c.api_request(.Delete, path, .None)?
+}
+
+priv fn parse_rss_feed_entry(v: std.json.Value) -> bitblood_desktop.models.RssFeedEntry {
+    let f = bitblood_desktop.models.RssFeedEntry {}
+    if !v.is_object() {
+        return f
+    }
+    f.id = (j_str_any(v, "id", "id") ?? f.id)
+    f.name = (j_str_any(v, "name", "name") ?? f.name)
+    f.url = (j_str_any(v, "url", "url") ?? f.url)
+    let interval = j_u64_any(v, "interval_secs", "intervalSecs") ?? f.interval_secs
+    f.interval_secs = if interval > 0 { interval } else { f.interval_secs }
+    f.enabled = (j_bool_any(v, "enabled", "enabled") ?? f.enabled)
+    f.last_error = (j_str_any(v, "last_error", "lastError") ?? f.last_error)
+    f
+}
+
+priv fn parse_rss_rule_entry(v: std.json.Value) -> bitblood_desktop.models.RssRuleEntry {
+    let r = bitblood_desktop.models.RssRuleEntry {}
+    if !v.is_object() {
+        return r
+    }
+    r.id = (j_str_any(v, "id", "id") ?? r.id)
+    r.name = (j_str_any(v, "name", "name") ?? r.name)
+    r.enabled = (j_bool_any(v, "enabled", "enabled") ?? r.enabled)
+    r.must_contain = (j_str_any(v, "must_contain", "mustContain") ?? r.must_contain)
+    r.must_not_contain = (j_str_any(v, "must_not_contain", "mustNotContain") ?? r.must_not_contain)
+    r.use_glob = (j_bool_any(v, "use_glob", "useGlob") ?? r.use_glob)
+    r.download_dir = (j_str_any(v, "download_dir", "downloadDir") ?? r.download_dir)
+    r.label = (j_str_any(v, "label", "label") ?? r.label)
+    r.paused = (j_bool_any(v, "paused", "paused") ?? r.paused)
+    r
+}
+
+pub fn DaemonClient.load_rss(
+    mut c: DaemonClient,
+) -> bitblood_desktop.models.RssStateSnapshot needs { http.Client } fails { Error } {
+    let v = c.api_request(.Get, "api/rss", .None)?
+    let rss = bitblood_desktop.models.RssStateSnapshot {}
+    if v.is_object() {
+        if v.get_view("feeds") is .Some(feeds_v) {
+            if feeds_v.is_array() {
+                for i in 0..feeds_v.len() {
+                    if feeds_v.at_view(i) is .Some(fv) {
+                        rss.feeds.push(parse_rss_feed_entry(fv.to_owned()))
+                    }
+                }
+            }
+        }
+        if v.get_view("rules") is .Some(rules_v) {
+            if rules_v.is_array() {
+                for i in 0..rules_v.len() {
+                    if rules_v.at_view(i) is .Some(rv) {
+                        rss.rules.push(parse_rss_rule_entry(rv.to_owned()))
+                    }
+                }
+            }
+        }
+    }
+    rss
+}
+
+pub fn DaemonClient.add_rss_feed(
+    mut c: DaemonClient,
+    feed: bitblood_desktop.models.RssFeedEntry,
+) needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(feed.id.len() + feed.name.len() + feed.url.len() + 192)
+    out.push_str("{\"kind\":\"feed\",\"feed\":{")
+    if !feed.id.is_empty() {
+        out.push_str("\"id\":${std.json.encode(feed.id)},")
+    }
+    out.push_str("\"name\":${std.json.encode(feed.name)},")
+    out.push_str("\"url\":${std.json.encode(feed.url)},")
+    out.push_str("\"interval_secs\":${feed.interval_secs},")
+    out.push_str("\"enabled\":${bool_json(feed.enabled)}}}")
+    let body = out.to_str() ?? "{}"
+    let _ = c.api_request(.Post, "api/rss", .Some(body))?
+}
+
+pub fn DaemonClient.add_rss_rule(
+    mut c: DaemonClient,
+    rule: bitblood_desktop.models.RssRuleEntry,
+) needs { http.Client } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(rule.id.len() + rule.name.len() + rule.must_contain.len() * 2 + rule.must_not_contain.len() * 2 + rule.download_dir.len() * 2 + rule.label.len() * 2 + 256)
+    out.push_str("{\"kind\":\"rule\",\"rule\":{")
+    if !rule.id.is_empty() {
+        out.push_str("\"id\":${std.json.encode(rule.id)},")
+    }
+    out.push_str("\"name\":${std.json.encode(rule.name)},")
+    out.push_str("\"enabled\":${bool_json(rule.enabled)},")
+    out.push_str("\"feed_ids\":[],")
+    out.push_str("\"must_contain\":${std.json.encode(rule.must_contain)},")
+    out.push_str("\"must_not_contain\":${std.json.encode(rule.must_not_contain)},")
+    out.push_str("\"use_glob\":${bool_json(rule.use_glob)},")
+    out.push_str("\"download_dir\":${std.json.encode(rule.download_dir)},")
+    out.push_str("\"label\":${std.json.encode(rule.label)},")
+    out.push_str("\"paused\":${bool_json(rule.paused)}}}")
+    let body = out.to_str() ?? "{}"
+    let _ = c.api_request(.Post, "api/rss", .Some(body))?
+}
+
+pub fn DaemonClient.delete_rss(
+    mut c: DaemonClient,
+    kind: str,
+    id: str,
+) needs { http.Client } fails { Error } {
+    let path = "api/rss?kind=${url_encode_query_component(kind)}&id=${url_encode_query_component(id)}"
+    let _ = c.api_request(.Delete, path, .None)?
+}
+
+pub fn DaemonClient.poll_rss(
+    mut c: DaemonClient,
+) -> (u64, u64) needs { http.Client } fails { Error } {
+    let v = c.api_request_with_timeout(.Post, "api/rss/poll", .None, TIMEOUT_SEARCH_RSS_MS)?
+    let feeds_polled = j_u64_any(v, "feeds_polled", "feeds") ?? 0
+    let added = j_u64_any(v, "added", "torrents_added") ?? 0
+    (feeds_polled, added)
+}

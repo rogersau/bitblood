@@ -1,8 +1,30 @@
 namespace bitblood.config
 
+/// Safe upper bounds preventing multiplication overflow when converting KB/s -> B/s (`* 1000`),
+/// queue counts (`* 2`), or idle minutes -> ms (`* 60000`).
+pub const MAX_SPEED_LIMIT_KBPS: u64 = 10000000000
+pub const MAX_DOWNLOAD_QUEUE_SIZE: u64 = 100000
+pub const MAX_SEED_IDLE_LIMIT_MIN: u64 = 5256000
+pub const MAX_PEER_LIMIT: u64 = 65535
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io { err: std.sys.IoError },
+    Json { msg: str },
+    Invalid { reason: str },
+}
+
+pub fn ConfigError.describe(err: ConfigError) -> str {
+    match err {
+        ConfigError.Io { err: ioe } => "config I/O error: ${ioe}",
+        ConfigError.Json { msg } => "config JSON error: ${msg}",
+        ConfigError.Invalid { reason } => "invalid config: ${reason}",
+    }
+}
+
 /// Daemon configuration — compatible with Transmission's `settings.json` keys
 /// so BitBlood can mount an existing `/config` volume directly.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct DaemonConfig {
     pub config_dir: str = "/config",
     pub download_dir: str = "/data/completed",
@@ -72,6 +94,109 @@ pub fn DaemonConfig.default() -> DaemonConfig {
     DaemonConfig {}
 }
 
+impl std.Show for DaemonConfig {
+    fn show(x: DaemonConfig, mut s: str) {
+        let rpc_pw = if x.rpc_password.is_empty() { "" } else { "<redacted>" }
+        let socks_pw = if x.socks5_password.is_empty() { "" } else { "<redacted>" }
+        let wh = if x.webhook_url.is_empty() { "" } else { "<redacted>" }
+        s.push("DaemonConfig { config_dir: ${std.json.encode(x.config_dir)}, download_dir: ${std.json.encode(x.download_dir)}, incomplete_dir: ${std.json.encode(x.incomplete_dir)}, incomplete_dir_enabled: ${x.incomplete_dir_enabled}, rpc_bind_address: ${std.json.encode(x.rpc_bind_address)}, rpc_port: ${x.rpc_port}, peer_port: ${x.peer_port}, rpc_url: ${std.json.encode(x.rpc_url)}, rpc_authentication_required: ${x.rpc_authentication_required}, rpc_username: ${std.json.encode(x.rpc_username)}, rpc_password: ${std.json.encode(rpc_pw)}, multi_user_enabled: ${x.multi_user_enabled}, trusted_proxy_auth_enabled: ${x.trusted_proxy_auth_enabled}, socks5_enabled: ${x.socks5_enabled}, socks5_host: ${std.json.encode(x.socks5_host)}, socks5_port: ${x.socks5_port}, socks5_password: ${std.json.encode(socks_pw)}, webhook_url: ${std.json.encode(wh)}, allow_private_http: ${x.allow_private_http} }")
+    }
+}
+
+/// Validate that `rpc_url` is a safe URL path free of quotes, angle brackets, backslashes,
+/// whitespace, or control characters (preventing HTML/JS injection in embedded Web UI).
+pub fn is_safe_rpc_url(raw: str) -> bool {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Clamp numeric limits and sanitize control characters / unsafe URLs in `cfg`.
+pub fn clamp_and_sanitize_config(mut cfg: DaemonConfig) {
+    if cfg.speed_limit_up_kbps > MAX_SPEED_LIMIT_KBPS {
+        cfg.speed_limit_up_kbps = MAX_SPEED_LIMIT_KBPS
+    }
+    if cfg.speed_limit_down_kbps > MAX_SPEED_LIMIT_KBPS {
+        cfg.speed_limit_down_kbps = MAX_SPEED_LIMIT_KBPS
+    }
+    if cfg.alt_speed_down > MAX_SPEED_LIMIT_KBPS {
+        cfg.alt_speed_down = MAX_SPEED_LIMIT_KBPS
+    }
+    if cfg.alt_speed_up > MAX_SPEED_LIMIT_KBPS {
+        cfg.alt_speed_up = MAX_SPEED_LIMIT_KBPS
+    }
+    if cfg.download_queue_size > MAX_DOWNLOAD_QUEUE_SIZE {
+        cfg.download_queue_size = MAX_DOWNLOAD_QUEUE_SIZE
+    }
+    if cfg.seed_idle_limit > MAX_SEED_IDLE_LIMIT_MIN {
+        cfg.seed_idle_limit = MAX_SEED_IDLE_LIMIT_MIN
+    }
+    if cfg.peer_limit_global > MAX_PEER_LIMIT {
+        cfg.peer_limit_global = MAX_PEER_LIMIT
+    }
+    if cfg.peer_limit_per_torrent > MAX_PEER_LIMIT {
+        cfg.peer_limit_per_torrent = MAX_PEER_LIMIT
+    }
+    if !is_safe_rpc_url(cfg.rpc_url) {
+        cfg.rpc_url = "/transmission/"
+    }
+    if !cfg.bind_interface.is_empty() && !bitblood.netbind.is_valid_interface_name(cfg.bind_interface) {
+        cfg.bind_interface = ""
+    }
+    if has_ctl_bytes(cfg.webhook_url) {
+        cfg.webhook_url = ""
+    }
+    if has_ctl_bytes(cfg.blocklist_url) {
+        cfg.blocklist_url = ""
+    }
+    let hdr_trim = std.text.trim(cfg.trusted_proxy_user_header)
+    if hdr_trim.is_empty() || has_ctl_bytes(hdr_trim) || hdr_trim.contains(" ") || hdr_trim.contains(":") {
+        cfg.trusted_proxy_user_header = "Remote-User"
+    } else {
+        cfg.trusted_proxy_user_header = hdr_trim
+    }
+}
+
+/// Strict settings loader that returns defaults ONLY when `settings.json` does not exist
+/// (`IoKind.NotFound`), and fails closed on I/O errors, invalid UTF-8, or corrupt JSON.
+pub fn load_settings_json_strict(config_dir: str) -> DaemonConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let cfg = DaemonConfig.default()
+    cfg.config_dir = config_dir.clone()
+    if !config_dir.is_empty() {
+        let path = std.path.join(config_dir, "settings.json")
+        let raw_bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            err => {
+                if err.kind == std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail ConfigError.Io { err: err }
+                }
+            }
+        }
+        if raw_bytes_opt is .Some(raw_bytes) {
+            let raw = try {
+                std.text.from_utf8_slice(raw_bytes)?
+            } catch {
+                err => fail ConfigError.Json { msg: "invalid UTF-8 in settings.json: ${err}" },
+            }
+            apply_settings_json_str_strict(mut cfg, raw)?
+        }
+    }
+    apply_env_overrides(mut cfg)
+    clamp_and_sanitize_config(mut cfg)
+    cfg
+}
+
 /// Load Transmission-compatible `settings.json` if present, applying any keys found
 /// on top of sensible defaults, followed by `BITBLOOD_*` environment variable overrides.
 pub fn load_settings_json(config_dir: str) -> DaemonConfig needs { std.sys.Fs, std.sys.Env } {
@@ -81,12 +206,14 @@ pub fn load_settings_json(config_dir: str) -> DaemonConfig needs { std.sys.Fs, s
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
     }
     if raw_opt is .Some(raw) {
         apply_settings_json_str(mut cfg, raw)
     }
     apply_env_overrides(mut cfg)
+    clamp_and_sanitize_config(mut cfg)
     cfg
 }
 
@@ -241,17 +368,39 @@ pub fn apply_env_overrides(mut cfg: DaemonConfig) needs { std.sys.Env } {
     if std.sys.Env.var("BITBLOOD_ALLOW_PRIVATE_HTTP") is .Some(v) {
         if parse_env_bool(v) is .Some(b) { cfg.allow_private_http = b }
     }
+    clamp_and_sanitize_config(mut cfg)
+}
+
+pub fn apply_settings_json_str_strict(mut cfg: DaemonConfig, raw: str) fails { ConfigError } {
+    let root = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        err => fail ConfigError.Json { msg: "invalid settings.json: ${err}" },
+    }
+    if !root.is_object() {
+        fail ConfigError.Json { msg: "settings.json root must be a JSON object" }
+    }
+    apply_settings_json_value(mut cfg, root)
+    clamp_and_sanitize_config(mut cfg)
 }
 
 pub fn apply_settings_json_str(mut cfg: DaemonConfig, raw: str) {
     let root_opt: Option<std.json.Value> = try {
         .Some(std.json.decode<std.json.Value>(raw)?)
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
     let .Some(root) = root_opt else {
         return
     }
+    if !root.is_object() {
+        return
+    }
+    apply_settings_json_value(mut cfg, root)
+    clamp_and_sanitize_config(mut cfg)
+}
+
+priv fn apply_settings_json_value(mut cfg: DaemonConfig, root: std.json.Value) {
     if json_str(root, "download-dir") is .Some(v) { cfg.download_dir = v }
     if json_str(root, "incomplete-dir") is .Some(v) { cfg.incomplete_dir = v }
     if json_bool(root, "incomplete-dir-enabled") is .Some(v) { cfg.incomplete_dir_enabled = v }
@@ -442,7 +591,7 @@ pub fn DaemonConfig.to_settings_json(cfg: DaemonConfig) -> str {
     out.to_str() ?? "{}\n"
 }
 
-/// Atomically persist `cfg` to `path` (creates parent directories as needed).
+/// Atomically persist `cfg` to `path` with mode `0o600` (creates parent directories as needed).
 pub fn save_to_file(cfg: DaemonConfig, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent_opt: Option<str> = try {
         .Some(std.path.parent(path)?)
@@ -455,7 +604,13 @@ pub fn save_to_file(cfg: DaemonConfig, path: str) needs { std.sys.Fs } fails { s
         }
     }
     let json = cfg.to_settings_json()
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
+    let tmp = std.sys.AtomicFile.create(path, 0o600u32)?
+    let write_res = try tmp.write_all(std.bytes.of_str(json))
+    if write_res is .Err(e) {
+        std.sys.AtomicFile.abort(move tmp)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move tmp, std.os.SyncMode.Ordered)?
 }
 
 pub fn DaemonConfig.save_to_file(cfg: DaemonConfig, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -486,18 +641,22 @@ pub fn hash_transmission_password(plaintext: str, salt: str) -> str {
 /// Verify `candidate` against `stored`, supporting both Transmission `{sha1...}` hashes
 /// (40 hex SHA-1 digest + optional trailing salt, typically 8 chars) and plaintext passwords.
 /// Comparisons run in constant time via `std.crypto.ct_eq`.
+/// Fails closed (`false`) whenever `stored` is empty.
 pub fn verify_rpc_password(stored: str, candidate: str) -> bool {
+    if stored.is_empty() {
+        return false
+    }
     if stored.len() >= 41 && stored.byte(0) == '{' && is_hex_range(stored, 1, 41) {
         let raw_bytes = std.bytes.of_str(stored)
         let digest_hex_opt: Option<str> = try {
             .Some(std.text.from_utf8_slice(raw_bytes[1..41])?)
         } catch {
-            _ => .None,
+            std.Malformed { .. } => .None,
         }
         let salt_opt: Option<str> = try {
             .Some(std.text.from_utf8_slice(raw_bytes[41..raw_bytes.len()])?)
         } catch {
-            _ => .None,
+            std.Malformed { .. } => .None,
         }
         let .Some(digest_hex) = digest_hex_opt else {
             return false
@@ -510,6 +669,16 @@ pub fn verify_rpc_password(stored: str, candidate: str) -> bool {
         return std.crypto.ct_eq(std.bytes.of_str(actual_hash), std.bytes.of_str(expected_lower))
     }
     std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(stored))
+}
+
+priv fn has_ctl_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_hex_range(s: str, start: u64, end: u64) -> bool {
@@ -545,7 +714,8 @@ priv fn parse_env_u64(raw: str) -> Option<u64> {
     try {
         .Some(std.num.parse_u64(trimmed)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
     }
 }
 

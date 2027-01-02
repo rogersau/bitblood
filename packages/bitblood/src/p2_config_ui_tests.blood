@@ -388,3 +388,72 @@ test "Web UI v2.5 power features and zero-CDN/XSS checks" {
     assert custom.contains("const DEFAULT_RPC_PATH = \"/custom-bt/rpc\";")
     assert custom.contains("const DEFAULT_EVENTS_PATH = \"/custom-bt/events\";")
 }
+
+test "Config strict loader, 0o600 permissions, secret Show redaction, empty password rejection, and blocklist regressions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_cfg_sec_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. load_settings_json_strict returns defaults on NotFound
+        let def_loaded = provide { MockEnv([]) } {
+            bitblood.config.load_settings_json_strict(tmp.path())?
+        }
+        assert def_loaded.rpc_port == 9091u16
+
+        // 2. load_settings_json_strict fails closed on corrupt JSON
+        let bad_dir = tmp.join("corrupt")?
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.write(std.path.join(bad_dir, "settings.json"), std.bytes.of_str("{not valid json"))?
+        let strict_err = provide { MockEnv([]) } {
+            try bitblood.config.load_settings_json_strict(bad_dir)
+        }
+        assert strict_err is .Err(_)
+
+        // 3. DaemonConfig Show redacts rpc_password, socks5_password, webhook_url; save_settings uses 0o600
+        let sec_cfg = bitblood.config.DaemonConfig.default()
+        sec_cfg.config_dir = tmp.path()
+        sec_cfg.rpc_password = "super-secret-rpc-pw"
+        sec_cfg.socks5_password = "super-secret-socks-pw"
+        sec_cfg.webhook_url = "https://user:secret@hooks.example/done?token=abc"
+        let shown = "${sec_cfg}"
+        assert !shown.contains("super-secret-rpc-pw")
+        assert !shown.contains("super-secret-socks-pw")
+        assert !shown.contains("token=abc")
+        assert shown.contains("<redacted>")
+
+        sec_cfg.save_settings()?
+        let st = std.sys.Fs.stat(tmp.join("settings.json")?)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        // 4. Empty stored password never verifies (C-3)
+        assert !bitblood.config.verify_rpc_password("", "")
+        assert !bitblood.config.verify_rpc_password("", "anything")
+
+        // 5. Blocklist: inline P2P # comments, ::ffff: IPv4-mapped IPv6, inverted range safety, gzip + gzip bomb cap
+        let p2p_text = "BadOrg:10.0.0.1-10.0.0.5 # trailing inline comment\nOrg #1:192.168.1.10-192.168.1.20 # ok\n"
+        let bl = bitblood.blocklist.IpBlocklist.parse(p2p_text)
+        assert bl.is_blocked_ip_str("10.0.0.3")
+        assert bl.is_blocked_ip_str("::ffff:10.0.0.3")
+        assert bl.is_blocked_ip_str("[::ffff:192.168.1.15]")
+        assert !bl.is_blocked_ip_str("::ffff:10.0.0.9")
+
+        // Inverted range (start > end) must not trap total_blocked_ips()
+        let inv_bl = bitblood.blocklist.IpBlocklist.from_ranges([
+            bitblood.blocklist.IpRange4 { start: 100u32, end: 50u32 },
+            bitblood.blocklist.IpRange4 { start: 200u32, end: 205u32 },
+        ])
+        assert inv_bl.entry_count() == 1
+        assert inv_bl.total_blocked_ips() == 6
+
+        // Gzip decompression + gzip bomb size limit
+        let gz_bytes = std.compress.gzip.compress(std.bytes.of_str(p2p_text))
+        let bl_gz = bitblood.blocklist.parse_blocklist_bytes(gz_bytes.view_of(), 4096)?
+        assert bl_gz.is_blocked_ip_str("10.0.0.3")
+        assert bl_gz.is_blocked_ip_str("192.168.1.15")
+
+        let big_plain = std.text.repeat("A:1.2.3.4-1.2.3.5\n", 500)
+        let gz_bomb = std.compress.gzip.compress(std.bytes.of_str(big_plain))
+        let bomb_res = try bitblood.blocklist.parse_blocklist_bytes(gz_bomb.view_of(), 256)
+        assert bomb_res is .Err(bitblood.blocklist.BlocklistError.ResponseTooLarge { .. })
+    }
+}

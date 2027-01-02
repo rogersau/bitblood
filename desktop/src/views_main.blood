@@ -1,0 +1,481 @@
+namespace bitblood_desktop.views_main
+
+priv fn connection_badge(conn: bitblood_desktop.models.ConnectionState) -> (str, ui.kit.BadgeTone) {
+    match conn {
+        .Live => ("Live", .Ok),
+        .Polling => ("Polling", .Warn),
+        .Connecting => ("Connecting", .Neutral),
+        .Offline { error: _ } => ("Offline", .Danger),
+    }
+}
+
+priv fn status_index(filter: bitblood_desktop.models.StatusFilter) -> u64 {
+    match filter {
+        .All => 0,
+        .Downloading => 1,
+        .Seeding => 2,
+        .Queued => 3,
+        .Stopped => 4,
+        .Error => 5,
+    }
+}
+
+priv fn sort_index(sort_by: bitblood_desktop.models.SortBy) -> u64 {
+    match sort_by {
+        .Added => 0,
+        .Name => 1,
+        .Progress => 2,
+        .Size => 3,
+        .Down => 4,
+        .Up => 5,
+        .Ratio => 6,
+    }
+}
+
+pub fn draw_main(state: bitblood_desktop.state.AppState, mut v: ui.View<bitblood_desktop.state.Msg>) {
+    let theme = state.theme
+    let palette = ui.kit.kit_theme(theme)
+    let root_st = v.style(ui.Style { bg: .Some(palette.bg) })
+    let header_st = v.style(ui.Style {
+        bg: .Some(palette.surface)
+        border_w: 1.0
+        border: .Some(palette.border)
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(palette.muted)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(ui.kit.kit_status_color(theme, .Danger))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        color: .Some(palette.text)
+    })
+    let visible_torrents = bitblood_desktop.state.filtered_torrents(state)
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        // ====================================================================
+        // Top bar
+        // ====================================================================
+        v.row("topbar", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+            gap: 8.0
+            style: header_st
+        }, { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                    color: .Some(palette.text)
+                })
+                v.text("title", "BitBlood", title_st)
+                let (conn_label, conn_tone) = connection_badge(state.connection)
+                ui.kit.badge(mut v, "conn_badge", conn_label, conn_tone, theme)
+            })
+
+            v.row("stats", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                let stat_st = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+                    color: .Some(palette.muted)
+                })
+                v.text("down", "↓ ${bitblood_desktop.models.fmt_speed(state.stats.download_speed)}", stat_st)
+                v.text("up", "↑ ${bitblood_desktop.models.fmt_speed(state.stats.upload_speed)}", stat_st)
+                v.text("active", "Active ${state.stats.active_torrent_count}/${state.stats.torrent_count}", stat_st)
+            })
+
+            v.row("top_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }, { mut v =>
+                let alt_kind: ui.kit.ButtonKind = if state.session.alt_speed_enabled {
+                    .Primary
+                } else {
+                    .Secondary
+                }
+                ui.kit.button(mut v, "btn_alt_speed", "Alt", ui.kit.ButtonStyle {
+                    kind: alt_kind
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.ToggleAltSpeed)
+
+                let theme_label = if state.theme is .Dark { "Dark" } else { "Light" }
+                ui.kit.button(mut v, "btn_theme", theme_label, ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.ToggleTheme)
+
+                ui.kit.button(mut v, "btn_refresh", "Refresh", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.ForceRefresh)
+
+                ui.kit.button(mut v, "btn_server", "Server", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.OpenConnectionModal)
+
+                ui.kit.button(mut v, "btn_search_rss", "Search", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.OpenSearchRssModal { tab: .Search })
+
+                ui.kit.button(mut v, "btn_create", "Create", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.OpenCreateModal)
+
+                ui.kit.button(mut v, "btn_settings", "Settings", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.OpenSettingsModal)
+
+                ui.kit.button(mut v, "btn_add", "+ Add", ui.kit.ButtonStyle {
+                    kind: .Primary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.OpenAddModal { prefill_uri: "" })
+            })
+        })
+
+        if state.connection is .Offline { error } {
+            ui.kit.card_toned(mut v, "offline_banner", .Outlined, theme) { mut v =>
+                v.row("offline_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                    v.text("offline_error", "Offline: ${error}", error_st)
+                    v.spacer("offline_space", .Fill, .Fixed { pt: 0.0 })
+                    ui.kit.button(mut v, "offline_retry", "Retry", ui.kit.ButtonStyle {
+                        kind: .Secondary
+                        size: .Sm
+                    }, theme, bitblood_desktop.state.Msg.ForceRefresh)
+                    ui.kit.button(mut v, "offline_server", "Server", ui.kit.ButtonStyle {
+                        kind: .Secondary
+                        size: .Sm
+                    }, theme, bitblood_desktop.state.Msg.OpenConnectionModal)
+                })
+            }
+        }
+
+        // ====================================================================
+        // Controls card
+        // ====================================================================
+        ui.kit.card_toned(mut v, "controls_card", .Default, theme) { mut v =>
+            // Row 1: search + sort controls
+            v.row("controls_row1", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 8.0 }, { mut v =>
+                v.col("search_wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+                    ui.kit.field(mut v, "search", "Search", state.search_field, theme, { move ch =>
+                        bitblood_desktop.state.Msg.FieldChanged {
+                            id: .Search
+                            change: move ch
+                        }
+                    })
+                })
+
+                v.col("sort_wrap", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug }, { mut v =>
+                    let sort_options = ["Added", "Name", "Progress", "Size", "Down", "Up", "Ratio"]
+                    let selected_sort = sort_index(state.sort_by)
+                    ui.kit.select(
+                        mut v,
+                        "sort_select",
+                        "Sort",
+                        sort_options,
+                        .Some(selected_sort),
+                        state.sort_menu_open,
+                        theme,
+                        bitblood_desktop.state.Msg.ToggleSortMenu,
+                        { idx => bitblood_desktop.state.Msg.SetSortIndex { index: idx } },
+                    )
+                })
+
+                let sort_dir_label = if state.sort_asc { "Asc" } else { "Desc" }
+                ui.kit.button(mut v, "btn_sort_dir", sort_dir_label, ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.ToggleSortDir)
+            })
+
+            // Row 2: status filter tabs
+            v.row("controls_row2", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                let counts = bitblood_desktop.state.compute_status_counts(state)
+                let tab_labels = [
+                    "All (${counts.all})",
+                    "Downloading (${counts.downloading})",
+                    "Seeding (${counts.seeding})",
+                    "Queued (${counts.queued})",
+                    "Stopped (${counts.stopped})",
+                    "Error (${counts.error})",
+                ]
+                let active_tab = status_index(state.status_filter)
+                ui.kit.tabs(
+                    mut v,
+                    "status_tabs",
+                    tab_labels,
+                    active_tab,
+                    .Pill,
+                    theme,
+                    { idx => bitblood_desktop.state.Msg.SetStatusFilterIndex { index: idx } },
+                )
+            })
+
+            // Row 3: label filters (conditional)
+            let labels = bitblood_desktop.state.collect_sorted_labels(state)
+            if !labels.is_empty() {
+                v.row("controls_row3", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
+                    let all_kind: ui.kit.ButtonKind = if state.label_filter.is_empty() {
+                        .Primary
+                    } else {
+                        .Secondary
+                    }
+                    ui.kit.button(mut v, "label_all", "All labels", ui.kit.ButtonStyle {
+                        kind: all_kind
+                        size: .Sm
+                    }, theme, bitblood_desktop.state.Msg.SetLabelFilter { label: "" })
+
+                    for i in 0..labels.len() {
+                        let active = state.label_filter == labels[i]
+                        let label_kind: ui.kit.ButtonKind = if active { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "label_${i}", labels[i], ui.kit.ButtonStyle {
+                            kind: label_kind
+                            size: .Sm
+                        }, theme, bitblood_desktop.state.Msg.SetLabelFilter { label: labels[i].clone() })
+                    }
+                })
+            }
+
+            // Row 4: bulk bar
+            let visible_selected: u64 = 0
+            for t in visible_torrents {
+                if state.selected_ids.contains(t.id) {
+                    visible_selected += 1
+                }
+            }
+            let select_all_state: ui.kit.CheckState = if visible_torrents.is_empty() || visible_selected == 0 {
+                .Unchecked
+            } else if visible_selected == visible_torrents.len() {
+                .Checked
+            } else {
+                .Indeterminate
+            }
+            let selected_count = state.selected_ids.len()
+            let bulk_label = "${selected_count} torrent(s)"
+            v.row("controls_row4", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                v.col("select_all_wrap", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }, { mut v =>
+                    ui.kit.checkbox(
+                        mut v,
+                        "select_all",
+                        "",
+                        select_all_state,
+                        bitblood_desktop.state.Msg.ToggleSelectAllVisible,
+                        theme,
+                    )
+                })
+                let count_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    color: .Some(palette.muted)
+                })
+                v.text("selected_count", "${selected_count} selected", count_st)
+                v.spacer("bulk_space", .Fill, .Fixed { pt: 0.0 })
+                ui.kit.button(mut v, "bulk_start", "Start", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.BulkAction { method: "torrent-start" })
+                ui.kit.button(mut v, "bulk_stop", "Stop", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.BulkAction { method: "torrent-stop" })
+                ui.kit.button(mut v, "bulk_verify", "Verify", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.BulkAction { method: "torrent-verify" })
+                ui.kit.button(mut v, "bulk_reannounce", "Reannounce", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.BulkAction { method: "torrent-reannounce" })
+                ui.kit.button(mut v, "bulk_remove", "Remove", ui.kit.ButtonStyle {
+                    kind: .Secondary
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.RequestRemove {
+                    ids: state.selected_ids.clone()
+                    delete_local_data: false
+                    label: bulk_label.clone()
+                })
+                ui.kit.button(mut v, "bulk_delete_data", "Delete Data", ui.kit.ButtonStyle {
+                    kind: .Danger
+                    size: .Sm
+                }, theme, bitblood_desktop.state.Msg.RequestRemove {
+                    ids: state.selected_ids.clone()
+                    delete_local_data: true
+                    label: bulk_label.clone()
+                })
+            })
+        }
+
+        // ====================================================================
+        // Scrollable torrent list
+        // ====================================================================
+        v.scroll("torrent_list", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 8.0
+            pad: ui.Insets.all(12.0)
+        }, { mut v =>
+            if state.torrents.is_empty() {
+                ui.kit.empty_state(
+                    mut v,
+                    "empty_no_torrents",
+                    "↓",
+                    "No torrents yet",
+                    "Daemon: ${state.profile.url}",
+                    "Add Torrent",
+                    theme,
+                    .Some(bitblood_desktop.state.Msg.OpenAddModal { prefill_uri: "" }),
+                )
+                return
+            }
+            if visible_torrents.is_empty() {
+                ui.kit.empty_state(
+                    mut v,
+                    "empty_filtered",
+                    "∅",
+                    "No torrents match the current filter",
+                    "",
+                    "",
+                    theme,
+                    .None,
+                )
+                return
+            }
+            for t in visible_torrents {
+                let selected = bitblood_desktop.state.is_selected(state, t.id)
+                let inspected = state.inspected_id is .Some(iid) && iid == t.id
+                let card_tone: ui.kit.CardTone = if inspected || selected { .Elevated } else { .Default }
+                ui.kit.card_toned(mut v, "torrent_${t.id}", card_tone, theme) { mut v =>
+                    // Header row: selection, name/badges, row actions
+                    v.row("torrent_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                        let check_state: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
+                        v.col("select_wrap", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }, { mut v =>
+                            ui.kit.checkbox(
+                                mut v,
+                                "select",
+                                "",
+                                check_state,
+                                bitblood_desktop.state.Msg.ToggleSelectOne { id: t.id },
+                                theme,
+                            )
+                        })
+
+                        v.row("name_row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
+                            v.text("name", t.name, name_st)
+
+                            let status_text = bitblood_desktop.models.status_label(t.status)
+                            let status_tone: ui.kit.BadgeTone = if t.error != 0 || !t.error_string.is_empty() {
+                                .Danger
+                            } else if t.status == 4u8 {
+                                .Accent
+                            } else if t.status == 6u8 {
+                                .Ok
+                            } else if t.status == 3u8 || t.status == 5u8 {
+                                .Warn
+                            } else {
+                                .Neutral
+                            }
+                            ui.kit.badge(mut v, "status", status_text, status_tone, theme)
+
+                            if t.metadata_percent_complete < 1.0 {
+                                let meta_label = "Meta ${bitblood_desktop.models.fmt_percent(t.metadata_percent_complete * 100.0)}"
+                                ui.kit.badge(mut v, "meta", meta_label, .Warn, theme)
+                            }
+                            if t.sequential_download {
+                                ui.kit.badge(mut v, "seq", "Seq", .Accent, theme)
+                            }
+                            for i in 0..t.labels.len() {
+                                ui.kit.badge(mut v, "label_${i}", t.labels[i], .Neutral, theme)
+                            }
+                        })
+
+                        v.spacer("head_space", .Fill, .Fixed { pt: 0.0 })
+
+                        let is_stopped = t.status == 0u8
+                        let toggle_label = if is_stopped { "Start" } else { "Stop" }
+                        let toggle_msg = if is_stopped {
+                            bitblood_desktop.state.Msg.TorrentAction {
+                                method: "torrent-start"
+                                id: t.id
+                            }
+                        } else {
+                            bitblood_desktop.state.Msg.TorrentAction {
+                                method: "torrent-stop"
+                                id: t.id
+                            }
+                        }
+                        ui.kit.button(mut v, "toggle_action", toggle_label, ui.kit.ButtonStyle {
+                            kind: .Secondary
+                            size: .Sm
+                        }, theme, move toggle_msg)
+
+                        ui.kit.button(mut v, "inspect", "Inspect", ui.kit.ButtonStyle {
+                            kind: .Secondary
+                            size: .Sm
+                        }, theme, bitblood_desktop.state.Msg.OpenInspector { id: t.id })
+
+                        ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle {
+                            kind: .Secondary
+                            size: .Sm
+                        }, theme, bitblood_desktop.state.Msg.RequestRemove {
+                            ids: [t.id]
+                            delete_local_data: false
+                            label: t.name.clone()
+                        })
+
+                        ui.kit.button(mut v, "delete_data", "Delete Data", ui.kit.ButtonStyle {
+                            kind: .Danger
+                            size: .Sm
+                        }, theme, bitblood_desktop.state.Msg.RequestRemove {
+                            ids: [t.id]
+                            delete_local_data: true
+                            label: t.name.clone()
+                        })
+                    })
+
+                    // Progress row
+                    ui.kit.progress_bar(mut v, "progress", t.percent_done.to_f32(), 0.0, theme)
+
+                    // Metadata row
+                    let eta = bitblood_desktop.models.fmt_eta(t.eta)
+                    v.row("meta_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, { mut v =>
+                        v.text(
+                            "pct_size",
+                            "${bitblood_desktop.models.fmt_percent(t.percent_done * 100.0)} of ${bitblood_desktop.models.fmt_bytes(t.total_size)}",
+                            meta_st,
+                        )
+                        v.text(
+                            "dl",
+                            "↓ ${bitblood_desktop.models.fmt_speed(t.rate_download)}",
+                            meta_st,
+                        )
+                        v.text(
+                            "ul",
+                            "↑ ${bitblood_desktop.models.fmt_speed(t.rate_upload)}",
+                            meta_st,
+                        )
+                        v.text("eta", "ETA: ${eta}", meta_st)
+                        v.text("peers", "Peers: ${t.peers_connected}", meta_st)
+                        v.text(
+                            "ratio",
+                            "Ratio: ${bitblood_desktop.models.fmt_ratio(t.upload_ratio)}",
+                            meta_st,
+                        )
+                        v.text("queue", "Q#${t.queue_position}", meta_st)
+                        v.text("dir", t.download_dir, meta_st)
+                    })
+
+                    // Error line
+                    if !t.error_string.is_empty() {
+                        v.row("error_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
+                            ui.kit.badge(mut v, "error_badge", "Error", .Danger, theme)
+                            v.text("error_text", t.error_string, error_st)
+                        })
+                    }
+                }
+            }
+        })
+    })
+}

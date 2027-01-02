@@ -10,6 +10,7 @@ pub enum BencodeError {
     TrailingBytes { at: u64 },
     DepthExceeded,
     DuplicateKey { at: u64 },
+    UnsortedKey { at: u64 },
 }
 
 @derive(Eq, Show)
@@ -211,14 +212,25 @@ pub fn decode(input: [u8]) -> Value fails { BencodeError } {
     val
 }
 
+/// Strictly canonical BEP 3/52 bencode decoder: rejects duplicate keys AND unsorted dictionary keys.
+pub fn decode_strict(input: [u8]) -> Value fails { BencodeError } {
+    let pos: u64 = 0
+    let val = parse_value(input, mut pos, 0, true)?
+    if pos != input.len() {
+        fail BencodeError.TrailingBytes { at: pos }
+    }
+    val
+}
+
 pub fn decode_prefix(input: [u8]) -> (Value, u64) fails { BencodeError } {
     let pos: u64 = 0
-    let val = parse_value(input, mut pos, 0)?
+    let val = parse_value(input, mut pos, 0, false)?
     (val, pos)
 }
 
 /// Find the exact raw byte span `(start, end)` of the `"info"` dictionary
 /// in a top-level bencoded torrent dictionary without re-encoding.
+/// Validates the entire top-level dictionary (rejecting duplicate keys everywhere).
 pub fn extract_info_span(input: [u8]) -> (u64, u64) fails { BencodeError } {
     if input.len() == 0 {
         fail BencodeError.UnexpectedEof
@@ -227,23 +239,39 @@ pub fn extract_info_span(input: [u8]) -> (u64, u64) fails { BencodeError } {
         fail BencodeError.InvalidByte { at: 0 }
     }
     let pos: u64 = 1
-    while pos < input.len() {
-        if input[pos] == 'e' {
-            fail BencodeError.InvalidByte { at: pos }
+    let seen: Set<Vec<u8>> = Set.new()
+    let info_span: Option<(u64, u64)> = .None
+    while pos < input.len() && input[pos] != 'e' {
+        let key_pos = pos
+        let (k_start, k_end) = parse_byte_string_span(input, mut pos)?
+        let key_slice = input[k_start..k_end]
+        let key_vec = key_slice.to_vec()
+        if !seen.insert(move key_vec) {
+            fail BencodeError.DuplicateKey { at: key_pos }
         }
-        let key_start_len = parse_byte_string_span(input, mut pos)?
-        let (k_start, k_end) = key_start_len
         let val_start = pos
         skip_value(input, mut pos, 1)?
         let val_end = pos
-        if std.bytes.cmp(input[k_start..k_end], "info") == Ordering.Equal {
-            return (val_start, val_end)
+        if std.bytes.cmp(key_slice, "info") == Ordering.Equal {
+            info_span = .Some((val_start, val_end))
         }
     }
-    fail BencodeError.UnexpectedEof
+    if pos >= input.len() {
+        fail BencodeError.UnexpectedEof
+    }
+    let end_pos = pos
+    pos += 1 // consume closing 'e'
+    if pos != input.len() {
+        fail BencodeError.TrailingBytes { at: pos }
+    }
+    if info_span is .Some(span) {
+        span
+    } else {
+        fail BencodeError.InvalidByte { at: end_pos }
+    }
 }
 
-priv fn parse_value(input: [u8], mut pos: u64, depth: u64) -> Value fails { BencodeError } {
+priv fn parse_value(input: [u8], mut pos: u64, depth: u64, strict: bool) -> Value fails { BencodeError } {
     if depth > MAX_DEPTH {
         fail BencodeError.DepthExceeded
     }
@@ -259,7 +287,7 @@ priv fn parse_value(input: [u8], mut pos: u64, depth: u64) -> Value fails { Benc
         pos += 1
         let items: Vec<Value> = []
         while pos < input.len() && input[pos] != 'e' {
-            items.push(parse_value(input, mut pos, depth + 1)?)
+            items.push(parse_value(input, mut pos, depth + 1, strict)?)
         }
         if pos >= input.len() {
             fail BencodeError.UnexpectedEof
@@ -270,10 +298,27 @@ priv fn parse_value(input: [u8], mut pos: u64, depth: u64) -> Value fails { Benc
     if b == 'd' {
         pos += 1
         let entries: Vec<DictEntry> = []
+        let seen: Set<Vec<u8>> = Set.new()
         while pos < input.len() && input[pos] != 'e' {
+            let key_pos = pos
             let (k_start, k_end) = parse_byte_string_span(input, mut pos)?
             let key = input[k_start..k_end].to_vec()
-            let val = parse_value(input, mut pos, depth + 1)?
+            if strict {
+                if entries.len() > 0 {
+                    let ord = std.bytes.cmp(entries[entries.len() - 1].key, key)
+                    if ord == Ordering.Equal {
+                        fail BencodeError.DuplicateKey { at: key_pos }
+                    }
+                    if ord == Ordering.Greater {
+                        fail BencodeError.UnsortedKey { at: key_pos }
+                    }
+                }
+            } else {
+                if !seen.insert(key.clone()) {
+                    fail BencodeError.DuplicateKey { at: key_pos }
+                }
+            }
+            let val = parse_value(input, mut pos, depth + 1, strict)?
             entries.push(DictEntry { key: move key, value: move val })
         }
         if pos >= input.len() {
@@ -314,8 +359,13 @@ priv fn skip_value(input: [u8], mut pos: u64, depth: u64) fails { BencodeError }
     }
     if b == 'd' {
         pos += 1
+        let seen: Set<Vec<u8>> = Set.new()
         while pos < input.len() && input[pos] != 'e' {
-            let _ = parse_byte_string_span(input, mut pos)?
+            let key_pos = pos
+            let (k_start, k_end) = parse_byte_string_span(input, mut pos)?
+            if !seen.insert(input[k_start..k_end].to_vec()) {
+                fail BencodeError.DuplicateKey { at: key_pos }
+            }
             skip_value(input, mut pos, depth + 1)?
         }
         if pos >= input.len() {
@@ -342,24 +392,27 @@ priv fn parse_int(input: [u8], mut pos: u64) -> i64 fails { BencodeError } {
     if num_slice.len() == 0 {
         fail BencodeError.InvalidInt { at: start }
     }
-    // BEP 3 forbids "-0" and leading zeros like "03" or "-03".
+    // BEP 3 forbids '+', "-0", bare "-", leading zeros ("03", "-03"), and non-ASCII-digit bytes.
+    let first_digit_idx: u64 = 0
     if num_slice[0] == '-' {
-        if num_slice.len() < 2 {
+        if num_slice.len() < 2 || num_slice[1] == '0' {
             fail BencodeError.InvalidInt { at: start }
         }
-        if num_slice[1] == '0' {
+        first_digit_idx = 1
+    } else if num_slice[0] >= '0' && num_slice[0] <= '9' {
+        if num_slice[0] == '0' && num_slice.len() > 1 {
             fail BencodeError.InvalidInt { at: start }
         }
-    } else if num_slice[0] == '0' && num_slice.len() > 1 {
+    } else {
         fail BencodeError.InvalidInt { at: start }
     }
-    let s = try {
-        std.text.from_utf8_slice(num_slice)?
-    } catch {
-        std.Malformed { .. } => fail BencodeError.InvalidInt { at: start },
+    for i in first_digit_idx..num_slice.len() {
+        if num_slice[i] < '0' || num_slice[i] > '9' {
+            fail BencodeError.InvalidInt { at: start }
+        }
     }
     let n = try {
-        std.num.parse_i64(s)?
+        std.num.parse_i64_bytes(num_slice)?
     } catch {
         std.Malformed { .. } => fail BencodeError.InvalidInt { at: start },
         std.Overflow => fail BencodeError.InvalidInt { at: start },
@@ -383,13 +436,8 @@ priv fn parse_byte_string_span(input: [u8], mut pos: u64) -> (u64, u64) fails { 
             fail BencodeError.InvalidByte { at: start + i }
         }
     }
-    let len_str = try {
-        std.text.from_utf8_slice(len_slice)?
-    } catch {
-        std.Malformed { .. } => fail BencodeError.InvalidByte { at: start },
-    }
     let byte_len = try {
-        std.num.parse_u64(len_str)?
+        std.num.parse_u64_bytes(len_slice)?
     } catch {
         std.Malformed { .. } => fail BencodeError.InvalidByte { at: start },
         std.Overflow => fail BencodeError.InvalidByte { at: start },

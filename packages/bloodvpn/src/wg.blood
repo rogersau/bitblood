@@ -1,9 +1,10 @@
 namespace bloodvpn.wg
 
-// Kernel WireGuard interface manager using direct `ip` / `wg` execution (zero shell interpolation).
+// Kernel WireGuard interface manager using direct `ip` / `wg` execution (zero shell interpolation,
+// zero secret files in `/tmp` — private keys are piped directly over stdin to `wg setconf`).
 
 pub fn run_cmd(prog: str, args: Vec<str>, timeout_ms: u64) -> Result<str, str>
-needs { std.sys.Process, std.sys.Clock } {
+needs { std.sys.Process } {
     let cmd = std.sys.command(prog)
     cmd.args = args.clone()
     cmd.stdout = std.sys.Stream.Capture
@@ -11,27 +12,57 @@ needs { std.sys.Process, std.sys.Clock } {
     std.sys.timeout(mut cmd, timeout_ms * 1000000)
 
     match try std.sys.Process.run_status(cmd) {
-        .Ok(out) => {
-            if out.timed_out {
-                return .Err("${prog} timed out after ${timeout_ms}ms")
-            }
-            let stdout_s = out.stdout
-            let stderr_s = out.stderr
-            match out.status {
-                std.sys.Exit.Code { code } => {
-                    if code == 0u8 {
-                        .Ok(stdout_s)
-                    } else {
-                        .Err("${prog} exited with code ${code}: ${stderr_s.trim()}")
-                    }
-                },
-                std.sys.Exit.Signal { number } => {
-                    .Err("${prog} killed by signal ${number}")
-                },
-                _ => .Err("${prog} exited with unknown status"),
+        .Ok(out) => check_cmd_output(prog, move out, timeout_ms),
+        .Err(err) => .Err("failed to execute ${prog}: ${err}"),
+    }
+}
+
+/// Run a command piping `stdin_bytes` directly to its stdin (zero temp files on disk).
+pub fn run_cmd_with_stdin(
+    prog: str,
+    args: Vec<str>,
+    stdin_bytes: [u8],
+    timeout_ms: u64,
+) -> Result<str, str>
+needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, timeout_ms * 1000000)
+
+    let child = match try std.sys.spawn_stdin(cmd) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err("failed to execute ${prog}: ${err}"),
+    }
+    if (try child.write_all(stdin_bytes)) is .Err(err) {
+        std.sys.PipeChild.abort(move child)
+        return .Err("failed writing stdin to ${prog}: ${err}")
+    }
+    match try std.sys.PipeChild.close(move child) {
+        .Ok(out) => check_cmd_output(prog, move out, timeout_ms),
+        .Err(err) => .Err("failed waiting for ${prog}: ${err}"),
+    }
+}
+
+priv fn check_cmd_output(prog: str, move out: std.sys.Output, timeout_ms: u64) -> Result<str, str> {
+    if out.timed_out {
+        return .Err("${prog} timed out after ${timeout_ms}ms")
+    }
+    let stdout_s = out.stdout
+    let stderr_s = out.stderr
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code == 0u8 {
+                .Ok(stdout_s)
+            } else {
+                .Err("${prog} exited with code ${code}: ${stderr_s.trim()}")
             }
         },
-        .Err(err) => .Err("failed to execute ${prog}: ${err}"),
+        std.sys.Exit.Signal { number } => {
+            .Err("${prog} killed by signal ${number}")
+        },
+        _ => .Err("${prog} exited with unknown status"),
     }
 }
 
@@ -61,69 +92,89 @@ pub fn resolve_endpoint_ip(host: str) -> Result<str, str> needs { std.sys.Dns } 
 
 /// Bring up the Linux kernel WireGuard interface, assign addresses, install policy routing
 /// (so local LAN subnets stay reachable while all default traffic uses `wg0`), and write `/etc/resolv.conf`.
+/// Rolls back interface & policy rules on any partial failure.
 pub fn bring_up(
-    cfg: bloodvpn_proto.wg_conf.WgConfig,
+    config: bloodvpn_proto.wg_conf.WgConfig,
     resolved_endpoint_ip: str,
     lan_subnets: Vec<str>,
 ) -> Result<(), str>
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let iface = cfg.interface_name.clone()
+needs { std.sys.Fs, std.sys.Process } {
+    let iface = config.interface_name.clone()
     if !bloodvpn_proto.wg_conf.validate_iface_name(iface) {
         return .Err("invalid WireGuard interface name '${iface}'")
     }
 
-    // Best-effort remove stale interface from prior crash.
-    let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+    // Best-effort remove stale interface & policy rules from prior crash.
+    teardown(iface, config.fwmark)
 
     // 1. Create kernel WireGuard link.
     let _ = run_cmd("ip", ["link", "add", "dev", iface.clone(), "type", "wireguard"], 5000)?
 
-    // 2. Write temporary `wg setconf` file (0600) and apply to kernel interface, then delete immediately.
-    let setconf_path = "/tmp/bloodvpn_${iface}.conf"
-    let setconf_text = bloodvpn_proto.wg_conf.render_wg_setconf(cfg, resolved_endpoint_ip)
+    // 2. Pipe `wg setconf` directly over stdin (`wg setconf <iface> /dev/stdin`) — private key never hits disk!
+    let setconf_text = bloodvpn_proto.wg_conf.render_wg_setconf(config, resolved_endpoint_ip)
     let setconf_bytes = std.bytes.of_str(setconf_text)
-    let write_res = try std.sys.Fs.write(setconf_path, setconf_bytes)
-    if write_res is .Err(err) {
-        let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
-        return .Err("failed to write temporary wg setconf: ${err}")
-    }
-    let setconf_res = run_cmd("wg", ["setconf", iface.clone(), setconf_path.clone()], 5000)
-    let _ = try std.sys.Fs.remove(setconf_path)
-    if setconf_res is .Err(err) {
-        let _ = run_cmd("ip", ["link", "del", "dev", iface.clone()], 3000)
+    if run_cmd_with_stdin("wg", ["setconf", iface.clone(), "/dev/stdin"], setconf_bytes.view_of(), 5000) is .Err(err) {
+        teardown(iface, config.fwmark)
         return .Err(err)
     }
 
     // 3. Assign interface IPv4 / IPv6 addresses.
     let has_v4 = false
     let has_v6 = false
-    for i in 0..cfg.addresses.len() {
-        let addr = cfg.addresses[i].clone()
+    for i in 0..config.addresses.len() {
+        let addr = config.addresses[i].clone()
         if addr.contains(":") {
             has_v6 = true
-            let _ = run_cmd("ip", ["-6", "addr", "add", addr, "dev", iface.clone()], 5000)?
+            if run_cmd("ip", ["-6", "addr", "add", addr, "dev", iface.clone()], 5000) is .Err(err) {
+                teardown(iface, config.fwmark)
+                return .Err(err)
+            }
         } else {
             has_v4 = true
-            let _ = run_cmd("ip", ["addr", "add", addr, "dev", iface.clone()], 5000)?
+            if run_cmd("ip", ["addr", "add", addr, "dev", iface.clone()], 5000) is .Err(err) {
+                teardown(iface, config.fwmark)
+                return .Err(err)
+            }
         }
     }
 
     // 4. Set MTU and bring link UP.
-    let _ = run_cmd("ip", ["link", "set", "mtu", "${cfg.mtu}", "up", "dev", iface.clone()], 5000)?
+    if run_cmd("ip", ["link", "set", "mtu", "${config.mtu}", "up", "dev", iface.clone()], 5000) is .Err(err) {
+        teardown(iface, config.fwmark)
+        return .Err(err)
+    }
 
     // 5. Policy routing table (`fwmark`, e.g., 51820):
     //    - Route all unmarked traffic via `wg0` (`ip rule add not fwmark 51820 table 51820`)
     //    - Keep `suppress_prefixlength 0` in main table so local container bridge & LAN routes still work!
-    let table = "${cfg.fwmark}"
+    let table = "${config.fwmark}"
     if has_v4 {
-        let _ = run_cmd("ip", ["-4", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000)?
-        let _ = run_cmd("ip", ["-4", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000)?
-        let _ = run_cmd("ip", ["-4", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000)?
+        if run_cmd("ip", ["-4", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
+        if run_cmd("ip", ["-4", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
+        if run_cmd("ip", ["-4", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
     }
     if has_v6 {
-        let _ = run_cmd("ip", ["-6", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000)
-        let _ = run_cmd("ip", ["-6", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000)
-        let _ = run_cmd("ip", ["-6", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000)
+        if run_cmd("ip", ["-6", "route", "replace", "default", "dev", iface.clone(), "table", table.clone()], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
+        if run_cmd("ip", ["-6", "rule", "add", "not", "fwmark", table.clone(), "table", table.clone()], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
+        if run_cmd("ip", ["-6", "rule", "add", "table", "main", "suppress_prefixlength", "0"], 5000) is .Err(err) {
+            teardown(iface, config.fwmark)
+            return .Err(err)
+        }
     }
 
     // 6. Optional explicit LAN subnet routes via main gateway if `ip route` exposes a default gw.
@@ -141,7 +192,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // 7. Write VPN DNS servers to `/etc/resolv.conf` in-place (truncating the bind-mounted file
     //    rather than atomic temp+rename, which fails with EBUSY on Docker `/etc/resolv.conf`),
     //    eliminating Docker's host-leaking `127.0.0.11` resolver for both BloodVPN and sidecars.
-    let dns_list = cfg.dns.clone()
+    let dns_list = config.dns.clone()
     if dns_list.len() == 0 {
         dns_list.push("1.1.1.1")
     }
@@ -150,21 +201,31 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
         resolv.push("nameserver ${dns_list[i]}\n")
     }
     let rbytes = std.bytes.of_str(resolv)
-    match try std.sys.Fs.open("/etc/resolv.conf", std.sys.OpenHow.ReadWriteCreateTrunc) {
+    let resolv_err: Option<str> = match try std.sys.Fs.open("/etc/resolv.conf", std.sys.OpenHow.ReadWriteCreateTrunc) {
         .Ok(rfd) => {
             defer std.sys.Fs.close_quiet(move rfd)
-            let _ = try std.sys.Fs.write_all(rfd, rbytes)
+            match try std.sys.Fs.write_all(rfd, rbytes) {
+                .Ok(_) => .None,
+                .Err(err) => .Some("write /etc/resolv.conf failed: ${err}"),
+            }
         },
-        .Err(_) => {
-            let _ = try std.sys.Fs.write("/etc/resolv.conf", rbytes)
+        .Err(open_err) => {
+            match try std.sys.Fs.write("/etc/resolv.conf", rbytes) {
+                .Ok(_) => .None,
+                .Err(werr) => .Some("update /etc/resolv.conf failed (open: ${open_err}, write: ${werr})"),
+            }
         },
+    }
+    if resolv_err is .Some(msg) {
+        teardown(iface, config.fwmark)
+        return .Err(msg)
     }
 
     .Ok(())
 }
 
 /// Find the container's default IPv4 gateway (`via <ip> dev <dev>`) from `ip -4 route show default`.
-priv fn find_default_gw_v4() -> Option<(str, str)> needs { std.sys.Process, std.sys.Clock } {
+priv fn find_default_gw_v4() -> Option<(str, str)> needs { std.sys.Process } {
     let .Ok(out) = run_cmd("ip", ["-4", "route", "show", "default"], 3000) else {
         return .None
     }
@@ -188,7 +249,7 @@ priv fn find_default_gw_v4() -> Option<(str, str)> needs { std.sys.Process, std.
 }
 
 /// Cleanly remove policy routing rules and delete the WireGuard interface.
-pub fn teardown(iface: str, fwmark: u32) needs { std.sys.Process, std.sys.Clock } {
+pub fn teardown(iface: str, fwmark: u32) needs { std.sys.Process } {
     let table = "${fwmark}"
     let _ = run_cmd("ip", ["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"], 3000)
     let _ = run_cmd("ip", ["-4", "rule", "del", "not", "fwmark", table.clone(), "table", table.clone()], 3000)
@@ -199,7 +260,7 @@ pub fn teardown(iface: str, fwmark: u32) needs { std.sys.Process, std.sys.Clock 
 
 /// Query live WireGuard handshake & RX/TX byte counters via `wg show <iface> dump`.
 pub fn poll_stats(iface: str) -> Option<bloodvpn_proto.wg_conf.WgInterfaceStats>
-needs { std.sys.Process, std.sys.Clock } {
+needs { std.sys.Process } {
     match run_cmd("wg", ["show", iface.clone(), "dump"], 3000) {
         .Ok(dump) => bloodvpn_proto.wg_conf.parse_wg_dump(dump),
         .Err(_) => .None,

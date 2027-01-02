@@ -990,3 +990,107 @@ test "Multi-user RBAC matrix, password hashing, API keys, trusted-proxy SSO, and
         assert loaded.find_user("legacy").is_none()
     }
 }
+
+test "Stream RFC 7233 HEAD/invalid Range, Search kind & redaction, and Auth strict loader & Show redaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_ssa_reg_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Stream: HEAD ignores Range (200); GET ignores invalid/unsupported/multi-range (200); unsatisfiable returns 416
+        let dl_dir = tmp.join("dl")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        let payload = build_pattern_bytes(4096, 9u8)
+        std.sys.Fs.write(std.path.join(dl_dir, "clip.mp4"), payload.clone())?
+        let raw_t = bitblood_proto.metainfo.build_single_file_torrent("clip.mp4", payload, 16384, .None)
+
+        let cfg = bitblood.config.DaemonConfig {
+            config_dir: tmp.path(),
+            download_dir: dl_dir,
+            incomplete_dir: tmp.join("inc")?,
+            incomplete_dir_enabled: false,
+        }
+        let eng = bitblood.engine.EngineState.new(cfg, "")
+        let added = eng.add_torrent_bytes(raw_t, .None, false, [])?
+        let shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let r_head_rng = bitblood.stream.handle_stream_request(
+            shared,
+            added.id,
+            0,
+            make_test_http_request(http.Method.Head, "/stream/1/0", "Range: bytes=99999-999999\r\n")?,
+        )
+        assert r_head_rng.status == 200u16
+        assert r_head_rng.header("Content-Length") == .Some("4096")
+
+        let r_bad_unit = bitblood.stream.handle_stream_request(
+            shared,
+            added.id,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "Range: items=0-10\r\n")?,
+        )
+        assert r_bad_unit.status == 200u16
+
+        let r_multi = bitblood.stream.handle_stream_request(
+            shared,
+            added.id,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "Range: bytes=0-10, 20-30\r\n")?,
+        )
+        assert r_multi.status == 200u16
+
+        let r_unsat = bitblood.stream.handle_stream_request(
+            shared,
+            added.id,
+            0,
+            make_test_http_request(http.Method.Get, "/stream/1/0", "Range: bytes=99999-\r\n")?,
+        )
+        assert r_unsat.status == 416u16
+
+        // 2. Search: IndexerConfig.kind round-trip, to_public_json redaction, Show redaction, URL secret redaction
+        let idx_cfg = bitblood.search.IndexersConfig {
+            indexers: [
+                bitblood.search.IndexerConfig {
+                    id: "nzb1",
+                    name: "My Newznab",
+                    kind: "newznab",
+                    url: "https://nzb.example/api",
+                    api_key: "super-secret-indexer-key",
+                    enabled: true,
+                    categories: ["2000"],
+                },
+            ],
+        }
+        bitblood.search.save_indexers_config(tmp.path(), idx_cfg)?
+        let idx_loaded = bitblood.search.load_indexers_config(tmp.path())
+        assert idx_loaded.indexers.len() == 1
+        assert idx_loaded.indexers[0].kind == "newznab"
+        assert idx_loaded.indexers[0].api_key == "super-secret-indexer-key"
+
+        let pub_json = idx_loaded.to_public_json()
+        assert !pub_json.contains("super-secret-indexer-key")
+        assert pub_json.contains("\"api_key_configured\":true")
+        assert pub_json.contains("\"kind\":\"newznab\"")
+        let idx_shown = "${idx_loaded.indexers[0]}"
+        assert !idx_shown.contains("super-secret-indexer-key")
+
+        let redacted_u = bitblood.search.redact_url_secrets("https://alice:pw123@idx.example/api?t=search&apikey=SECRET99&q=linux")
+        assert !redacted_u.contains("pw123")
+        assert !redacted_u.contains("SECRET99")
+        assert redacted_u.contains("<redacted>")
+
+        // 3. Auth: load_auth_store_strict fails closed on corrupt users.json & Show redacts secrets
+        let corrupt_dir = tmp.join("corrupt_auth")?
+        std.sys.Fs.make_dir_all(corrupt_dir)?
+        std.sys.Fs.write(std.path.join(corrupt_dir, "users.json"), std.bytes.of_str("{broken"))?
+        assert (try bitblood.auth.load_auth_store_strict(corrupt_dir)) is .Err(_)
+
+        let st_ok = bitblood.auth.AuthStore.default()
+        let u = st_ok.add_user("bob", "bob-pass", bitblood.auth.UserRole.User, "/data/bob")?
+        let (krec, _) = st_ok.create_api_key("bob", "cli")?
+        let u_shown = "${u}"
+        let k_shown = "${krec}"
+        assert !u_shown.contains(u.password_hash)
+        assert !k_shown.contains(krec.key_hash)
+    }
+}

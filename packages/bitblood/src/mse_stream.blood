@@ -4,6 +4,7 @@ namespace bitblood.mse_stream
 // Wraps Blood's linear TCP `std.os.Fd` using `bitblood_proto.mse` (768-bit DH, SHA-1 KDF, RC4-1024).
 
 pub const DEFAULT_MSE_TIMEOUT_MS: u64 = 10000
+pub const DEFAULT_MSE_WRITE_TIMEOUT_MS: u64 = 10000
 pub const DEFAULT_DH_PRIVATE_KEY_LEN: u64 = 20 // 160-bit BEP 8 recommended exponent
 pub const MAX_OUTBOUND_PAD_LEN: u64 = 32       // Bounded random padding <= MAX_PAD_LEN (512)
 pub const BT_HEADER_LEN: u64 = 20
@@ -59,7 +60,7 @@ pub fn MseTcpStream.new_encrypted(
     MseTcpStream {
         fd: move fd,
         encrypted: enc,
-        cipher: cipher,
+        cipher: cipher.clone(),
         read_buf: std.bytes.Bytes.new(),
         tx_enc_buf: std.bytes.Bytes.new(),
     }
@@ -75,35 +76,27 @@ pub fn MseTcpStream.fd_borrow(s: MseTcpStream) -> std.os.BorrowedFd {
     s.fd.borrow()
 }
 
-/// Encrypt (if active) and transmit all bytes in `data` over the underlying TCP socket.
-/// Zero-copy in plaintext mode; reuses an internal buffer in RC4 mode.
+/// Encrypt (if active) and transmit all bytes in `data` over the underlying TCP socket
+/// with a bounded write timeout so stalled zero-window peers cannot hang shutdown.
 pub fn MseTcpStream.write_all(mut s: MseTcpStream, data: [u8])
-needs { std.sys.Net }
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 fails { MseStreamError } {
     if data.len() == 0 {
         return
     }
     if !s.encrypted {
-        try {
-            std.sys.Net.send(s.fd, data)?
-        } catch {
-            err => fail MseStreamError.Io { err: err },
-        }
+        send_slice_with_timeout(s.fd, data, DEFAULT_MSE_WRITE_TIMEOUT_MS)?
         return
     }
     s.cipher.encrypt_into_bytes(data, mut s.tx_enc_buf)
-    try {
-        std.sys.Net.send(s.fd, s.tx_enc_buf.view_of())?
-    } catch {
-        err => fail MseStreamError.Io { err: err },
-    }
+    send_bytes_with_timeout(s.fd, s.tx_enc_buf, DEFAULT_MSE_WRITE_TIMEOUT_MS)?
 }
 
 /// Zero-copy scatter-gather write of two slices (`a` then `b`, e.g., 13-byte Piece header +
 /// block payload) via `std.sys.Net.send_vectored2` on plaintext streams (eliminating intermediate
 /// concatenation buffers). Falls back cleanly to RC4 encryption on encrypted streams.
 pub fn MseTcpStream.write_vectored2_all(mut s: MseTcpStream, a: [u8], b: [u8])
-needs { std.sys.Net }
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 fails { MseStreamError } {
     let alen = a.len()
     let blen = b.len()
@@ -118,32 +111,42 @@ fails { MseStreamError } {
         s.tx_enc_buf.with_vec { mut v =>
             s.cipher.encrypt_in_place_vec(mut v, 0, total)
         }
-        try {
-            std.sys.Net.send(s.fd, s.tx_enc_buf.view_of())?
-        } catch {
-            err => fail MseStreamError.Io { err: err },
-        }
+        send_bytes_with_timeout(s.fd, s.tx_enc_buf, DEFAULT_MSE_WRITE_TIMEOUT_MS)?
         return
+    }
+    let deadline_ms = now_mono_ms() + DEFAULT_MSE_WRITE_TIMEOUT_MS
+    let was_nb = set_nonblocking_best_effort(s.fd, true)
+    defer {
+        if was_nb {
+            let _ = set_nonblocking_best_effort(s.fd, false)
+        }
     }
     let off_a: u64 = 0
     let off_b: u64 = 0
     while off_a < alen || off_b < blen {
         let sa = a[off_a..alen]
         let sb = b[off_b..blen]
-        let n = try {
-            std.sys.Net.send_vectored2(s.fd, sa, sb)?
-        } catch {
-            err => fail MseStreamError.Io { err: err },
-        }
-        if n == 0 {
-            fail MseStreamError.Eof
-        }
-        let rem_a = alen - off_a
-        if n <= rem_a {
-            off_a += n
-        } else {
-            off_a = alen
-            off_b += (n - rem_a)
+        let res = try std.sys.Net.send_vectored2(s.fd, sa, sb)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail MseStreamError.Eof
+                }
+                let rem_a = alen - off_a
+                if n <= rem_a {
+                    off_a += n
+                } else {
+                    off_a = alen
+                    off_b += (n - rem_a)
+                }
+            },
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock {
+                    wait_writable_deadline(s.fd, deadline_ms)?
+                    continue
+                }
+                fail MseStreamError.Io { err: err.clone() }
+            },
         }
     }
 }
@@ -159,7 +162,7 @@ pub fn MseTcpStream.send_plaintext_header_and_file(
     file_off: u64,
     len: u64,
 ) -> bool
-needs { std.sys.Fs, std.sys.Net }
+needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
 fails { MseStreamError } {
     if s.encrypted || len == 0 {
         return false
@@ -167,26 +170,25 @@ fails { MseStreamError } {
     let .Some(nfd) = std.sys.Fs.native_fd(file_fd) else {
         return false
     }
-    try {
-        std.sys.Net.send(s.fd, hdr)?
-    } catch {
-        err => fail MseStreamError.Io { err: err },
+    let deadline_ms = now_mono_ms() + DEFAULT_MSE_WRITE_TIMEOUT_MS
+    send_slice_deadline(s.fd, hdr, deadline_ms)?
+    let was_nb = set_nonblocking_best_effort(s.fd, true)
+    defer {
+        if was_nb {
+            let _ = set_nonblocking_best_effort(s.fd, false)
+        }
     }
     let sent: u64 = 0
     while sent < len {
-        let sf_opt = try {
-            std.sys.Net.try_sendfile_os(s.fd, nfd, file_off + sent, len - sent)?
-        } catch {
-            err => fail MseStreamError.Io { err: err },
-        }
-        match sf_opt {
-            .Some(n) => {
+        let sf_res = try std.sys.Net.try_sendfile_os(s.fd, nfd, file_off + sent, len - sent)
+        match move sf_res {
+            .Ok(.Some(n)) => {
                 if n == 0 {
                     fail MseStreamError.Eof
                 }
                 sent += n
-            }
-            .None => {
+            },
+            .Ok(.None) => {
                 // Platform declined sendfile mid-stream: finish remaining bytes via read_at + send
                 // so the framed TCP stream never desynchronizes.
                 let fallback = std.bytes.Bytes.with_capacity(len - sent)
@@ -200,15 +202,18 @@ fails { MseStreamError } {
                     if rd == 0 {
                         fail MseStreamError.Eof
                     }
-                    try {
-                        std.sys.Net.send(s.fd, fallback.view_of())?
-                    } catch {
-                        err => fail MseStreamError.Io { err: err },
-                    }
+                    send_bytes_deadline_already_nb(s.fd, fallback, deadline_ms)?
                     sent += rd
                 }
                 return true
-            }
+            },
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock {
+                    wait_writable_deadline(s.fd, deadline_ms)?
+                    continue
+                }
+                fail MseStreamError.Io { err: err.clone() }
+            },
         }
     }
     true
@@ -216,7 +221,7 @@ fails { MseStreamError } {
 
 /// Encrypt `buf` IN PLACE (if RC4 active) and transmit all bytes with zero copies and zero allocations.
 pub fn MseTcpStream.write_all_bytes_mut(mut s: MseTcpStream, mut buf: std.bytes.Bytes)
-needs { std.sys.Net }
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 fails { MseStreamError } {
     let n = buf.len()
     if n == 0 {
@@ -227,11 +232,7 @@ fails { MseStreamError } {
             s.cipher.encrypt_in_place_vec(mut v, 0, n)
         }
     }
-    try {
-        std.sys.Net.send(s.fd, buf.view_of())?
-    } catch {
-        err => fail MseStreamError.Io { err: err },
-    }
+    send_bytes_with_timeout(s.fd, buf, DEFAULT_MSE_WRITE_TIMEOUT_MS)?
 }
 
 /// Zero-copy receive directly into `dst` using a caller-owned persistent `Poller`.
@@ -263,7 +264,7 @@ fails { MseStreamError } {
     let avail: u64 = try {
         std.sys.Net.readable(s.fd)?
     } catch {
-        _ => 0,
+        std.sys.IoError { .. } => 0,
     }
     if avail == 0 {
         poll_events.clear()
@@ -304,7 +305,7 @@ pub fn MseTcpStream.read(
     max_bytes: u64,
     timeout_ms: u64,
 ) -> Vec<u8>
-needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+needs { std.sys.Net, std.sys.Poll }
 fails { MseStreamError } {
     if max_bytes == 0 {
         return []
@@ -318,22 +319,21 @@ fails { MseStreamError } {
         return out
     }
 
-    // 2. Wait for the socket to become readable up to `timeout_ms`.
-    if timeout_ms > 0 {
-        let avail: u64 = try {
-            std.sys.Net.readable(s.fd)?
+    // 2. Wait for the socket to become readable up to `eff_timeout` (never block forever on 0).
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
+    let avail: u64 = try {
+        std.sys.Net.readable(s.fd)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if avail == 0 {
+        let ready = try {
+            bitblood.tracker.wait_readable(s.fd, eff_timeout)?
         } catch {
-            _ => 0,
+            err => fail MseStreamError.Io { err: err },
         }
-        if avail == 0 {
-            let ready = try {
-                bitblood.tracker.wait_readable(s.fd, timeout_ms)?
-            } catch {
-                err => fail MseStreamError.Io { err: err },
-            }
-            if !ready {
-                fail MseStreamError.Timeout
-            }
+        if !ready {
+            fail MseStreamError.Timeout
         }
     }
 
@@ -430,17 +430,17 @@ pub fn connect_mse_initiator_with_ia(
 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { MseStreamError } {
     let res = try initiator_handshake_inner(fd, info_hash, policy, initial_payload, timeout_ms)
-    match res {
+    match move res {
         .Ok((cipher_opt, leftover)) => {
-            let (is_enc, cval) = if cipher_opt is .Some(c) {
-                (c.is_encrypted(), c)
+            let (is_enc, cval) = if move cipher_opt is .Some(c) {
+                (c.is_encrypted(), move c)
             } else {
                 (false, bitblood_proto.mse.MseCipher.plaintext())
             }
             MseTcpStream {
                 fd: move fd,
                 encrypted: is_enc,
-                cipher: cval,
+                cipher: move cval,
                 read_buf: move leftover,
                 tx_enc_buf: std.bytes.Bytes.new(),
             }
@@ -463,21 +463,23 @@ pub fn dial_mse_initiator(
 ) -> MseTcpStream
 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { MseStreamError } {
+    dial_mse_initiator_bound(.None, addr, info_hash, policy, timeout_ms)?
+}
+
+/// Dial `addr` (optionally binding outbound source IP to `local_bind_ip` for VPN kill-switch)
+/// and establish an `MseTcpStream`. Under `Preferred` or `Tolerated`, opens a fresh plaintext
+/// connection (bound to the SAME `local_bind_ip`) if the peer rejects or does not speak MSE.
+pub fn dial_mse_initiator_bound(
+    local_bind_ip: Option<[u8; 4]>,
+    addr: std.sys.SocketAddr,
+    info_hash: [u8; 20],
+    policy: bitblood_proto.mse.EncryptionPolicy,
+    timeout_ms: u64,
+) -> MseTcpStream
+needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+fails { MseStreamError } {
     let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_MSE_TIMEOUT_MS }
-    let ts = std.os.Timespec {
-        sec: (eff_timeout / 1000).to_i64(),
-        nsec: ((eff_timeout % 1000) * 1000000).to_i64(),
-    }
-    let fd1 = try {
-        std.sys.Net.connect(addr, .Some(ts))?
-    } catch {
-        err => {
-            if err.kind == std.sys.IoKind.TimedOut {
-                fail MseStreamError.Timeout
-            }
-            fail MseStreamError.Io { err: err }
-        }
-    }
+    let fd1 = connect_tcp_optional_bind(local_bind_ip, addr, eff_timeout)?
 
     let mse_res = try connect_mse_initiator(move fd1, info_hash, policy, eff_timeout)
     match move mse_res {
@@ -487,18 +489,45 @@ fails { MseStreamError } {
                 fail err
             }
             // Peer rejected MSE under Preferred/Tolerated: open a clean plaintext TCP connection.
-            let fd2 = try {
-                std.sys.Net.connect(addr, .Some(ts))?
-            } catch {
-                io_err => {
-                    if io_err.kind == std.sys.IoKind.TimedOut {
-                        fail MseStreamError.Timeout
-                    }
-                    fail MseStreamError.Io { err: io_err }
-                }
-            }
+            let fd2 = connect_tcp_optional_bind(local_bind_ip, addr, eff_timeout)?
             MseTcpStream.new_plaintext(move fd2)
         }
+    }
+}
+
+priv fn connect_tcp_optional_bind(
+    local_bind_ip: Option<[u8; 4]>,
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { MseStreamError } {
+    if local_bind_ip is .Some(bip) {
+        let local_sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bip), 0u16)
+        try {
+            return bitblood.netbind.connect_tcp_from_addr(local_sa, addr, timeout_ms)?
+        } catch {
+            io_err => {
+                if io_err.kind == std.sys.IoKind.TimedOut {
+                    fail MseStreamError.Timeout
+                }
+                fail MseStreamError.Io { err: io_err }
+            },
+        }
+    }
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    }
+    try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.TimedOut {
+                fail MseStreamError.Timeout
+            }
+            fail MseStreamError.Io { err: err }
+        },
     }
 }
 
@@ -521,17 +550,17 @@ pub fn accept_mse_responder(
 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
 fails { MseStreamError } {
     let res = try responder_handshake_inner(fd, known_info_hashes, policy, timeout_ms)
-    match res {
+    match move res {
         .Ok((cipher_opt, matched_ih, initial_payload, leftover)) => {
-            let (is_enc, cval) = if cipher_opt is .Some(c) {
-                (c.is_encrypted(), c)
+            let (is_enc, cval) = if move cipher_opt is .Some(c) {
+                (c.is_encrypted(), move c)
             } else {
                 (false, bitblood_proto.mse.MseCipher.plaintext())
             }
             let stream = MseTcpStream {
                 fd: move fd,
                 encrypted: is_enc,
-                cipher: cval,
+                cipher: move cval,
                 read_buf: move leftover,
                 tx_enc_buf: std.bytes.Bytes.new(),
             }
@@ -569,16 +598,19 @@ fails { MseStreamError } {
     } catch {
         err => fail MseStreamError.Mse { err: err },
     }
-    send_raw(fd, step1_msg)?
+    send_raw(fd, step1_msg, deadline_ms)?
 
-    // Step 2: Receive Responder's PubB (96 bytes) — or detect plaintext BT banner on first 20 bytes.
+    // Step 2: Receive Responder's PubB (96 bytes).
+    // If peer sends plaintext `\x13BitTorrent protocol` AFTER we already transmitted PubA||PadA,
+    // this socket's peer receive stream is desynchronized — fail MSE cleanly so callers like
+    // `dial_mse_initiator` close this socket and open a fresh plaintext connection!
     let rx = std.bytes.Bytes.with_capacity(1024)
     recv_at_least(fd, mut rx, BT_HEADER_LEN, deadline_ms)?
     if starts_with_bt_protocol_header(rx.view_of()) {
         if policy == bitblood_proto.mse.EncryptionPolicy.Required {
             fail MseStreamError.PlaintextRejectedByPolicy
         }
-        return (.None, move rx)
+        fail MseStreamError.Mse { err: bitblood_proto.mse.MseError.InvalidPublicKey }
     }
     recv_at_least(fd, mut rx, bitblood_proto.mse.DH_BYTES, deadline_ms)?
     let pub_b = try {
@@ -607,7 +639,7 @@ fails { MseStreamError } {
     } catch {
         err => fail MseStreamError.Mse { err: err },
     }
-    send_raw(fd, step3.message)?
+    send_raw(fd, step3.message, deadline_ms)?
 
     // Step 4: Receive PadB || ENCRYPT_B(VC || crypto_select || len(PadD) || PadD).
     let max_step4_buf = bitblood_proto.mse.MAX_PAD_LEN + 14 + bitblood_proto.mse.MAX_PAD_LEN + 1024
@@ -618,7 +650,7 @@ fails { MseStreamError } {
             step3.dec_b,
             policy,
         )
-        match parsed {
+        match move parsed {
             .Ok(res) => {
                 rx.consume(res.bytes_consumed)
                 let cipher = bitblood_proto.mse.MseCipher.new(
@@ -631,7 +663,7 @@ fails { MseStreamError } {
                     let dec_tail = cipher.decrypt_bytes(rx.view_of())
                     leftover.push_bytes(dec_tail)
                 }
-                return (.Some(cipher), move leftover)
+                return (.Some(move cipher), move leftover)
             }
             .Err(bitblood_proto.mse.MseError.ShortBuffer) => {
                 if rx.len() >= max_step4_buf {
@@ -694,7 +726,7 @@ fails { MseStreamError } {
     } catch {
         err => fail MseStreamError.Mse { err: err },
     }
-    send_raw(fd, step2_msg)?
+    send_raw(fd, step2_msg, deadline_ms)?
 
     // Step 3 (receive): Locate HASH('req1', S), match info_hash, decrypt VC/PadC/IA.
     let max_step3_buf = bitblood_proto.mse.MAX_PAD_LEN
@@ -725,7 +757,7 @@ fails { MseStreamError } {
                 } catch {
                     err => fail MseStreamError.Mse { err: err },
                 }
-                send_raw(fd, step4.message)?
+                send_raw(fd, step4.message, deadline_ms)?
 
                 let cipher = bitblood_proto.mse.MseCipher.new(
                     step3.crypto_select,
@@ -737,7 +769,7 @@ fails { MseStreamError } {
                     let dec_tail = cipher.decrypt_bytes(rx.view_of())
                     leftover.push_bytes(dec_tail)
                 }
-                return (.Some(cipher), .Some(step3.info_hash), step3.initial_payload.clone(), move leftover)
+                return (.Some(move cipher), .Some(step3.info_hash), step3.initial_payload.clone(), move leftover)
             }
             .Err(bitblood_proto.mse.MseError.ShortBuffer) => {
                 if rx.len() >= max_step3_buf {
@@ -812,11 +844,140 @@ priv fn generate_random_pad() -> Vec<u8> needs { std.sys.Random } fails { MseStr
     }
 }
 
-priv fn send_raw(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { MseStreamError } {
+priv fn send_raw(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    send_slice_deadline(fd, data, deadline_ms)?
+}
+
+priv fn set_nonblocking_best_effort(fd: std.os.Fd, on: bool) -> bool needs { std.sys.Net } {
     try {
-        std.sys.Net.send(fd, data)?
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wait_writable_deadline(
+    fd: std.os.Fd,
+    deadline_ms: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    let now = now_mono_ms()
+    if now >= deadline_ms {
+        fail MseStreamError.Timeout
+    }
+    let rem_ms = std.num.min(deadline_ms - now, 1000)
+    let poller = try {
+        std.sys.Poll.open()?
     } catch {
         err => fail MseStreamError.Io { err: err },
+    }
+    defer {
+        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let n = try {
+        std.sys.Poll.wait(mut poller, mut events, .Some(rem_ms * 1000000))?
+    } catch {
+        err => fail MseStreamError.Io { err: err },
+    }
+    if n == 0 && now_mono_ms() >= deadline_ms {
+        fail MseStreamError.Timeout
+    }
+}
+
+priv fn send_bytes_with_timeout(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    let deadline_ms = now_mono_ms() + timeout_ms
+    let was_nb = set_nonblocking_best_effort(fd, true)
+    defer {
+        if was_nb {
+            let _ = set_nonblocking_best_effort(fd, false)
+        }
+    }
+    send_bytes_deadline_already_nb(fd, tx, deadline_ms)?
+}
+
+priv fn send_bytes_deadline_already_nb(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    let total = tx.len()
+    let sent: u64 = 0
+    while sent < total {
+        let res = try std.sys.Net.send_from(fd, tx, sent)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail MseStreamError.Eof
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock {
+                    wait_writable_deadline(fd, deadline_ms)?
+                    continue
+                }
+                fail MseStreamError.Io { err: err }
+            },
+        }
+    }
+}
+
+priv fn send_slice_with_timeout(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    send_slice_deadline(fd, data, now_mono_ms() + timeout_ms)?
+}
+
+priv fn send_slice_deadline(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MseStreamError } {
+    let total = data.len()
+    if total == 0 {
+        return
+    }
+    let was_nb = set_nonblocking_best_effort(fd, true)
+    defer {
+        if was_nb {
+            let _ = set_nonblocking_best_effort(fd, false)
+        }
+    }
+    let sent: u64 = 0
+    while sent < total {
+        let res = try std.sys.Net.send_vectored2(fd, data[sent..total], [])
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail MseStreamError.Eof
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock {
+                    wait_writable_deadline(fd, deadline_ms)?
+                    continue
+                }
+                fail MseStreamError.Io { err: err }
+            },
+        }
     }
 }
 

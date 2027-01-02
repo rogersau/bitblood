@@ -172,3 +172,40 @@ test "LEDBAT delay-based congestion controller adjusts cwnd, expires base-delay 
     assert base_ctrl.srtt_us > 80000u32 && base_ctrl.srtt_us < 100000u32
     assert base_ctrl.rto_ms() >= 500u32
 }
+
+test "H6 LEDBAT on_ack handles u32::MAX delay and acked_bytes without i64 overflow trap" {
+    let ctrl = bitblood_proto.utp.LedbatController.new(1048576u32, 1048576u32)
+    ctrl.record_delay(0u32, 1000)
+    // Previously `max_step * off_target * eff_acked` overflowed i64 and trapped!
+    let next_cwnd = ctrl.on_ack(std.u32.MAX, 1048576u32, std.u32.MAX, 1050)
+    assert next_cwnd < 1048576u32
+    assert next_cwnd >= ctrl.min_cwnd
+
+    // Extreme controller parameters (u32::MAX target and max_increase_per_rtt) also never overflow!
+    let extreme = bitblood_proto.utp.LedbatController.new(500000u32, std.u32.MAX)
+    extreme.target_delay_us = std.u32.MAX
+    extreme.max_increase_per_rtt = std.u32.MAX
+    extreme.record_delay(0u32, 0)
+    let c_grow = extreme.on_ack(500000u32, 500000u32, 0u32, 10)
+    assert c_grow >= 500000u32 && c_grow <= extreme.max_cwnd
+    let c_shrink = extreme.on_ack(500000u32, 500000u32, std.u32.MAX, 20)
+    assert c_shrink >= extreme.min_cwnd && c_shrink <= extreme.max_cwnd
+}
+
+test "H6 LEDBAT property fuzz: arbitrary delays and acks never trap and respect [min_cwnd, max_cwnd]" {
+    verify.property(seed: 2929, trials: 200) { mut t =>
+        let ctrl = bitblood_proto.utp.LedbatController.new(65536u32, 1048576u32)
+        let now: u64 = 0
+        for _ in 0..8 {
+            let delay = t.draw<u32>()
+            let acked = t.draw<u32>()
+            let inflight = t.draw<u32>()
+            now += t.uint_span(0, 120000)
+            let c = ctrl.on_ack(acked, inflight, delay, now)
+            if c < ctrl.min_cwnd || c > ctrl.max_cwnd {
+                return false
+            }
+        }
+        true
+    }
+}

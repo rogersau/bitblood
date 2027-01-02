@@ -1,0 +1,762 @@
+namespace bitblood_desktop.models
+
+// ============================================================================
+// Connection & Daemon Status
+// ============================================================================
+
+@derive(Eq)
+pub struct ConnectionProfile {
+    pub url: str = "http://127.0.0.1:9091",
+    pub rpc_path: str = "/transmission/",
+    pub username: str = "",
+    pub password: str = "",
+    pub api_key: str = "",
+}
+
+impl std.Show for ConnectionProfile {
+    fn show(p: Self, mut s: str) {
+        s.push("ConnectionProfile { url: ")
+        s.push(std.text.show(p.url))
+        s.push(", rpc_path: ")
+        s.push(std.text.show(p.rpc_path))
+        s.push(", username: ")
+        s.push(std.text.show(p.username))
+        s.push(", password: ")
+        if p.password.is_empty() { s.push("\"\"") } else { s.push("\"<redacted>\"") }
+        s.push(", api_key: ")
+        if p.api_key.is_empty() { s.push("\"\"") } else { s.push("\"<redacted>\"") }
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub enum ConnectionState {
+    Connecting,
+    Live,
+    Polling,
+    Offline { error: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionStats {
+    pub download_speed: u64 = 0,
+    pub upload_speed: u64 = 0,
+    pub active_torrent_count: u64 = 0,
+    pub paused_torrent_count: u64 = 0,
+    pub torrent_count: u64 = 0,
+}
+
+// ============================================================================
+// Session / Settings (full v2.5 parity)
+// ============================================================================
+
+/// Partial session update emitted by SSE `/events`; only present fields are merged.
+@derive(Eq, Show)
+pub struct PartialSessionUpdate {
+    pub alt_speed_enabled: Option<bool> = .None,
+    pub alt_speed_down: Option<u64> = .None,
+    pub alt_speed_up: Option<u64> = .None,
+    pub speed_limit_down: Option<u64> = .None,
+    pub speed_limit_down_enabled: Option<bool> = .None,
+    pub speed_limit_up: Option<u64> = .None,
+    pub speed_limit_up_enabled: Option<bool> = .None,
+    pub download_dir: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct SessionSettings {
+    pub download_dir: str = "",
+    pub incomplete_dir: str = "",
+    pub incomplete_dir_enabled: bool = false,
+    pub rename_partial_files: bool = false,
+    pub start_added_torrents: bool = true,
+    pub speed_limit_down_enabled: bool = false,
+    pub speed_limit_down: u64 = 0,
+    pub speed_limit_up_enabled: bool = false,
+    pub speed_limit_up: u64 = 0,
+    pub alt_speed_enabled: bool = false,
+    pub alt_speed_down: u64 = 50,
+    pub alt_speed_up: u64 = 50,
+    pub alt_speed_time_enabled: bool = false,
+    pub alt_speed_time_begin: u64 = 540,
+    pub alt_speed_time_end: u64 = 1020,
+    pub alt_speed_time_day: u64 = 127,
+    pub download_queue_enabled: bool = true,
+    pub download_queue_size: u64 = 5,
+    pub seed_ratio_limited: bool = false,
+    pub seed_ratio_limit: f64 = 2.0,
+    pub idle_seeding_limit_enabled: bool = false,
+    pub idle_seeding_limit: u64 = 30,
+    pub peer_port: u16 = 33022u16,
+    pub peer_limit_global: u64 = 240,
+    pub peer_limit_per_torrent: u64 = 60,
+    pub encryption: str = "preferred",
+    pub dht_enabled: bool = true,
+    pub pex_enabled: bool = true,
+    pub lpd_enabled: bool = false,
+    pub port_forwarding_enabled: bool = false,
+    pub bind_interface: str = "",
+    pub socks5_enabled: bool = false,
+    pub socks5_host: str = "",
+    pub socks5_port: u16 = 1080u16,
+    pub socks5_username: str = "",
+    pub socks5_password: str = "",
+    pub blocklist_enabled: bool = false,
+    pub blocklist_url: str = "",
+    pub streaming_enabled: bool = true,
+    pub qbit_api_enabled: bool = true,
+    pub script_torrent_done_enabled: bool = false,
+    pub script_torrent_done_filename: str = "",
+    pub webhook_url: str = "",
+}
+
+impl std.Show for SessionSettings {
+    fn show(s: Self, mut out: str) {
+        out.push("SessionSettings { download_dir: ")
+        out.push(std.text.show(s.download_dir))
+        out.push(", incomplete_dir: ")
+        out.push(std.text.show(s.incomplete_dir))
+        out.push(", socks5_password: ")
+        if s.socks5_password.is_empty() { out.push("\"\"") } else { out.push("\"<redacted>\"") }
+        out.push(", .. }")
+    }
+}
+
+// ============================================================================
+// Torrent Models
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TorrentSummary {
+    pub id: u64 = 0,
+    pub hash_string: str = "",
+    pub name: str = "",
+    pub status: u8 = 0u8,
+    pub total_size: u64 = 0,
+    pub left_until_done: u64 = 0,
+    pub percent_done: f64 = 0.0,
+    pub metadata_percent_complete: f64 = 1.0,
+    pub rate_download: u64 = 0,
+    pub rate_upload: u64 = 0,
+    pub eta: i64 = -1,
+    pub uploaded_ever: u64 = 0,
+    pub downloaded_ever: u64 = 0,
+    pub upload_ratio: f64 = 0.0,
+    pub added_date: u64 = 0,
+    pub done_date: u64 = 0,
+    pub peers_connected: u64 = 0,
+    pub queue_position: u64 = 0,
+    pub download_dir: str = "",
+    pub labels: Vec<str> = [],
+    pub error: u64 = 0,
+    pub error_string: str = "",
+    pub is_finished: bool = false,
+    pub is_private: bool = false,
+    pub sequential_download: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct TorrentFileInfo {
+    pub index: u64 = 0,
+    pub name: str = "",
+    pub length: u64 = 0,
+    pub bytes_completed: u64 = 0,
+    pub wanted: bool = true,
+    pub priority: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct TorrentTrackerInfo {
+    pub id: u64 = 0,
+    pub tier: u64 = 0,
+    pub announce: str = "",
+    pub has_announced: bool = false,
+    pub last_announce_succeeded: bool = false,
+    pub last_announce_result: str = "",
+    pub last_announce_peer_count: u64 = 0,
+    pub seeder_count: i64 = -1,
+    pub leecher_count: i64 = -1,
+}
+
+@derive(Eq, Show)
+pub struct TorrentPeerInfo {
+    pub address: str = "",
+    pub port: u16 = 0u16,
+    pub client_name: str = "",
+    pub flag_str: str = "",
+    pub is_incoming: bool = false,
+    pub progress: f64 = 0.0,
+    pub rate_to_client: u64 = 0,
+    pub rate_to_peer: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct TorrentDetail {
+    pub summary: TorrentSummary = TorrentSummary {},
+    pub magnet_link: str = "",
+    pub piece_count: u64 = 0,
+    pub piece_size: u64 = 0,
+    pub download_limited: bool = false,
+    pub download_limit: u64 = 0,
+    pub upload_limited: bool = false,
+    pub upload_limit: u64 = 0,
+    pub seed_ratio_mode: u64 = 0,
+    pub seed_ratio_limit: f64 = 2.0,
+    pub seed_idle_mode: u64 = 0,
+    pub seed_idle_limit: u64 = 30,
+    pub honors_session_limits: bool = true,
+    pub files: Vec<TorrentFileInfo> = [],
+    pub trackers: Vec<TorrentTrackerInfo> = [],
+    pub peers: Vec<TorrentPeerInfo> = [],
+}
+
+@derive(Eq, Show)
+pub struct DaemonSnapshot {
+    pub stats: SessionStats = SessionStats {},
+    pub session: Option<SessionSettings> = .None,
+    pub session_update: Option<PartialSessionUpdate> = .None,
+    pub torrents: Vec<TorrentSummary> = [],
+    pub used_sse: bool = true,
+}
+
+// ============================================================================
+// Create Torrent, Search/Indexers, and RSS Models
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CreateTorrentRequest {
+    pub source_path: str = "",
+    pub output_path: str = "",
+    pub format: str = "v1",
+    pub piece_size: u64 = 0,
+    pub trackers: Vec<str> = [],
+    pub webseeds: Vec<str> = [],
+    pub comment: str = "",
+    pub is_private: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct CreateTorrentResponse {
+    pub output_path: str = "",
+    pub info_hash: str = "",
+}
+
+@derive(Eq)
+pub struct IndexerEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub url: str = "",
+    pub api_key: str = "",
+    pub kind: str = "torznab",
+    pub enabled: bool = true,
+}
+
+impl std.Show for IndexerEntry {
+    fn show(e: Self, mut s: str) {
+        s.push("IndexerEntry { id: ")
+        s.push(std.text.show(e.id))
+        s.push(", name: ")
+        s.push(std.text.show(e.name))
+        s.push(", url: ")
+        s.push(std.text.show(e.url))
+        s.push(", api_key: ")
+        if e.api_key.is_empty() { s.push("\"\"") } else { s.push("\"<redacted>\"") }
+        s.push(", kind: ")
+        s.push(std.text.show(e.kind))
+        s.push(", enabled: ")
+        s.push(std.text.show(e.enabled))
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct AddTorrentOutcome {
+    pub name: str = "",
+    pub duplicate: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct SearchResultItem {
+    pub title: str = "",
+    pub size_bytes: u64 = 0,
+    pub seeders: i64 = -1,
+    pub peers: i64 = -1,
+    pub indexer_name: str = "",
+    pub magnet_uri: str = "",
+    pub download_url: str = "",
+    pub link: str = "",
+    pub category: str = "",
+}
+
+@derive(Eq, Show)
+pub struct RssFeedEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub url: str = "",
+    pub interval_secs: u64 = 900,
+    pub enabled: bool = true,
+    pub last_error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct RssRuleEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub enabled: bool = true,
+    pub must_contain: str = "",
+    pub must_not_contain: str = "",
+    pub use_glob: bool = false,
+    pub download_dir: str = "",
+    pub label: str = "",
+    pub paused: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RssStateSnapshot {
+    pub feeds: Vec<RssFeedEntry> = [],
+    pub rules: Vec<RssRuleEntry> = [],
+}
+
+// ============================================================================
+// UI Enums & Worker IPC Contracts
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum StatusFilter {
+    All,
+    Downloading,
+    Seeding,
+    Queued,
+    Stopped,
+    Error,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortBy {
+    Added,
+    Name,
+    Progress,
+    Size,
+    Down,
+    Up,
+    Ratio,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InspectorTab {
+    Info,
+    Files,
+    Trackers,
+    Peers,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchRssTab {
+    Search,
+    Indexers,
+    Rss,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+@derive(Eq, Show)
+pub struct AddTorrentRequest {
+    pub uri: str = "",
+    pub torrent_paths: Vec<str> = [],
+    pub download_dir: str = "",
+    pub labels: Vec<str> = [],
+    pub paused: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TorrentLimitsUpdate {
+    pub id: u64 = 0,
+    pub download_limited: bool = false,
+    pub download_limit: u64 = 0,
+    pub upload_limited: bool = false,
+    pub upload_limit: u64 = 0,
+    pub seed_ratio_mode: u64 = 0,
+    pub seed_ratio_limit: f64 = 2.0,
+    pub seed_idle_mode: u64 = 0,
+    pub seed_idle_limit: u64 = 30,
+    pub honors_session_limits: bool = true,
+}
+
+@derive(Eq, Show)
+pub enum WorkerCommand {
+    Configure { pub profile: ConnectionProfile, pub conn_epoch: u64 = 0u64 },
+    Refresh { pub force_full: bool, pub inspected_id: Option<u64>, pub conn_epoch: u64 = 0u64 },
+    FetchInspector { pub id: u64, pub conn_epoch: u64 = 0u64 },
+    FetchSession { pub conn_epoch: u64 = 0u64 },
+    SaveSession { pub settings: SessionSettings, pub conn_epoch: u64 = 0u64 },
+    ToggleAltSpeed { pub enabled: bool, pub conn_epoch: u64 = 0u64 },
+    TorrentAction { pub method: str, pub ids: Vec<u64>, pub conn_epoch: u64 = 0u64 },
+    RemoveTorrents { pub ids: Vec<u64>, pub delete_local_data: bool, pub conn_epoch: u64 = 0u64 },
+    AddTorrent { pub req: AddTorrentRequest, pub conn_epoch: u64 = 0u64 },
+    SetFileWanted { pub id: u64, pub file_indices: Vec<u64>, pub wanted: bool, pub conn_epoch: u64 = 0u64 },
+    SetFilePriority { pub id: u64, pub file_index: u64, pub priority: i64, pub conn_epoch: u64 = 0u64 },
+    AddTracker { pub id: u64, pub url: str, pub conn_epoch: u64 = 0u64 },
+    RemoveTracker { pub id: u64, pub tracker_id: u64, pub conn_epoch: u64 = 0u64 },
+    SetSequential { pub id: u64, pub enabled: bool, pub conn_epoch: u64 = 0u64 },
+    SetLabels { pub id: u64, pub labels: Vec<str>, pub conn_epoch: u64 = 0u64 },
+    MoveLocation { pub id: u64, pub location: str, pub move_data: bool, pub conn_epoch: u64 = 0u64 },
+    SaveTorrentLimits { pub update: TorrentLimitsUpdate, pub conn_epoch: u64 = 0u64 },
+    CreateTorrent { pub req: CreateTorrentRequest, pub conn_epoch: u64 = 0u64 },
+    SearchIndexers { pub query: str, pub category: str, pub conn_epoch: u64 = 0u64 },
+    LoadIndexers { pub conn_epoch: u64 = 0u64 },
+    AddIndexer { pub entry: IndexerEntry, pub conn_epoch: u64 = 0u64 },
+    DeleteIndexer { pub id: str, pub conn_epoch: u64 = 0u64 },
+    LoadRss { pub conn_epoch: u64 = 0u64 },
+    AddRssFeed { pub feed: RssFeedEntry, pub conn_epoch: u64 = 0u64 },
+    AddRssRule { pub rule: RssRuleEntry, pub conn_epoch: u64 = 0u64 },
+    DeleteRss { pub kind: str, pub id: str, pub conn_epoch: u64 = 0u64 },
+    PollRss { pub conn_epoch: u64 = 0u64 },
+    Shutdown,
+}
+
+pub fn WorkerCommand.conn_epoch(cmd: WorkerCommand) -> u64 {
+    match cmd {
+        .Configure { conn_epoch, .. } => conn_epoch,
+        .Refresh { conn_epoch, .. } => conn_epoch,
+        .FetchInspector { conn_epoch, .. } => conn_epoch,
+        .FetchSession { conn_epoch, .. } => conn_epoch,
+        .SaveSession { conn_epoch, .. } => conn_epoch,
+        .ToggleAltSpeed { conn_epoch, .. } => conn_epoch,
+        .TorrentAction { conn_epoch, .. } => conn_epoch,
+        .RemoveTorrents { conn_epoch, .. } => conn_epoch,
+        .AddTorrent { conn_epoch, .. } => conn_epoch,
+        .SetFileWanted { conn_epoch, .. } => conn_epoch,
+        .SetFilePriority { conn_epoch, .. } => conn_epoch,
+        .AddTracker { conn_epoch, .. } => conn_epoch,
+        .RemoveTracker { conn_epoch, .. } => conn_epoch,
+        .SetSequential { conn_epoch, .. } => conn_epoch,
+        .SetLabels { conn_epoch, .. } => conn_epoch,
+        .MoveLocation { conn_epoch, .. } => conn_epoch,
+        .SaveTorrentLimits { conn_epoch, .. } => conn_epoch,
+        .CreateTorrent { conn_epoch, .. } => conn_epoch,
+        .SearchIndexers { conn_epoch, .. } => conn_epoch,
+        .LoadIndexers { conn_epoch, .. } => conn_epoch,
+        .AddIndexer { conn_epoch, .. } => conn_epoch,
+        .DeleteIndexer { conn_epoch, .. } => conn_epoch,
+        .LoadRss { conn_epoch, .. } => conn_epoch,
+        .AddRssFeed { conn_epoch, .. } => conn_epoch,
+        .AddRssRule { conn_epoch, .. } => conn_epoch,
+        .DeleteRss { conn_epoch, .. } => conn_epoch,
+        .PollRss { conn_epoch, .. } => conn_epoch,
+        .Shutdown => 0u64,
+    }
+}
+
+@derive(Eq, Show)
+pub enum WorkerEvent {
+    Snapshot { pub snap: DaemonSnapshot, pub conn_epoch: u64 = 0u64 },
+    NotModified { pub used_sse: bool, pub conn_epoch: u64 = 0u64 },
+    ConnectionError { pub message: str, pub conn_epoch: u64 = 0u64 },
+    InspectorLoaded { pub detail: TorrentDetail, pub conn_epoch: u64 = 0u64 },
+    InspectorMissing { pub id: u64, pub conn_epoch: u64 = 0u64 },
+    SessionLoaded { pub settings: SessionSettings, pub conn_epoch: u64 = 0u64 },
+    ActionOk { pub message: str, pub refresh: bool, pub conn_epoch: u64 = 0u64 },
+    ActionErr { pub message: str, pub conn_epoch: u64 = 0u64 },
+    TorrentCreated { pub resp: CreateTorrentResponse, pub conn_epoch: u64 = 0u64 },
+    SearchResults { pub items: Vec<SearchResultItem>, pub conn_epoch: u64 = 0u64 },
+    IndexersLoaded { pub items: Vec<IndexerEntry>, pub conn_epoch: u64 = 0u64 },
+    RssLoaded { pub rss: RssStateSnapshot, pub conn_epoch: u64 = 0u64 },
+}
+
+pub fn WorkerEvent.conn_epoch(ev: WorkerEvent) -> u64 {
+    match ev {
+        .Snapshot { conn_epoch, .. } => conn_epoch,
+        .NotModified { conn_epoch, .. } => conn_epoch,
+        .ConnectionError { conn_epoch, .. } => conn_epoch,
+        .InspectorLoaded { conn_epoch, .. } => conn_epoch,
+        .InspectorMissing { conn_epoch, .. } => conn_epoch,
+        .SessionLoaded { conn_epoch, .. } => conn_epoch,
+        .ActionOk { conn_epoch, .. } => conn_epoch,
+        .ActionErr { conn_epoch, .. } => conn_epoch,
+        .TorrentCreated { conn_epoch, .. } => conn_epoch,
+        .SearchResults { conn_epoch, .. } => conn_epoch,
+        .IndexersLoaded { conn_epoch, .. } => conn_epoch,
+        .RssLoaded { conn_epoch, .. } => conn_epoch,
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+/// Normalize a daemon base URL by trimming whitespace and trailing slashes.
+/// An empty result falls back to the default local Transmission endpoint.
+pub fn normalize_daemon_url(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return "http://127.0.0.1:9091"
+    }
+    let out = trimmed.clone()
+    while out.ends_with("/") {
+        let stripped = std.text.strip_suffix(out, "/") ?? out.clone()
+        if stripped.len() == out.len() {
+            break
+        }
+        out = stripped
+    }
+    if out.is_empty() {
+        "http://127.0.0.1:9091"
+    } else {
+        out
+    }
+}
+
+/// Normalize a base path to a leading- and trailing-slash form (e.g. `"/transmission/"`).
+pub fn normalize_base_url(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return "/transmission/"
+    }
+    let out = if trimmed.starts_with("/") {
+        trimmed.clone()
+    } else {
+        "/${trimmed}"
+    }
+    while out.len() > 1 && out.ends_with("/") {
+        let bs = std.bytes.of_str(out)
+        let shrunk: Option<str> = try {
+            .Some(std.text.from_utf8_slice(bs[0..(bs.len() - 1)])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(s) = shrunk else { break }
+        out = s
+    }
+    if out == "/" {
+        "/"
+    } else {
+        "${out}/"
+    }
+}
+
+pub fn status_label(status: u8) -> str {
+    match status {
+        0u8 => "Stopped",
+        1u8 => "Check Wait",
+        2u8 => "Checking",
+        3u8 => "DL Wait",
+        4u8 => "Downloading",
+        5u8 => "Seed Wait",
+        6u8 => "Seeding",
+        _ => "Unknown",
+    }
+}
+
+pub fn matches_status_filter(t: TorrentSummary, f: StatusFilter) -> bool {
+    match f {
+        .All => true,
+        .Downloading => t.status == 4u8 || t.status == 1u8 || t.status == 2u8,
+        .Seeding => t.status == 6u8 || t.status == 5u8,
+        .Queued => t.status == 3u8 || t.status == 5u8,
+        .Stopped => t.status == 0u8,
+        .Error => t.error != 0 || !t.error_string.is_empty(),
+    }
+}
+
+priv fn trim_decimal_zeros(raw: str) -> str {
+    if !raw.contains(".") {
+        return raw.clone()
+    }
+    let bytes = std.bytes.of_str(raw)
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 48u8 {
+        end = end - 1
+    }
+    if end > 0 && bytes[end - 1] == 46u8 {
+        end = end - 1
+    }
+    let sliced: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes[0..end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if sliced is .Some(s) {
+        s
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn byte_unit(idx: u64) -> str {
+    if idx == 0 {
+        "B"
+    } else if idx == 1 {
+        "KB"
+    } else if idx == 2 {
+        "MB"
+    } else if idx == 3 {
+        "GB"
+    } else if idx == 4 {
+        "TB"
+    } else {
+        "PB"
+    }
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n == 0 {
+        return "0 B"
+    }
+    if n < 1024 {
+        return "${n} B"
+    }
+    let value: f64 = n.to_f64()
+    let idx: u64 = 0
+    while value >= 1024.0 && idx < 5 {
+        value = value / 1024.0
+        idx = idx + 1
+    }
+    let raw = std.text.fmt_f64_fixed(value, 2)
+    let trimmed = trim_decimal_zeros(raw)
+    "${trimmed} ${byte_unit(idx)}"
+}
+
+pub fn fmt_speed(bps: u64) -> str {
+    "${fmt_bytes(bps)}/s"
+}
+
+pub fn fmt_eta(sec: i64) -> str {
+    if sec < 0 {
+        return "-"
+    }
+    let total = sec.to_u64()
+    if total < 60 {
+        return "${total}s"
+    }
+    let m = total / 60
+    if m < 60 {
+        return "${m}m ${total % 60}s"
+    }
+    let h = m / 60
+    if h < 24 {
+        return "${h}h ${m % 60}m"
+    }
+    let d = h / 24
+    "${d}d ${h % 24}h"
+}
+
+pub fn fmt_percent(p: f64) -> str {
+    "${std.text.fmt_f64_fixed(p, 1)}%"
+}
+
+pub fn fmt_ratio(r: f64) -> str {
+    std.text.fmt_f64_fixed(r, 2)
+}
+
+pub fn mins_to_time_str(mins: u64) -> str {
+    let clamped = if mins > 1439 { 1439 } else { mins }
+    let hh = clamped / 60
+    let mm = clamped % 60
+    let hh_s = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let mm_s = if mm < 10 { "0${mm}" } else { "${mm}" }
+    "${hh_s}:${mm_s}"
+}
+
+priv fn parse_u64_or_zero(raw: str) -> u64 {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return 0
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => .None,
+    }
+    if parsed is .Some(v) { v } else { 0 }
+}
+
+pub fn time_str_to_mins(s: str) -> u64 {
+    let parts = s.split(":")
+    let hh = if parts.len() > 0 { parse_u64_or_zero(parts[0]) } else { 0 }
+    let mm = if parts.len() > 1 { parse_u64_or_zero(parts[1]) } else { 0 }
+    if hh > 23 {
+        return 1439
+    }
+    let base = hh * 60
+    if mm > 1439 - base {
+        return 1439
+    }
+    base + mm
+}
+
+pub fn parse_labels_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let trimmed = std.text.trim(part)
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+pub fn parse_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = std.text.trim(line)
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+pub fn format_peer_address(address: str, port: u16) -> str {
+    if address.contains(":") && !address.starts_with("[") {
+        "[${address}]:${port}"
+    } else {
+        "${address}:${port}"
+    }
+}
+
+pub fn media_kind_for_name(name: str) -> Option<MediaKind> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".mp4")
+        || lower.ends_with(".m4v")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".avi")
+    {
+        return .Some(MediaKind.Video)
+    }
+    if lower.ends_with(".mp3")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".opus")
+    {
+        return .Some(MediaKind.Audio)
+    }
+    .None
+}
+
+pub fn build_stream_url(profile: ConnectionProfile, torrent_id: u64, file_index: u64) -> str {
+    let base = normalize_daemon_url(profile.url)
+    let path = normalize_base_url(profile.rpc_path)
+    "${base}${path}stream/${torrent_id}/${file_index}"
+}
+
+pub fn search_result_download_uri(item: SearchResultItem) -> Option<str> {
+    if !item.magnet_uri.is_empty() {
+        return .Some(item.magnet_uri.clone())
+    }
+    if !item.download_url.is_empty() {
+        return .Some(item.download_url.clone())
+    }
+    if !item.link.is_empty() {
+        return .Some(item.link.clone())
+    }
+    .None
+}

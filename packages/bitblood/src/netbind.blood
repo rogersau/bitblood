@@ -83,8 +83,39 @@ pub fn is_valid_interface_name(name: str) -> bool {
     validate_interface_name(name) is .Ok(_)
 }
 
-/// Resolve assigned IPv4 and IPv6 addresses for Linux interface `name` using `/proc/net/if_inet6`
-/// and direct execution of `ip -o addr show dev <name>` (no shell).
+/// Parse `/sys/class/net/<iface>/flags` (hex, e.g. `0x1003`) and `/sys/class/net/<iface>/operstate`
+/// to verify an interface is administratively UP (`IFF_UP = 0x1`) and not operationally down.
+/// Note: Linux loopback (`lo`) and WireGuard (`wg0`) report `operstate == "unknown"` with `IFF_UP` set.
+pub fn is_interface_up_state(flags_text: Option<str>, operstate_text: Option<str>) -> bool {
+    if flags_text is .Some(raw_flags) {
+        let trimmed = std.text.trim(raw_flags)
+        let hex_part = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            let bs = std.bytes.of_str(trimmed)
+            std.text.from_utf8_lossy(bs[2..bs.len()])
+        } else {
+            trimmed
+        }
+        let parsed_opt = parse_hex_u64(hex_part)
+        let .Some(flags_val) = parsed_opt else {
+            return false
+        }
+        // Linux IFF_UP bit = 0x1.
+        if (flags_val & 1u64) == 0u64 {
+            return false
+        }
+    }
+    if operstate_text is .Some(raw_state) {
+        let st = std.text.ascii_lower_str(std.text.trim(raw_state))
+        if st == "down" || st == "lowerlayerdown" || st == "notpresent" || st == "dormant" {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolve assigned IPv4 and IPv6 addresses for Linux interface `name` using `/sys/class/net`,
+/// `/proc/net/if_inet6`, and direct execution of `ip -o addr show dev <name>` (no shell).
+/// Fails closed if the interface is administratively down (`!IFF_UP`) or operationally down.
 pub fn resolve_interface(name: str) -> Result<InterfaceBinding, InterfaceBindError>
 needs { std.sys.Fs, std.sys.Process } {
     let valid_name = match validate_interface_name(name) {
@@ -92,12 +123,27 @@ needs { std.sys.Fs, std.sys.Process } {
         .Err(err) => return .Err(err),
     }
 
+    // 0. Check Linux sysfs interface UP flags & operstate (fail closed if interface is DOWN!).
+    let flags_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/sys/class/net/${valid_name}/flags")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let operstate_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/sys/class/net/${valid_name}/operstate")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if !is_interface_up_state(flags_opt, operstate_opt) {
+        return .Err(InterfaceBindError.InterfaceNotFound { name: valid_name })
+    }
+
     // 1. Read IPv6 address from `/proc/net/if_inet6` when available.
     let proc_ipv6: Option<[u8; 16]> = try {
         let content = std.sys.Fs.read_text("/proc/net/if_inet6")?
         parse_proc_if_inet6(content, valid_name)
     } catch {
-        _ => .None,
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
     }
 
     // 2. Run `ip -o addr show dev <valid_name>` directly without a shell.
@@ -116,6 +162,109 @@ needs { std.sys.Fs, std.sys.Process } {
             })
         }
     }
+}
+
+/// Fail-closed kill-switch IPv4 resolver returning `.Ok(.None)` when `bind_interface` is empty,
+/// `.Ok(.Some(ipv4))` when bound, and `.Err(...)` when the configured interface is down/missing/no-IPv4.
+pub fn resolve_bind_ipv4_opt(bind_interface: str) -> Result<Option<[u8; 4]>, InterfaceBindError>
+needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = std.text.trim(bind_interface)
+    if trimmed.is_empty() {
+        return .Ok(.None)
+    }
+    match resolve_bind_ip_or_fail(trimmed) {
+        .Ok(ip4) => .Ok(.Some(ip4)),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Open an outbound TCP connection bound strictly to `local_addr` (source-IP kill-switch)
+/// with a bounded connect timeout.
+pub fn connect_tcp_from_addr(
+    local_addr: std.sys.SocketAddr,
+    remote_addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> std.os.Fd
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { std.sys.IoError } {
+    let family = if remote_addr.is_v6() { std.sys.IpFamily.V6 } else { std.sys.IpFamily.V4 }
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Stream)?
+    if (try std.sys.Net.bind(fd, local_addr)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { 5000 }
+    let conn_res = try std.sys.Net.connect_fd(fd, remote_addr)
+    match conn_res {
+        .Ok(()) => {
+            if (try std.sys.Net.connect_finish(fd)) is .Err(err) {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
+        },
+        .Err(err) => {
+            let in_progress = match err.kind {
+                std.sys.IoKind.WouldBlock => true,
+                std.sys.IoKind.Other { code } => code == std.os.EINPROGRESS,
+                _ => false,
+            }
+            if !in_progress {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
+            let poller = match try std.sys.Poll.open() {
+                .Ok(p) => move p,
+                .Err(perr) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail perr
+                },
+            }
+            let w_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, w_interest)) is .Err(rerr) {
+                try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+                std.sys.Net.close_quiet(move fd)
+                fail rerr
+            }
+            let deadline_ns = std.sys.Clock.now() + eff_timeout * 1000000
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+            let ready = false
+            while std.sys.Clock.now() < deadline_ns {
+                let rem_ns = deadline_ns - std.sys.Clock.now()
+                events.clear()
+                match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+                    .Ok(n) => {
+                        if n > 0 {
+                            ready = true
+                            break
+                        }
+                    },
+                    .Err(werr) => {
+                        try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+                        std.sys.Net.close_quiet(move fd)
+                        fail werr
+                    },
+                }
+            }
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+            if !ready {
+                std.sys.Net.close_quiet(move fd)
+                fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: "" }
+            }
+            if (try std.sys.Net.connect_finish(fd)) is .Err(ferr) {
+                std.sys.Net.close_quiet(move fd)
+                fail ferr
+            }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    fd
 }
 
 /// Fail-closed kill-switch IPv4 address resolver:
@@ -415,4 +564,17 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
     if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
     if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
     .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0 || bs.len() > 16 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..bs.len() {
+        let .Some(nib) = hex_nibble(bs[i]) else { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
 }

@@ -3,9 +3,20 @@
 #
 # Usage:
 #   1. For PIA: set PIA_USER / PIA_PASS in .env (zero .conf file needed!)
-#      Or for AirVPN / Proton / custom: drop wg0.conf at ./vpn/wg0.conf and set VPN_PROVIDER=custom
+#      Or for AirVPN / Proton / custom: drop wg0.conf at ./vpn/wg0.conf and set BOTH
+#      VPN_PROVIDER=custom and WIREGUARD_CONF=/vpn/wg0.conf (WIREGUARD_CONF is required alongside VPN_PROVIDER=custom).
 #   2. Set FIREWALL_OUTBOUND_SUBNETS to your LAN CIDR (e.g. 192.168.88.0/24)
-#   3. Run: docker compose -f docker-compose.vpn.yml up -d --build
+#   3. Bind mounts are owned by non-root BitBlood (1000:1000) — on first start run:
+#      mkdir -p config data && chown -R 1000:1000 config data
+#   4. Run: docker compose -f docker-compose.vpn.yml up -d --build
+#
+# Published ports are restricted to 127.0.0.1 by default; change to 0.0.0.0:... only if remote access is intended.
+# Inbound peer / dynamic port-forwarding notes:
+#   - PIA (VPN_PORT_FORWARDING=pia) and Proton NAT-PMP (VPN_PORT_FORWARDING=natpmp, NATPMP_GATEWAY=10.2.0.1)
+#     obtain a forwarded port, open it atomically in nftables on wg0, and auto-sync it to BitBlood via TORRENT_SYNC_URL.
+#   - Static/AirVPN: set FIREWALL_VPN_INPUT_PORTS to your forwarded port and VPN_PORT_FORWARDING=static.
+#   - BitBlood shares BloodVPN's network namespace: inbound peers arrive on wg0 through the forwarded port, so
+#     host publishing of 33022 is not needed. If you publish an inbound peer port on the host, allow it explicitly.
 #
 # Other apps / browsers / *arr containers can point directly to:
 #   - SOCKS5 proxy:       socks5://127.0.0.1:1080  (or socks5://bloodvpn:1080)
@@ -25,24 +36,28 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
     restart: unless-stopped
+    stop_grace_period: 15s
     ports:
-      - "9091:9091/tcp"   # BitBlood Web UI, Transmission RPC, qBit API v2, /stream, /metrics
-      - "1080:1080/tcp"   # Pure-Blood SOCKS5 proxy (RFC 1928/1929)
-      - "8888:8888/tcp"   # Pure-Blood HTTP / HTTPS CONNECT proxy
-      - "8000:8000/tcp"   # BloodVPN Control API, /health, /metrics & Status UI
+      - "127.0.0.1:9091:9091/tcp"   # BitBlood Web UI, Transmission RPC, qBit API v2, /stream, /metrics
+      - "127.0.0.1:1080:1080/tcp"   # Pure-Blood SOCKS5 proxy (RFC 1928/1929)
+      - "127.0.0.1:8888:8888/tcp"   # Pure-Blood HTTP / HTTPS CONNECT proxy
+      - "127.0.0.1:8000:8000/tcp"   # BloodVPN Control API, /health, /metrics & Status UI
     volumes:
       - ./vpn:/config
+      - ./vpn:/vpn
     environment:
-      FIREWALL_OUTBOUND_SUBNETS: "192.168.88.0/24"
+      FIREWALL_OUTBOUND_SUBNETS: "${FIREWALL_OUTBOUND_SUBNETS:-192.168.88.0/24}"
+      FIREWALL_LOCAL_PORTS: "9091"        # Allow BitBlood Web UI / RPC / qBit API / /stream /metrics through the kill-switch
       # --- Option A: Native PIA WireGuard + Auto Port Forwarding (AU Sydney, zero .conf needed!) ---
-      VPN_PROVIDER: "pia"
+      VPN_PROVIDER: "${VPN_PROVIDER:-pia}"
       PIA_USER: "${PIA_USER}"
       PIA_PASS: "${PIA_PASS}"
-      PIA_REGION: "aus"                   # aus (AU Sydney), au-woolloomooloo, aus_melbourne, au_brisbane-pf, etc.
-      VPN_PORT_FORWARDING: "pia"
+      PIA_REGION: "${PIA_REGION:-aus}"    # aus (AU Sydney), au-woolloomooloo, aus_melbourne, au_brisbane-pf, etc.
+      VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-pia}"
       # --- Option B: Custom WireGuard .conf (AirVPN static port / Proton VPN NAT-PMP) ---
+      # WIREGUARD_CONF=/vpn/wg0.conf is required alongside VPN_PROVIDER=custom (./vpn is mounted at /vpn).
       # VPN_PROVIDER: "custom"
-      # WIREGUARD_CONF: "/config/wg0.conf"
+      # WIREGUARD_CONF: "/vpn/wg0.conf"
       # FIREWALL_VPN_INPUT_PORTS: "41234" # AirVPN static port
       # VPN_PORT_FORWARDING: "static"     # or "natpmp" (Proton VPN, NATPMP_GATEWAY=10.2.0.1)
       # Auto-push forwarded port into BitBlood via Transmission RPC:
@@ -63,6 +78,7 @@ services:
       bloodvpn:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 15s
     environment:
       BITBLOOD_BIND_INTERFACE: "wg0"        # Secondary fail-closed kill-switch inside BitBlood
       BITBLOOD_PORT_FORWARDING_ENABLED: "false"

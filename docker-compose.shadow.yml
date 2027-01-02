@@ -1,12 +1,16 @@
 # Shadow deployment for testing BitBlood alongside an existing Transmission container.
 # Uses alternate ports (9092 RPC/Web UI, 33023 TCP/UDP peer/DHT) and isolated local dirs.
+# Web UI/RPC is bound to 127.0.0.1 by default.
+# Bind mounts are owned by non-root BitBlood (1000:1000) — on first start run:
+#   mkdir -p shadow-data/config shadow-data/data && chown -R 1000:1000 shadow-data
 services:
   bitblood:
     build: .
     container_name: bitblood-shadow
     restart: unless-stopped
+    stop_grace_period: 15s
     ports:
-      - "9092:9091/tcp"
+      - "127.0.0.1:9092:9091/tcp"
       - "33023:33022/tcp"
       - "33023:33022/udp"
     volumes:

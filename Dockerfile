@@ -7,23 +7,26 @@
 #   docker build --target all .          -> all       (All-in-One: BloodVPN supervising BitBlood, ~20 MB)
 
 # ---------------------------------------------------------------------------
-# Stage 1: Shared Builder Toolchain (Ubuntu 24.04 + pinned Blood v0.0.29)
+# Stage 1: Shared Builder Toolchain (Ubuntu 24.04 + pinned Blood v0.0.30)
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS toolchain
 
-ARG DEBIAN_FRONTEND=noninteractive
-ARG BLOOD_VERSION=0.0.29
+ENV DEBIAN_FRONTEND=noninteractive
+ARG BLOOD_VERSION=0.0.30
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         busybox-static \
         ca-certificates \
-        clang \
+        clang-18 \
         curl \
         git \
         iproute2 \
-        lld \
+        lld-18 \
         nftables \
         wireguard-tools \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && ln -sf /usr/bin/lld-18 /usr/local/bin/lld \
+    && ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pinned Blood toolchain (install.sh verifies SHA-256 against SHA256SUMS.txt).
@@ -31,6 +34,7 @@ RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_V
     && /root/.blood/bin/blood --version
 
 ENV PATH="/root/.blood/bin:${PATH}"
+ENV BLOOD_CC="clang-18"
 
 WORKDIR /src
 
@@ -49,10 +53,12 @@ RUN blood build --frozen --release -o /out/bitblood bitblood.main
 RUN set -eu; \
     mkdir -p /rootfs/usr/local/bin /rootfs/bin /rootfs/etc/ssl/certs \
              /rootfs/app /rootfs/config /rootfs/data/completed \
-             /rootfs/data/incomplete /rootfs/data/watch /rootfs/tmp; \
+             /rootfs/data/incomplete /rootfs/data/watch /rootfs/home/bitblood /rootfs/tmp; \
     cp /out/bitblood /rootfs/usr/local/bin/bitblood; \
     chmod 0755 /rootfs/usr/local/bin/bitblood; \
-    ldd /out/bitblood | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
+    ldd /out/bitblood > /tmp/bitblood.ldd; \
+    if grep -q 'not found' /tmp/bitblood.ldd; then cat /tmp/bitblood.ldd >&2; exit 1; fi; \
+    awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' /tmp/bitblood.ldd | sort -u | while read -r lib; do \
         mkdir -p "/rootfs$(dirname "$lib")"; \
         cp -L "$lib" "/rootfs$lib"; \
     done; \
@@ -64,7 +70,7 @@ RUN set -eu; \
     chmod 0755 /rootfs/bin/busybox; \
     for cmd in df ip sh wget; do ln -s /bin/busybox "/rootfs/bin/$cmd"; done; \
     chmod 1777 /rootfs/tmp; \
-    chown -R 1000:1000 /rootfs/app /rootfs/config /rootfs/data
+    chown -R 1000:1000 /rootfs/app /rootfs/config /rootfs/data /rootfs/home/bitblood
 
 # ---------------------------------------------------------------------------
 # Stage 2b: Build BloodVPN (VPN + SOCKS5/HTTP Proxy sidecar) + minimal rootfs
@@ -73,9 +79,12 @@ FROM toolchain AS build-bloodvpn
 
 RUN blood build --frozen --release --opt s -o /out/bloodvpn bloodvpn.main
 
-# Fetch official PIA public CA root cert so native PIA WireGuard (:1337) & PF (:19999) verify TLS cleanly.
-RUN curl -fsSL https://raw.githubusercontent.com/pia-foss/manual-connections/master/ca.rsa.4096.crt \
-    -o /tmp/pia-ca.crt
+# Fetch official PIA public CA root cert (pinned commit + SHA-256 verified) so native PIA
+# WireGuard (:1337) & PF (:19999) verify TLS cleanly. Kept separate from system roots.
+RUN curl -fsSL --retry 3 --retry-delay 2 \
+        https://raw.githubusercontent.com/pia-foss/manual-connections/fc2dd73a1ccfb5458c56a005b4592476d12f4875/ca.rsa.4096.crt \
+        -o /tmp/pia-ca.crt \
+    && echo "32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab  /tmp/pia-ca.crt" | sha256sum -c -
 
 RUN set -eu; \
     mkdir -p /rootfs/usr/local/bin /rootfs/usr/sbin /rootfs/bin /rootfs/etc/ssl/certs \
@@ -86,18 +95,18 @@ RUN set -eu; \
         cp -L "$tool" "/rootfs/usr/sbin/$(basename "$tool")"; \
         chmod 0755 "/rootfs/usr/sbin/$(basename "$tool")"; \
     done; \
-    { \
-        ldd /out/bloodvpn; \
-        ldd /usr/bin/wg; \
-        ldd /usr/bin/curl; \
-        ldd /usr/sbin/ip; \
-        ldd /usr/sbin/nft; \
-    } | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
+    for bin in /out/bloodvpn /usr/bin/wg /usr/bin/curl /usr/sbin/ip /usr/sbin/nft; do \
+        out="/tmp/$(basename "$bin").ldd"; \
+        ldd "$bin" > "$out"; \
+        if grep -q 'not found' "$out"; then cat "$out" >&2; exit 1; fi; \
+    done; \
+    cat /tmp/bloodvpn.ldd /tmp/wg.ldd /tmp/curl.ldd /tmp/ip.ldd /tmp/nft.ldd \
+        | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
         mkdir -p "/rootfs$(dirname "$lib")"; \
         cp -L "$lib" "/rootfs$lib"; \
     done; \
     cp /tmp/pia-ca.crt /rootfs/etc/ssl/certs/pia-ca.crt; \
-    cat /etc/ssl/certs/ca-certificates.crt /tmp/pia-ca.crt > /rootfs/etc/ssl/certs/ca-certificates.crt; \
+    cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
     printf 'root:x:0:0:root:/root:/bin/sh\n' > /rootfs/etc/passwd; \
     printf 'root:x:0:\n' > /rootfs/etc/group; \
     printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf; \
@@ -118,7 +127,7 @@ COPY --from=build-bloodvpn /tmp/pia-ca.crt /tmp/pia-ca.crt
 RUN set -eu; \
     mkdir -p /rootfs/usr/local/bin /rootfs/usr/sbin /rootfs/bin /rootfs/etc/ssl/certs \
              /rootfs/app /rootfs/config /rootfs/vpn /rootfs/data/completed \
-             /rootfs/data/incomplete /rootfs/data/watch /rootfs/tmp/bloodvpn; \
+             /rootfs/data/incomplete /rootfs/data/watch /rootfs/home/bitblood /rootfs/tmp/bloodvpn; \
     cp /out/bitblood /rootfs/usr/local/bin/bitblood; \
     cp /out/bloodvpn /rootfs/usr/local/bin/bloodvpn; \
     chmod 0755 /rootfs/usr/local/bin/bitblood /rootfs/usr/local/bin/bloodvpn; \
@@ -126,26 +135,26 @@ RUN set -eu; \
         cp -L "$tool" "/rootfs/usr/sbin/$(basename "$tool")"; \
         chmod 0755 "/rootfs/usr/sbin/$(basename "$tool")"; \
     done; \
-    { \
-        ldd /out/bitblood; \
-        ldd /out/bloodvpn; \
-        ldd /usr/bin/wg; \
-        ldd /usr/bin/curl; \
-        ldd /usr/sbin/ip; \
-        ldd /usr/sbin/nft; \
-    } | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
+    for bin in /out/bitblood /out/bloodvpn /usr/bin/wg /usr/bin/curl /usr/sbin/ip /usr/sbin/nft; do \
+        out="/tmp/$(basename "$bin").ldd"; \
+        ldd "$bin" > "$out"; \
+        if grep -q 'not found' "$out"; then cat "$out" >&2; exit 1; fi; \
+    done; \
+    cat /tmp/bitblood.ldd /tmp/bloodvpn.ldd /tmp/wg.ldd /tmp/curl.ldd /tmp/ip.ldd /tmp/nft.ldd \
+        | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u | while read -r lib; do \
         mkdir -p "/rootfs$(dirname "$lib")"; \
         cp -L "$lib" "/rootfs$lib"; \
     done; \
     cp /tmp/pia-ca.crt /rootfs/etc/ssl/certs/pia-ca.crt; \
-    cat /etc/ssl/certs/ca-certificates.crt /tmp/pia-ca.crt > /rootfs/etc/ssl/certs/ca-certificates.crt; \
+    cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
     printf 'root:x:0:0:root:/root:/bin/sh\nbitblood:x:1000:1000:bitblood:/home/bitblood:/bin/sh\n' > /rootfs/etc/passwd; \
     printf 'root:x:0:\nbitblood:x:1000:\n' > /rootfs/etc/group; \
     printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf; \
     cp /bin/busybox /rootfs/bin/busybox; \
     chmod 0755 /rootfs/bin/busybox; \
     for cmd in df sh wget; do ln -s /bin/busybox "/rootfs/bin/$cmd"; done; \
-    chmod 1777 /rootfs/tmp /rootfs/tmp/bloodvpn
+    chmod 1777 /rootfs/tmp /rootfs/tmp/bloodvpn; \
+    chown 1000:1000 /rootfs/home/bitblood
 
 # ---------------------------------------------------------------------------
 # Target 1: bloodvpn (VPN + Kill-Switch + SOCKS5/HTTP Proxy sidecar, ~11 MB)
@@ -163,7 +172,7 @@ EXPOSE 1080/tcp
 EXPOSE 8888/tcp
 EXPOSE 8000/tcp
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["/bin/wget", "-qO-", "http://127.0.0.1:8000/health"]
 
 ENTRYPOINT ["/usr/local/bin/bloodvpn"]
@@ -184,8 +193,9 @@ EXPOSE 9091/tcp
 EXPOSE 1080/tcp
 EXPOSE 8888/tcp
 EXPOSE 8000/tcp
+EXPOSE 33022/tcp 33022/udp
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["/bin/sh", "-c", "wget -qO- http://127.0.0.1:8000/health >/dev/null && wget -qO- http://127.0.0.1:9091/health >/dev/null"]
 
 ENTRYPOINT ["/usr/local/bin/bloodvpn", "--exec", "/usr/local/bin/bitblood", "--"]

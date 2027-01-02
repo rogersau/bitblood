@@ -130,6 +130,7 @@ test "P2 integration: live RpcApp JSON-RPC 2.0, legacy v17, qBit API v2, streami
             rpc_host_whitelist_enabled: true,
             qbit_api_enabled: true,
             streaming_enabled: true,
+            allow_private_http: true,
             socks5_password: "keep-my-password",
         }
         let eng = bitblood.engine.EngineState.new(cfg, std.path.join(cfg_dir, "bitblood.db"))
@@ -535,7 +536,7 @@ test "P2 integration: multi-user RBAC (ReadOnly rejected on writes, User denied 
             let r_a_admin = http.Client.post(
                 rpc_url,
                 http.ClientBody.Text("{\"method\":\"session-set\",\"arguments\":{\"dht-enabled\":false}}"),
-                http.RequestOptions { headers: admin_hdrs.clone() },
+                http.RequestOptions { headers: admin_hdrs },
             )?
             assert r_a_admin.status == 200u16
             let dht_now = std.sync.Shared.with_mutex(shared) { e => e.config.dht_enabled }
@@ -604,6 +605,7 @@ test "P2 integration: blocklist-update RPC, peer IP filtering, and netbind VPN k
             download_dir: dl_dir.clone(),
             blocklist_enabled: true,
             blocklist_url: "http://127.0.0.1:${mock_port}/blocklist.p2p",
+            allow_private_http: true,
         }
         let eng = bitblood.engine.EngineState.new(cfg, "")
         let added = eng.add_magnet("magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc", .None, false, [])?
@@ -1026,7 +1028,7 @@ test "P2 integration: inbound peer /proc/net/tcp addr resolution, allow-private-
         let resolved = bitblood.peer.resolve_socket_peer_addr_v4(srv)
         assert resolved == .Some(bitblood_proto.wire.PeerAddr { ip: [127u8, 0u8, 0u8, 1u8], port: cli_local_port })
 
-        // 3. allow-private-http config JSON + RPC session-set/session-get round-trip
+        // 3. allow-private-http is config-only (rejected via RPC session-set), loaded via config JSON, reported by session-get
         let tmp = std.r#test.TempDir.with_prefix("bitblood_p2_fixes_")?
         defer std.r#test.TempDir.close(move tmp)?
         let cfg = bitblood.config.DaemonConfig {
@@ -1041,7 +1043,10 @@ test "P2 integration: inbound peer /proc/net/tcp addr resolution, allow-private-
         defer std.sync.Shared.release_mutex(move shared)
 
         let set_resp = bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"method\":\"session-set\",\"arguments\":{\"allow-private-http\":true}}")
-        assert set_resp.contains("\"result\":\"success\"")
+        assert !set_resp.contains("\"result\":\"success\"")
+        std.sync.Shared.with_mutex(shared) { mut e =>
+            bitblood.config.apply_settings_json_str(mut e.config, "{\"allow-private-http\":true}")
+        }
         let get_resp = bitblood.jsonrpc2.dispatch_rpc_body(shared, "{\"method\":\"session-get\"}")
         assert get_resp.contains("\"allow-private-http\":true")
 

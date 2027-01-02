@@ -97,3 +97,198 @@ test "magnet hex and base32 parsing" {
     let m32 = bitblood_proto.magnet.parse_magnet("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?
     assert m32.info_hash_hex == "0000000000000000000000000000000000000000"
 }
+
+test "bencode rejects leading plus sign, duplicate dict keys, and unsorted keys in strict mode" {
+    // Reject '+' signed ints per BEP 3.
+    assert (try bitblood_proto.bencode.decode("i+1e")) is .Err(.InvalidInt { .. })
+    assert (try bitblood_proto.bencode.decode("i+0e")) is .Err(.InvalidInt { .. })
+    assert (try bitblood_proto.bencode.decode("i-e")) is .Err(.InvalidInt { .. })
+    assert (try bitblood_proto.bencode.decode("i-03e")) is .Err(.InvalidInt { .. })
+
+    // Duplicate dict keys rejected in decode, decode_prefix, decode_strict, and extract_info_span.
+    let dup_dict = b"d1:ai1e1:ai2ee"
+    assert (try bitblood_proto.bencode.decode(dup_dict)) is .Err(.DuplicateKey { .. })
+    assert (try bitblood_proto.bencode.decode_prefix(dup_dict)) is .Err(.DuplicateKey { .. })
+    assert (try bitblood_proto.bencode.decode_strict(dup_dict)) is .Err(.DuplicateKey { .. })
+
+    // Non-adjacent duplicate keys rejected even in lenient decode.
+    let non_adj_dup = b"d1:bi1e1:ai2e1:bi3ee"
+    assert (try bitblood_proto.bencode.decode(non_adj_dup)) is .Err(.DuplicateKey { .. })
+
+    // Duplicate top-level "info" key or nested duplicate key rejected in extract_info_span.
+    let dup_info = b"d4:infod1:ai1ee4:infod1:bi2eee"
+    assert (try bitblood_proto.bencode.extract_info_span(dup_info)) is .Err(.DuplicateKey { .. })
+    let nested_dup = b"d4:infod1:ai1e1:ai2eee"
+    assert (try bitblood_proto.bencode.extract_info_span(nested_dup)) is .Err(.DuplicateKey { .. })
+
+    // Unsorted unique keys: accepted by lenient decode, rejected by decode_strict.
+    let unsorted = b"d1:bi1e1:ai2ee"
+    let lenient = bitblood_proto.bencode.decode(unsorted)?
+    assert lenient.dict_get_int("a") == .Some(2)
+    assert lenient.dict_get_int("b") == .Some(1)
+    assert (try bitblood_proto.bencode.decode_strict(unsorted)) is .Err(.UnsortedKey { .. })
+}
+
+test "bencode property fuzz: arbitrary bytes never trap in decode, decode_strict, or extract_info_span" {
+    verify.property(seed: 4242, trials: 300) { mut t =>
+        let raw = t.vec<u8>(96) { mut g => g.draw<u8>() }
+        let r1 = try bitblood_proto.bencode.decode(raw)
+        let r2 = try bitblood_proto.bencode.decode_strict(raw)
+        let r3 = try bitblood_proto.bencode.extract_info_span(raw)
+        // Strict decode succeeding implies lenient decode succeeds with identical value.
+        match (r2, r1) {
+            (.Ok(v2), .Ok(v1)) => {
+                let _ = r3
+                v2 == v1
+            },
+            (.Ok(_), .Err(_)) => false,
+            _ => {
+                let _ = r3
+                true
+            },
+        }
+    }
+}
+
+test "metainfo 0-byte V1 torrent, mutual exclusion, duplicate paths, and hard bounds" {
+    // 1. 0-byte V1 torrent roundtrips cleanly with empty pieces.
+    let empty_raw = bitblood_proto.metainfo.build_single_file_torrent("empty.txt", [], 16384, .None)
+    let empty_meta = bitblood_proto.metainfo.parse_torrent(empty_raw)?
+    assert empty_meta.total_length == 0
+    assert empty_meta.piece_count() == 0
+    assert empty_meta.pieces.len() == 0
+    assert empty_meta.piece_size(0) == 0
+
+    // Guard piece_length == 0 in build_single_file_torrent (no hang).
+    let zero_pl_raw = bitblood_proto.metainfo.build_single_file_torrent("ok.bin", [1u8, 2u8], 0, .None)
+    let zero_pl_meta = bitblood_proto.metainfo.parse_torrent(zero_pl_raw)?
+    assert zero_pl_meta.piece_length == 16384
+
+    // 0-byte V1 torrent with non-empty pieces MUST be rejected.
+    let bad_empty_info = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(0) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("empty.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0u8)) },
+    ])
+    let bad_empty_raw = bitblood_proto.bencode.encode(bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("info"), value: move bad_empty_info },
+    ]))
+    assert (try bitblood_proto.metainfo.parse_torrent(bad_empty_raw)) is .Err(.InvalidField { name: "pieces" })
+
+    // 2. Mutual exclusion: both `files` and `length` in `info` MUST be rejected.
+    let both_info = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(10) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("a.txt")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(10) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("pack") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x11u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(both_info), .None))
+        is .Err(.InvalidField { name: "files" })
+
+    // 3. Oversized piece length (> MAX_PIECE_LENGTH = 64 MiB) MUST be rejected.
+    let huge_pl_info = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(10) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("big.bin") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int((bitblood_proto.metainfo.MAX_PIECE_LENGTH + 1).to_i64()) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x11u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(huge_pl_info), .None))
+        is .Err(.InvalidField { name: "piece length" })
+
+    // 4. Duplicate file paths and file-vs-directory prefix collisions MUST be rejected.
+    let dup_path_info = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub"), bitblood_proto.bencode.Value.from_str("a.txt")]) },
+                ]),
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub"), bitblood_proto.bencode.Value.from_str("a.txt")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("dup") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x22u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(dup_path_info), .None))
+        is .Err(.InvalidField { name: "files.path" })
+
+    // File "sub" colliding with directory "sub/child.txt" (both orders).
+    let prefix_coll1 = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub")]) },
+                ]),
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub"), bitblood_proto.bencode.Value.from_str("child.txt")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("col1") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x22u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(prefix_coll1), .None))
+        is .Err(.InvalidField { name: "files.path" })
+
+    let prefix_coll2 = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub"), bitblood_proto.bencode.Value.from_str("child.txt")]) },
+                ]),
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(8) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("sub")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("col2") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x22u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(prefix_coll2), .None))
+        is .Err(.InvalidField { name: "files.path" })
+
+    // 5. Total length overflow (i64::MAX + i64::MAX) MUST fail cleanly without trapping.
+    let ovf_info = bitblood_proto.bencode.Value.from_dict([
+        bitblood_proto.bencode.DictEntry {
+            key: std.bytes.of_str("files"),
+            value: bitblood_proto.bencode.Value.from_list([
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(std.i64.MAX) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("a")]) },
+                ]),
+                bitblood_proto.bencode.Value.from_dict([
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("length"), value: bitblood_proto.bencode.Value.from_int(std.i64.MAX) },
+                    bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("path"), value: bitblood_proto.bencode.Value.from_list([bitblood_proto.bencode.Value.from_str("b")]) },
+                ]),
+            ]),
+        },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("name"), value: bitblood_proto.bencode.Value.from_str("ovf") },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("piece length"), value: bitblood_proto.bencode.Value.from_int(16384) },
+        bitblood_proto.bencode.DictEntry { key: std.bytes.of_str("pieces"), value: bitblood_proto.bencode.Value.from_bytes(Vec.filled(20, 0x33u8)) },
+    ])
+    assert (try bitblood_proto.metainfo.parse_info_dict(bitblood_proto.bencode.encode(ovf_info), .None))
+        is .Err(.InvalidField { .. })
+}

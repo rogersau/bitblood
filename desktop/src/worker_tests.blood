@@ -1,0 +1,696 @@
+namespace bitblood_desktop.worker_tests
+
+// ============================================================================
+// Minimal Live HTTP Fixture
+// ============================================================================
+
+priv const ROUTE_EVENTS: u32 = 1u32
+priv const ROUTE_RPC: u32 = 2u32
+priv const ROUTE_CREATE: u32 = 3u32
+priv const ROUTE_SEARCH: u32 = 4u32
+priv const ROUTE_INDEXERS_GET: u32 = 5u32
+priv const ROUTE_INDEXERS_POST: u32 = 6u32
+priv const ROUTE_INDEXERS_DELETE: u32 = 7u32
+priv const ROUTE_RSS_GET: u32 = 8u32
+priv const ROUTE_RSS_POST: u32 = 9u32
+priv const ROUTE_RSS_DELETE: u32 = 10u32
+priv const ROUTE_RSS_POLL: u32 = 11u32
+priv const ROUTE_BROKEN_EVENTS: u32 = 12u32
+priv const ROUTE_BROKEN_RPC: u32 = 13u32
+
+priv struct Captured {
+    pub last_rpc_body: str = "",
+    pub last_rpc_method: str = "",
+    pub rpc_calls: u64 = 0,
+    pub last_api_body: str = "",
+}
+
+priv const FIXTURE_SSE_BODY: str = "data: {\"stats\":{\"activeTorrentCount\":1,\"pausedTorrentCount\":0,\"torrentCount\":1,\"downloadSpeed\":10,\"uploadSpeed\":20},\"session\":{\"download-dir\":\"/downloads\",\"alt-speed-enabled\":false},\"torrents\":[{\"id\":42,\"hashString\":\"worker-hash\",\"name\":\"Worker.Torrent\",\"status\":4,\"totalSize\":1000,\"leftUntilDone\":500,\"percentDone\":0.5,\"labels\":[\"tv\"]}]}\n\n"
+
+priv const FIXTURE_SESSION_ARGS: str = "{\"download-dir\":\"/downloads\",\"alt-speed-enabled\":false,\"peer-port\":51515}"
+
+priv const FIXTURE_TORRENT_JSON: str = "{\"id\":42,\"hashString\":\"worker-hash\",\"name\":\"Worker.Torrent\",\"status\":4,\"totalSize\":1000,\"leftUntilDone\":500,\"percentDone\":0.5,\"magnetLink\":\"magnet:?xt=urn:btih:worker\",\"files\":[{\"name\":\"a.mkv\",\"length\":600,\"bytesCompleted\":300}],\"fileStats\":[{\"wanted\":true,\"priority\":1,\"bytesCompleted\":300}],\"trackers\":[{\"id\":0,\"tier\":0,\"announce\":\"http://tracker.example\"}],\"peers\":[]}"
+
+priv const FIXTURE_INDEXERS_RESP: str = "{\"indexers\":[{\"id\":\"idx-1\",\"name\":\"Fixture Indexer\",\"url\":\"http://idx.example\",\"api_key\":\"secret\",\"kind\":\"torznab\",\"enabled\":true}]}"
+
+priv const FIXTURE_RSS_RESP: str = "{\"feeds\":[{\"id\":\"feed-1\",\"name\":\"Fixture Feed\",\"url\":\"http://feed.example/rss\",\"interval_secs\":300,\"enabled\":true}],\"rules\":[{\"id\":\"rule-1\",\"name\":\"Fixture Rule\",\"enabled\":true,\"must_contain\":\"1080p\",\"must_not_contain\":\"cam\",\"use_glob\":false,\"download_dir\":\"/dl\",\"label\":\"tv\",\"paused\":false}]}"
+
+priv fn fixture_json(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+}
+
+priv fn fixture_json_method(body: str) -> str {
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if root_opt is .Some(root) {
+        if root.get_view("method") is .Some(mv) {
+            if mv.as_str() is .Some(s) {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn fixture_rpc_response(method: str, body: str) -> http.Response {
+    if method == "session-stats" {
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"activeTorrentCount\":1,\"pausedTorrentCount\":0,\"torrentCount\":1,\"downloadSpeed\":10,\"uploadSpeed\":20}}")
+    }
+    if method == "torrent-get" {
+        if body.contains("\"ids\":[999]") {
+            return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrents\":[]}}")
+        }
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrents\":[${FIXTURE_TORRENT_JSON}]}}")
+    }
+    if method == "session-get" {
+        return fixture_json("{\"result\":\"success\",\"arguments\":${FIXTURE_SESSION_ARGS}}")
+    }
+    if method == "torrent-add" {
+        if body.contains("\"metainfo\"") {
+            return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrent-added\":{\"id\":10,\"name\":\"Meta.Torrent\",\"hashString\":\"meta-hash\"}}}")
+        }
+        return fixture_json("{\"result\":\"success\",\"arguments\":{\"torrent-added\":{\"id\":11,\"name\":\"Uri.Torrent\",\"hashString\":\"uri-hash\"}}}")
+    }
+    fixture_json("{\"result\":\"success\",\"arguments\":{}}")
+}
+
+priv layer WorkerFixtureApp(state: std.sync.Shared<std.sync.Mutex<Captured>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/transmission/events", ROUTE_EVENTS)?
+        b.add(http.Method.Post, "/transmission/rpc", ROUTE_RPC)?
+        b.add(http.Method.Post, "/transmission/api/torrent/create", ROUTE_CREATE)?
+        b.add(http.Method.Get, "/transmission/api/search", ROUTE_SEARCH)?
+        b.add(http.Method.Get, "/transmission/api/indexers", ROUTE_INDEXERS_GET)?
+        b.add(http.Method.Post, "/transmission/api/indexers", ROUTE_INDEXERS_POST)?
+        b.add(http.Method.Delete, "/transmission/api/indexers", ROUTE_INDEXERS_DELETE)?
+        b.add(http.Method.Get, "/transmission/api/rss", ROUTE_RSS_GET)?
+        b.add(http.Method.Post, "/transmission/api/rss", ROUTE_RSS_POST)?
+        b.add(http.Method.Delete, "/transmission/api/rss", ROUTE_RSS_DELETE)?
+        b.add(http.Method.Post, "/transmission/api/rss/poll", ROUTE_RSS_POLL)?
+        b.add(http.Method.Get, "/broken/events", ROUTE_BROKEN_EVENTS)?
+        b.add(http.Method.Post, "/broken/rpc", ROUTE_BROKEN_RPC)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        let body_str = std.text.from_utf8_lossy(req.body_bytes())
+        let inm = req.header("If-None-Match") ?? ""
+
+        if rid == ROUTE_EVENTS {
+            if inm == "\"w1\"" {
+                return http.Response.empty(304u16)
+                    .with_header("ETag", "\"w1\"")
+            }
+            return http.Response.text(200u16, FIXTURE_SSE_BODY.clone())
+                .with_header("Content-Type", "text/event-stream; charset=utf-8")
+                .with_header("ETag", "\"w1\"")
+        }
+        if rid == ROUTE_BROKEN_EVENTS {
+            return http.Response.text(500u16, "{\"error\":\"boom events\"}")
+                .with_header("Content-Type", "application/json")
+        }
+        if rid == ROUTE_BROKEN_RPC {
+            return http.Response.text(500u16, "{\"error\":\"boom rpc\"}")
+                .with_header("Content-Type", "application/json")
+        }
+
+        if rid == ROUTE_RPC {
+            let method = fixture_json_method(body_str)
+            std.sync.Shared.with_mutex(state) { mut c =>
+                c.rpc_calls += 1
+                c.last_rpc_body = body_str.clone()
+                c.last_rpc_method = method.clone()
+            }
+            return fixture_rpc_response(method, body_str)
+        }
+
+        std.sync.Shared.with_mutex(state) { mut c =>
+            c.last_api_body = body_str.clone()
+        }
+
+        if rid == ROUTE_CREATE {
+            return fixture_json("{\"output_path\":\"/out.torrent\",\"info_hash_v1\":\"worker-create-hash\"}")
+        }
+        if rid == ROUTE_SEARCH {
+            return fixture_json("{\"results\":[{\"title\":\"Worker Search\",\"size_bytes\":1234,\"seeders\":5,\"peers\":2,\"indexer_name\":\"Fixture\",\"magnet_uri\":\"magnet:?xt=urn:btih:s\"}]}")
+        }
+        if rid == ROUTE_INDEXERS_GET || rid == ROUTE_INDEXERS_POST || rid == ROUTE_INDEXERS_DELETE {
+            return fixture_json(FIXTURE_INDEXERS_RESP)
+        }
+        if rid == ROUTE_RSS_GET || rid == ROUTE_RSS_POST || rid == ROUTE_RSS_DELETE {
+            return fixture_json(FIXTURE_RSS_RESP)
+        }
+        if rid == ROUTE_RSS_POLL {
+            return fixture_json("{\"feeds_polled\":2,\"matches\":1,\"added\":1}")
+        }
+        http.Response.text(404u16, "Not Found")
+    }
+}
+
+priv fn fixture_profile(base_url: str) -> bitblood_desktop.models.ConnectionProfile {
+    bitblood_desktop.models.ConnectionProfile {
+        url: base_url.clone(),
+        rpc_path: "/transmission/",
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "worker handle_command configure refresh inspector and torrent files" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bitblood_worker_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let torrent_body = "d8:announce16:http://tracker/ex4:infod4:name9:sample.torrentee"
+        let torrent_path = tmp.join("sample.torrent")?
+        std.sys.Fs.write(torrent_path.clone(), std.bytes.of_str(torrent_body))?
+        let expected_b64 = std.enc.base64_str(std.bytes.of_str(torrent_body), std.enc.Base64.Standard)
+        let missing_path = tmp.join("missing.torrent")?
+
+        let state = std.sync.Shared.new_mutex(Captured {})
+        defer std.sync.Shared.release_mutex(move state)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let s = state.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { WorkerFixtureApp(s) } {
+                    let outcome: Option<str> = try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                        .None
+                    } catch {
+                        std.sys.IoError { .. } => .Some("fixture server stopped"),
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("fixture route conflict"),
+                    }
+                    outcome
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            let base_url = "http://127.0.0.1:${port}"
+            let profile = fixture_profile(base_url)
+            let client = bitblood_desktop.client.DaemonClient.new(profile)
+
+            // Configure reconfigures the client and polls immediately.
+            let configure_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.Configure { profile: profile.clone() },
+            )
+            assert configure_events.len() == 1
+            match configure_events[0].clone() {
+                .Snapshot { snap } => {
+                    assert snap.used_sse
+                    assert snap.stats.torrent_count == 1
+                    assert snap.torrents.len() == 1
+                    assert snap.torrents[0].id == 42
+                },
+                _ => assert false,
+            }
+
+            // Non-forced refresh uses the ETag -> NotModified, and still refreshes inspector.
+            let refresh_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.Refresh {
+                    force_full: false,
+                    inspected_id: .Some(42),
+                },
+            )
+            assert refresh_events.len() == 2
+            assert refresh_events[0] == bitblood_desktop.models.WorkerEvent.NotModified { used_sse: true }
+            match refresh_events[1].clone() {
+                .InspectorLoaded { detail } => {
+                    assert detail.summary.id == 42
+                    assert detail.summary.name == "Worker.Torrent"
+                    assert detail.files.len() == 1
+                },
+                _ => assert false,
+            }
+
+            // Forced refresh returns a snapshot, and a missing inspector emits InspectorMissing.
+            let refresh_full = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.Refresh {
+                    force_full: true,
+                    inspected_id: .Some(999),
+                },
+            )
+            assert refresh_full.len() == 2
+            assert refresh_full[0] is bitblood_desktop.models.WorkerEvent.Snapshot { .. }
+            assert refresh_full[1] == bitblood_desktop.models.WorkerEvent.InspectorMissing { id: 999 }
+
+            // Direct inspector fetch paths.
+            let found_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.FetchInspector { id: 42 },
+            )
+            assert found_events.len() == 1
+            assert found_events[0] is bitblood_desktop.models.WorkerEvent.InspectorLoaded { .. }
+
+            let missing_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.FetchInspector { id: 999 },
+            )
+            assert missing_events.len() == 1
+            assert missing_events[0] == bitblood_desktop.models.WorkerEvent.InspectorMissing { id: 999 }
+
+            // Add torrent from a real file on disk -> reads bytes and sends base64 metainfo.
+            let add_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddTorrent {
+                    req: bitblood_desktop.models.AddTorrentRequest {
+                        torrent_paths: [torrent_path.clone()],
+                        download_dir: "/tmp/downloads",
+                        labels: ["tv", "hd"],
+                        paused: true,
+                    },
+                },
+            )
+            assert add_events.len() == 1
+            match add_events[0].clone() {
+                .ActionOk { message, refresh } => {
+                    assert message.contains("Meta.Torrent")
+                    assert refresh
+                },
+                _ => assert false,
+            }
+            let sent_body = std.sync.Shared.with_mutex(state) { c => c.last_rpc_body.clone() }
+            assert sent_body.contains("\"metainfo\":\"${expected_b64}\"")
+            assert sent_body.contains("\"download-dir\":\"/tmp/downloads\"")
+            assert sent_body.contains("\"labels\":[\"tv\",\"hd\"]")
+            assert sent_body.contains("\"paused\":true")
+
+            // Missing .torrent file reports ActionErr rather than crashing.
+            let missing_file_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddTorrent {
+                    req: bitblood_desktop.models.AddTorrentRequest {
+                        torrent_paths: [missing_path.clone()],
+                    },
+                },
+            )
+            assert missing_file_events.len() == 1
+            match missing_file_events[0].clone() {
+                .ActionErr { message } => assert message.contains("Failed to read"),
+                _ => assert false,
+            }
+
+            // Oversized local .torrent files are rejected before reading.
+            let oversized_path = tmp.join("oversized.torrent")?
+            let oversized = std.Vec.filled(10_485_761u64, 65u8)
+            std.sys.Fs.write(oversized_path.clone(), oversized)?
+            let oversized_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddTorrent {
+                    req: bitblood_desktop.models.AddTorrentRequest {
+                        torrent_paths: [oversized_path.clone()],
+                    },
+                },
+            )
+            assert oversized_events.len() == 1
+            match oversized_events[0].clone() {
+                .ActionErr { message } => assert message.contains("10 MiB"),
+                _ => assert false,
+            }
+
+            // URI add path.
+            let uri_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddTorrent {
+                    req: bitblood_desktop.models.AddTorrentRequest {
+                        uri: "magnet:?xt=urn:btih:uri",
+                    },
+                },
+            )
+            assert uri_events.len() == 1
+            assert uri_events[0] is bitblood_desktop.models.WorkerEvent.ActionOk { .. }
+
+            // Session fetch/save, alt-speed, action, and removal.
+            let session_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.FetchSession,
+            )
+            assert session_events.len() == 1
+            match session_events[0].clone() {
+                .SessionLoaded { settings } => {
+                    assert settings.download_dir == "/downloads"
+                    assert settings.peer_port == 51515u16
+                },
+                _ => assert false,
+            }
+
+            let save_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.SaveSession {
+                    settings: bitblood_desktop.models.SessionSettings { download_dir: "/new" },
+                },
+            )
+            assert save_events.len() == 1
+            assert save_events[0] == bitblood_desktop.models.WorkerEvent.ActionOk {
+                message: "Settings saved.",
+                refresh: true,
+            }
+
+            let alt_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.ToggleAltSpeed { enabled: true },
+            )
+            assert alt_events.len() == 1
+            assert alt_events[0] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: true, .. }
+
+            let action_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.TorrentAction {
+                    method: "torrent-start",
+                    ids: [42],
+                },
+            )
+            assert action_events.len() == 1
+            assert action_events[0] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: true, .. }
+
+            let remove_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.RemoveTorrents {
+                    ids: [42, 43],
+                    delete_local_data: true,
+                },
+            )
+            assert remove_events.len() == 1
+            assert remove_events[0] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: true, .. }
+
+            // Inspector-scoped mutation refreshes inspector and skips global refresh.
+            let wanted_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.SetFileWanted {
+                    id: 42,
+                    file_indices: [0],
+                    wanted: false,
+                },
+            )
+            assert wanted_events.len() == 2
+            assert wanted_events[0] is bitblood_desktop.models.WorkerEvent.InspectorLoaded { .. }
+            assert wanted_events[1] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: false, .. }
+
+            let sequential_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.SetSequential { id: 42, enabled: true },
+            )
+            assert sequential_events.len() == 1
+            assert sequential_events[0] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: true, .. }
+
+            // Create torrent, search, indexers, and RSS dispatch paths.
+            let create_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.CreateTorrent {
+                    req: bitblood_desktop.models.CreateTorrentRequest {
+                        source_path: "/downloads/src",
+                        output_path: "/out.torrent",
+                    },
+                },
+            )
+            assert create_events.len() == 1
+            match create_events[0].clone() {
+                .TorrentCreated { resp } => {
+                    assert resp.output_path == "/out.torrent"
+                    assert resp.info_hash == "worker-create-hash"
+                },
+                _ => assert false,
+            }
+
+            let search_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.SearchIndexers {
+                    query: "worker",
+                    category: "",
+                },
+            )
+            assert search_events.len() == 1
+            match search_events[0].clone() {
+                .SearchResults { items } => {
+                    assert items.len() == 1
+                    assert items[0].title == "Worker Search"
+                },
+                _ => assert false,
+            }
+
+            let load_indexers = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.LoadIndexers,
+            )
+            assert load_indexers.len() == 1
+            assert load_indexers[0] is bitblood_desktop.models.WorkerEvent.IndexersLoaded { .. }
+
+            let add_indexer = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddIndexer {
+                    entry: bitblood_desktop.models.IndexerEntry {
+                        id: "idx-2",
+                        name: "Added",
+                        url: "http://added",
+                        api_key: "key",
+                    },
+                },
+            )
+            assert add_indexer.len() == 2
+            assert add_indexer[0] is bitblood_desktop.models.WorkerEvent.IndexersLoaded { .. }
+            assert add_indexer[1] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: false, .. }
+
+            let delete_indexer = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.DeleteIndexer { id: "idx-1" },
+            )
+            assert delete_indexer.len() == 2
+            assert delete_indexer[0] is bitblood_desktop.models.WorkerEvent.IndexersLoaded { .. }
+            assert delete_indexer[1] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: false, .. }
+
+            let load_rss = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.LoadRss,
+            )
+            assert load_rss.len() == 1
+            match load_rss[0].clone() {
+                .RssLoaded { rss } => {
+                    assert rss.feeds.len() == 1
+                    assert rss.rules.len() == 1
+                },
+                _ => assert false,
+            }
+
+            let add_feed = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.AddRssFeed {
+                    feed: bitblood_desktop.models.RssFeedEntry {
+                        id: "feed-2",
+                        name: "New",
+                        url: "http://feed2",
+                    },
+                },
+            )
+            assert add_feed.len() == 2
+            assert add_feed[0] is bitblood_desktop.models.WorkerEvent.RssLoaded { .. }
+            assert add_feed[1] is bitblood_desktop.models.WorkerEvent.ActionOk { refresh: false, .. }
+
+            let poll_rss = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.PollRss,
+            )
+            assert poll_rss.len() == 2
+            assert poll_rss[0] is bitblood_desktop.models.WorkerEvent.RssLoaded { .. }
+            match poll_rss[1].clone() {
+                .ActionOk { message, refresh } => {
+                    assert message == "RSS poll complete (2 feed(s), 1 added)."
+                    assert refresh
+                },
+                _ => assert false,
+            }
+
+            // Shutdown is a pure no-op.
+            let shutdown_events = bitblood_desktop.worker.handle_command(
+                mut client,
+                bitblood_desktop.models.WorkerCommand.Shutdown,
+            )
+            assert shutdown_events.len() == 0
+
+            // Error mapping through a broken endpoint.
+            let broken_profile = bitblood_desktop.models.ConnectionProfile {
+                url: base_url.clone(),
+                rpc_path: "/broken/",
+            }
+            let broken_client = bitblood_desktop.client.DaemonClient.new(broken_profile)
+            let broken_refresh = bitblood_desktop.worker.handle_command(
+                mut broken_client,
+                bitblood_desktop.models.WorkerCommand.Refresh {
+                    force_full: true,
+                    inspected_id: .None,
+                },
+            )
+            assert broken_refresh.len() == 1
+            assert broken_refresh[0] is bitblood_desktop.models.WorkerEvent.ConnectionError { .. }
+
+            let broken_session = bitblood_desktop.worker.handle_command(
+                mut broken_client,
+                bitblood_desktop.models.WorkerCommand.FetchSession,
+            )
+            assert broken_session.len() == 1
+            match broken_session[0].clone() {
+                .ActionErr { message } => assert message.contains("HTTP 500"),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "worker channel loop runs commands, stops on shutdown, and drains events" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let state = std.sync.Shared.new_mutex(Captured {})
+        defer std.sync.Shared.release_mutex(move state)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        scope {
+            let srv_task = fork {
+                let s = state.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                let opts = http.ServeOptions { tick_ms: .Some(50), drain_ms: 200 }
+                provide { WorkerFixtureApp(s) } {
+                    let outcome: Option<str> = try {
+                        http.serve_on(listener, opts) { _ms =>
+                            let stopped = std.sync.Shared.with(st) { a => a.load(std.sync.Ordering.Relaxed) }
+                            if stopped {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                        .None
+                    } catch {
+                        std.sys.IoError { .. } => .Some("fixture server stopped"),
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("fixture route conflict"),
+                    }
+                    outcome
+                }
+            }
+
+            defer {
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            let profile = fixture_profile("http://127.0.0.1:${port}")
+            let cmd_ch: std.sync.Channel<bitblood_desktop.models.WorkerCommand> =
+                std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move cmd_ch)
+            let evt_ch: std.sync.Channel<bitblood_desktop.models.WorkerEvent> =
+                std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move evt_ch)
+
+            let cmd_tx = cmd_ch.sink()
+            defer std.sync.Sink.release(move cmd_tx)
+            let evt_tx = evt_ch.sink()
+            defer std.sync.Sink.release(move evt_tx)
+
+            // Duplicate queued refreshes are coalesced into one poll.
+            let _ = cmd_tx.send(bitblood_desktop.models.WorkerCommand.Refresh {
+                force_full: false,
+                inspected_id: .None,
+            })
+            let _ = cmd_tx.send(bitblood_desktop.models.WorkerCommand.Refresh {
+                force_full: true,
+                inspected_id: .Some(42),
+            })
+            let _ = cmd_tx.send(bitblood_desktop.models.WorkerCommand.FetchSession)
+            let _ = cmd_tx.send(bitblood_desktop.models.WorkerCommand.Shutdown)
+
+            let worker_stop = std.sync.Shared.new_atomic(false)
+            cmd_ch.with_receiver { cmd_rx =>
+                bitblood_desktop.worker.run_worker_loop(profile.clone(), cmd_rx, evt_tx, move worker_stop)
+            }
+
+            let drained = evt_ch.with_receiver { evt_rx =>
+                bitblood_desktop.worker.drain_events(evt_rx)
+            }
+            assert drained.len() == 3
+            assert drained[0] is bitblood_desktop.models.WorkerEvent.Snapshot { .. }
+            assert drained[1] is bitblood_desktop.models.WorkerEvent.InspectorLoaded { .. }
+            assert drained[2] is bitblood_desktop.models.WorkerEvent.SessionLoaded { .. }
+
+            // Draining again is non-blocking and returns no events.
+            let again = evt_ch.with_receiver { evt_rx =>
+                bitblood_desktop.worker.drain_events(evt_rx)
+            }
+            assert again.len() == 0
+
+            // With stop_flag set, queued Refresh commands are skipped on shutdown.
+            let cmd_ch2: std.sync.Channel<bitblood_desktop.models.WorkerCommand> =
+                std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move cmd_ch2)
+            let evt_ch2: std.sync.Channel<bitblood_desktop.models.WorkerEvent> =
+                std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move evt_ch2)
+            let cmd_tx2 = cmd_ch2.sink()
+            defer std.sync.Sink.release(move cmd_tx2)
+            let evt_tx2 = evt_ch2.sink()
+            defer std.sync.Sink.release(move evt_tx2)
+            let _ = cmd_tx2.send(bitblood_desktop.models.WorkerCommand.Refresh {
+                force_full: true,
+                inspected_id: .None,
+            })
+            let _ = cmd_tx2.send(bitblood_desktop.models.WorkerCommand.FetchSession)
+            let _ = cmd_tx2.send(bitblood_desktop.models.WorkerCommand.Shutdown)
+            let worker_stop2 = std.sync.Shared.new_atomic(true)
+            cmd_ch2.with_receiver { cmd_rx =>
+                bitblood_desktop.worker.run_worker_loop(profile.clone(), cmd_rx, evt_tx2, move worker_stop2)
+            }
+            let drained2 = evt_ch2.with_receiver { evt_rx =>
+                bitblood_desktop.worker.drain_events(evt_rx)
+            }
+            assert drained2.len() == 1
+            assert drained2[0] is bitblood_desktop.models.WorkerEvent.SessionLoaded { .. }
+        }
+    }
+}
