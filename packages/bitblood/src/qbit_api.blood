@@ -2243,7 +2243,7 @@ priv fn handle_torrent_files(
                         rel_buf.push_str(f.path[pi])
                     }
                 }
-                let rel_name = try { rel_buf.to_str()? } catch { std.Malformed { .. } => m.name.clone() }
+                let rel_name = std.text.from_utf8_lossy(rel_buf.view_of())
                 let done_bytes = if t.finalized {
                     f.length
                 } else if t.picker is .Some(p) {
